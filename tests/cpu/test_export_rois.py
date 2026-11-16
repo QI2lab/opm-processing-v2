@@ -9,6 +9,13 @@ from opm_processing import export_rois
 
 
 @pytest.mark.unit
+def test_missing_preview_explains_creation(tmp_path):
+    """Missing previews fail before GUI creation with the actual recovery command."""
+    with pytest.raises(ValueError, match=r"uv run process .*--no-deconvolve"):
+        export_rois.resolve_roi_source(tmp_path)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("windows_paths", [False, True])
 @pytest.mark.parametrize(
     ("raw_name", "preview_name", "matches"),

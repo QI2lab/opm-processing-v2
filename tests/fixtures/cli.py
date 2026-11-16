@@ -116,3 +116,99 @@ def invoke_cli():
         return result
 
     return invoke
+
+
+@pytest.fixture
+def cli_file_layout(request, fs):
+    """Create mocked discovery inputs without replacing any package APIs.
+
+    Returns
+    -------
+    pathlib.Path
+        Acquisition directory containing the requested stores or frame names.
+    """
+    root = Path.cwd() / "cli-files"
+    fs.create_dir(root)
+    for name in request.param:
+        path = root / name
+        if name.endswith(".zarr"):
+            fs.create_dir(path)
+        else:
+            fs.create_file(path)
+    return root
+
+
+@pytest.fixture
+def encoder_frames(tmp_path):
+    """Write calibrated display pixels for encoder input-validation units.
+
+    Returns
+    -------
+    list of pathlib.Path
+        One TIFF with a known acquired volume interval.
+    """
+    import numpy as np
+    import tifffile
+
+    path = tmp_path / "projection_t0.tiff"
+    tifffile.imwrite(
+        path, np.zeros((8, 10), np.uint8), metadata={"volume_interval_ms": 500}
+    )
+    return [path]
+
+
+@pytest.fixture
+def acquisition_link(request, export_image_input, tmp_path):
+    """Persist source-link variants using the production processing journal.
+
+    Returns
+    -------
+    types.SimpleNamespace
+        Processed path, source store and optional explicit acquisition override.
+    """
+    from types import SimpleNamespace
+
+    from opm_processing.dataio.processing_state import ProcessingState
+
+    kind = request.param
+    source = export_image_input.path
+    processed = tmp_path / "linked_deskewed.ome.zarr"
+    if kind not in ("missing", "override"):
+        count = 2 if kind == "ambiguous" else 1
+        for index in range(count):
+            state = ProcessingState.create(
+                tmp_path / f"linked_{index}.processing.json", source
+            )
+            state.initialize_run(processed, configuration={}, overwrite=True)
+            if kind == "relative":
+                state.document["source"]["path"] = source.name
+                state.save()
+            elif kind in (
+                "moved",
+                "copied",
+                "windows-moved",
+                "external",
+                "relative-external",
+            ):
+                historical = tmp_path / "original-location" / source.name
+                if kind == "copied":
+                    import shutil
+
+                    shutil.copytree(source, historical)
+                elif kind in ("external", "relative-external"):
+                    assert source.resolve().is_relative_to(tmp_path.resolve())
+                    assert historical.is_relative_to(tmp_path.resolve())
+                    historical.parent.mkdir()
+                    source.rename(historical)
+                    source = historical
+                state.document["source"]["path"] = (
+                    rf"F:\original-location\{source.name}"
+                    if kind == "windows-moved"
+                    else str(
+                        historical.relative_to(tmp_path)
+                        if kind == "relative-external"
+                        else historical
+                    )
+                )
+                state.save()
+    return SimpleNamespace(processed=processed, source=source, kind=kind)

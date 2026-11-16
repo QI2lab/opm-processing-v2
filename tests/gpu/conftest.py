@@ -20,9 +20,15 @@ def cupy_gpu():
         pytest.skip(message)
     device = cp.cuda.Device(0)
     device.use()
+    pool = cp.get_default_memory_pool()
+    previous_limit = pool.get_limit()
+    pool.set_limit(size=min(previous_limit or 8 * 1024**3, 8 * 1024**3))
     cp.empty(1)
     device.synchronize()
-    return cp
+    try:
+        yield cp
+    finally:
+        pool.set_limit(size=previous_limit)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -43,3 +49,12 @@ def torch_gpu(cupy_gpu):
     if not torch.cuda.is_available():
         pytest.skip("PyTorch CUDA is unavailable for BaSiC fitting")
     return torch
+
+
+@pytest.fixture(scope="session")
+def nvenc_gpu(cupy_gpu):
+    """Require the installed encoder on the same qualified CUDA device."""
+    import PyNvVideoCodec as nvc
+
+    nvc.GetEncoderCaps(0, "h264")
+    return nvc

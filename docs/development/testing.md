@@ -10,7 +10,8 @@ uv run --no-sync python -m pytest tests/gpu --strict-markers -q
 ```
 
 GitHub Actions runs the selected CPU numerical core, three projection-writer
-routes and resume/restart checks. BaSiC fitting tests run only in the GPU suite;
+routes, restored projection/color/sequence/AO units and resume/restart checks.
+BaSiC fitting tests run only in the GPU suite;
 cached-field correction and metadata checks remain on CPU.
 The manual Science validation workflow provides the larger science selections
 and full CPU/GPU suites on a qualified runner. GPU tests skip when CuPy or CUDA
@@ -31,6 +32,9 @@ of those components against the same original physical truth.
 | Behavior | Primary owner |
 | --- | --- |
 | Reconstruction recovery and noise | GPU `test_rlgc_physics.py::test_tiled_gc_recovers_noisy_extended_objects_without_rl_noise` (24 cases) |
+| Known object, fluorescence, localization and missing planes | GPU `test_rlgc_undersampled.py`; actual saved objects in `test_acquisition_deconvolution.py` |
+| Points, dim backgrounds, camera noise and planar recovery | GPU `test_rlgc_recovery.py` |
+| Directional Rayleigh pairs and independent camera likelihood | Focused GPU `test_rlgc_physics.py` units |
 | RL updates, consensus, KL and continuation | Focused GPU RLGC units; scalar FFT/KL operators in `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Detector response and allocation fallback | GPU `test_rlgc_detector_response.py` units |
@@ -39,6 +43,9 @@ of those components against the same original physical truth.
 | Pair correlation, aliases and retries | GPU registration units; CPU registration units own geometry and graph solving |
 | Metadata, time, ROI selection and checkpoint decisions | Focused CPU units; corresponding workflows own persistence and recovery |
 | ROI crop planning and local registration context | CPU `test_roi.py` geometry units |
+| Physical projection scale, brightness and color | CPU `test_export_projections.py` and `test_depth_color.py` |
+| Video pixels, frame order and calibrated color | CPU `test_encode_projections.py` and `test_cli_helpers.py`; GPU NVENC units and `test_cli_video.py` |
+| ROI AO coverage and recorded depths | CPU `test_roi_ao.py` |
 
 Five main writer-backed integrations exercise representative processing routes:
 
@@ -64,12 +71,24 @@ science selection includes the BaSiC fitting tests, all 24
 noisy RLGC units and the five main numerical integrations; the full suite also
 runs the focused workflow checks.
 
+The restored planar and scan-object workflows retain source-error, photon-count,
+localization, time/channel, stage-direction and saved-coordinate checks. They use
+the real acquisition writer and generate inverse PSFs inside processing. Full
+camera fields provide complete optical context around the restored sources.
+The existing pipeline fixture checks every persisted block against the actual
+formatted pixels and requires each channel PSF to be generated once per run.
+The restoration map and deliberate API adaptations are recorded in
+[`docs/test-refactor-audit/RESTORATION.md`](../test-refactor-audit/RESTORATION.md).
+
 Shared fixtures provide controlled metadata, file structures and pixel arrays.
 Tests use production algorithms and installed packages. Synthetic acquisitions
 share production optics through the forward model in `tests/simulation/`.
 Bounded session caches retain only immutable optical expectations and fixed camera
 realizations. Writable acquisitions, outputs, checkpoints and observers remain
 function-scoped. Small-array thread limits apply only to analytical unit fixtures.
+The CUDA fixture caps the CuPy pool at 8 GiB, preserves any smaller existing cap,
+and releases module work buffers. Individual allocation tests set smaller limits.
+This is a CuPy allocation cap, not a limit on independent library allocators.
 Coverage can be recorded during these same runs with `-p pytest_cov --cov
 --cov-branch --cov-context=test`. Keep CPU and GPU coverage data separately before
 combining results from the same commit; test contexts distinguish unit ownership

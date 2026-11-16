@@ -3,6 +3,7 @@
 import importlib
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from hashlib import sha256
 from types import SimpleNamespace
 
 import numpy as np
@@ -107,18 +108,45 @@ def pipeline_runner(
             )
         deskew_tiles = set()
         deconvolution_runs = []
+        generated_psfs = []
+        saved_blocks = []
         with monkeypatch.context() as execution:
+            write_channel = module.write_processed_channel
+
+            def observe_write(target, value):
+                """Keep the expected bytes from real formatting and execute the real write."""
+                formatted = module.format_processed_output(value, True)
+                digest = sha256(np.ascontiguousarray(formatted)).digest()
+                result = write_channel(target, value)
+                saved_blocks.append((target, digest))
+                return result
+
+            execution.setattr(module, "write_processed_channel", observe_write)
             if deconvolve:
                 solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
+                optics = importlib.import_module(
+                    "opm_processing.imageprocessing.opmpsf"
+                )
+                generate = optics.generate_skewed_psf
+
+                def observe_psf(*args, **kwargs):
+                    """Generate each actual channel kernel and observe its reuse."""
+                    result = generate(*args, **kwargs)
+                    generated_psfs.append(result)
+                    return result
+
+                execution.setattr(optics, "generate_skewed_psf", observe_psf)
                 reconstruct = solver.rlgc
 
                 def observe_reconstruction(*args, **kwargs):
                     """Observe real reconstruction shapes and acquired predictions."""
+                    assert any(args[1] is psf for psf in generated_psfs)
                     consume = kwargs["on_reconstructed_chunk"]
                     output_shape = None
 
                     def observe_core(core, start, end):
                         nonlocal output_shape
+                        assert core.dtype == np.float32 and core.flags.c_contiguous
                         assert start == (0 if output_shape is None else output_shape[0])
                         output_shape = (end, *core.shape[1:])
                         return consume(core, start, end)
@@ -146,6 +174,15 @@ def pipeline_runner(
             execution.setattr(module, "interpolate_rows", record_tile)
             source = dataset.path.parent if live is not None else dataset.path
             invoke_cli("process", source, **options)
+        assert saved_blocks
+        if deconvolve:
+            assert len(generated_psfs) == dataset.raw_data.shape[2]
+        persisted_blocks = len(saved_blocks)
+        for target, digest in saved_blocks:
+            assert (
+                sha256(np.ascontiguousarray(target.read().result())).digest() == digest
+            )
+        saved_blocks.clear()
         directory = dataset.path.parent if output is None else output
         stem = acquisition_stem(dataset.path)
         processed = (
@@ -189,6 +226,7 @@ def pipeline_runner(
             output=directory / f"{stem}_fused.ome.zarr",
             deskew_tiles=deskew_tiles,
             deconvolution_runs=deconvolution_runs,
+            persisted_blocks=persisted_blocks,
         )
 
     return run

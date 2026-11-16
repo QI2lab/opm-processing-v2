@@ -309,6 +309,21 @@ def test_subsampling_selects_the_same_physical_exposures(
     np.testing.assert_allclose(coarse, dense[::factor], rtol=1e-6, atol=1e-10)
 
 
+def test_pixel_quadrature_convergence(independent_photon_scene_factory):
+    """Retain the original simulator integration error bound on a fixed fine scene."""
+    scene = independent_photon_scene_factory(spacing=0.025)
+    acquisition = Acquisition(
+        scene.axes, acquisition_shape(scene), output="expectation"
+    )
+    images = [
+        forward_model(
+            scene.density, acquisition, replace(scene.microscope, pixel_samples=n)
+        )
+        for n in (3, 5)
+    ]
+    assert np.linalg.norm(images[0] - images[1]) / np.linalg.norm(images[1]) < 0.005
+
+
 @pytest.mark.parametrize("angle", [30, 38])
 @pytest.mark.parametrize("step", [0.2, 0.4, 0.8])
 def test_oblique_pixel_coordinates_match_linear_field(

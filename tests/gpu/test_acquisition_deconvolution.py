@@ -6,7 +6,9 @@ from hashlib import sha256
 
 import numpy as np
 import pytest
+from scipy.interpolate import interp1d
 from scipy.special import kl_div
+from skimage.metrics import normalized_root_mse
 from yaozarrs import open_group
 
 from opm_processing.dataio.acquisition import (
@@ -22,6 +24,212 @@ from opm_processing.dataio.processing_state import (
     ProcessingState,
     processing_state_path,
 )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "planar_camera_acquisition", ["projection", "mirror", "stage"], indirect=True
+)
+def test_planar_deconvolution_recovers_saved_emitters_in_every_series(
+    cupy_gpu,
+    planar_camera_acquisition,
+    invoke_cli,
+):
+    """Preserve original planar object, photon and location bounds through real I/O."""
+    case = planar_camera_acquisition
+    invoke_cli(
+        "process",
+        case.dataset.path,
+        deconvolve=True,
+        flatfield_correction=False,
+        save_float32=True,
+        create_fused_max_projection=False,
+        max_projection=False,
+    )
+    suffix = "projection" if case.mode == "projection" else "2d"
+    output = open_position_collection(
+        case.dataset.path.parent / f"planar_points_decon_{suffix}.ome.zarr"
+    )
+    for position, array in enumerate(output.arrays):
+        saved = array.read().result()
+        for time, channel in np.ndindex(2, 2):
+            recovered = saved[time, channel]
+            truth = case.truth[time, position, channel]
+            observed = case.photons[time, position, channel]
+            assert np.mean((recovered - truth) ** 2) < np.mean((observed - truth) ** 2)
+            np.testing.assert_allclose(recovered.sum(), observed.sum(), rtol=0.1)
+            for row, column in case.points_yx:
+                region = recovered[0, row - 2 : row + 3, column - 2 : column + 3]
+                assert np.unravel_index(np.argmax(region), region.shape) == (2, 2)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["mirror", "stage"])
+@pytest.mark.parametrize("factor", [1, 2], ids=["native", "sparse2"])
+def test_saved_objects_preserve_flux_positions_and_all_series(
+    cupy_gpu,
+    complete_sparse_optical_volume,
+    camera_calibration,
+    opm_v2_acquisition_factory,
+    invoke_cli,
+    monkeypatch,
+    mode,
+    factor,
+):
+    """Check actual object accuracy before persisting every acquired time/channel."""
+    from dataclasses import replace
+
+    from opm_processing.imageprocessing import rlgc
+    from opm_processing.imageprocessing.opmpsf import (
+        camera_grid_center,
+        get_skewed_coords,
+    )
+    from tests.simulation.camera import digitize
+
+    truth, beads, _, expectation = complete_sparse_optical_volume
+    camera = replace(camera_calibration, read_noise_e=0)
+    scales = np.asarray(((1.0, 2.0), (0.5, 1.5)))
+    raw = np.stack(
+        [
+            np.stack(
+                [
+                    digitize(
+                        expectation[::factor] * scales[time, channel],
+                        camera,
+                        seed=637 + 2 * time + channel,
+                    )
+                    for channel in range(2)
+                ]
+            )
+            for time in range(2)
+        ]
+    )[:, None]
+    assert raw.max() < np.iinfo(np.uint16).max
+    if mode == "stage":
+        raw = raw[:, :, :, ::-1].copy()
+    dataset = opm_v2_acquisition_factory(
+        raw,
+        name="known_sparse",
+        mode=mode,
+        channels=(
+            ChannelMetadata(0, "561 + 637", None, 10.0, 10.0),
+            ChannelMetadata(1, "637", None, 10.0, 10.0),
+        ),
+        scan_axis_step_um=0.4 * factor,
+        camera_offset=camera.offset_adu,
+        camera_conversion=camera.electrons_per_adu,
+        camera_read_noise_e=0,
+        stage_positions_zxy=((0.0, 0.0, 0.0),),
+    )
+    reconstruct = rlgc.rlgc
+    accepted = []
+
+    def observe_object(image, psf, *args, **kwargs):
+        """Assemble actual finalized cores while executing the original consumer."""
+        obj = np.empty_like(truth)
+        consume = kwargs["on_reconstructed_chunk"]
+        written = 0
+
+        def observe_core(core, start, end):
+            nonlocal written
+            assert start == written
+            obj[start:end] = core
+            written = end
+            return consume(core, start, end)
+
+        result = reconstruct(
+            image, psf, *args, **dict(kwargs, on_reconstructed_chunk=observe_core)
+        )
+        assert result is None and written == truth.shape[0]
+        accepted.append((image.copy(), obj))
+        return result
+
+    monkeypatch.setattr(rlgc, "rlgc", observe_object)
+    invoke_cli(
+        "process",
+        dataset.path,
+        deconvolve=True,
+        save_float32=True,
+        max_projection=False,
+        create_fused_max_projection=False,
+        z_downsample_level=1,
+        crop_after_deskew=False,
+    )
+    assert len(accepted) == scales.size
+    output = dataset.path.parent / "known_sparse_decon_deskewed.ome.zarr"
+    collection = open_position_collection(output)
+    saved = collection.arrays[0]
+    assert saved.shape[:2] == scales.shape
+    assert collection.voxel_size_um == (0.115, 0.115, 0.115)
+    np.testing.assert_array_equal(
+        collection.stage_positions_zxy, dataset.metadata.stage_positions_zxy
+    )
+    coordinates = get_skewed_coords(truth.shape, 0.115, 0.4, np.deg2rad(30))
+    coordinates = tuple(value - value.mean() for value in coordinates)
+    center_zyx = camera_grid_center(truth.shape, 0.115, 0.4, 30)
+    if mode == "stage":
+        center_zyx[1] -= (raw.shape[-3] - 1) * dataset.metadata.scan_axis_step_um
+    saved_axes = tuple(
+        origin + np.arange(size) * spacing
+        for origin, size, spacing in zip(
+            collection.spatial_origins_zyx_um[0],
+            saved.shape[-3:],
+            collection.voxel_size_um,
+            strict=True,
+        )
+    )
+    saved_coordinates = np.meshgrid(*saved_axes, indexing="ij", sparse=True)
+    for (time, channel), (measured, obj) in zip(
+        np.ndindex(scales.shape), accepted, strict=True
+    ):
+        expected = truth * scales[time, channel]
+        baseline = interp1d(np.arange(measured.shape[0]), measured, axis=0)(
+            np.arange(truth.shape[0]) / factor
+        )
+        actual = saved[time, channel].read().result()
+        assert np.isfinite(actual).all() and actual.min() >= 0
+        assert normalized_root_mse(expected, obj) < 0.9 * normalized_root_mse(
+            expected, baseline
+        )
+        # Samples are photon counts per voxel, not a fluorescence density.
+        np.testing.assert_allclose(obj.sum(), expected.sum(), rtol=0.1)
+        np.testing.assert_allclose(actual.sum(), expected.sum(), rtol=0.1)
+        for bead in beads:
+            region = (
+                sum(
+                    (value - position) ** 2
+                    for value, position in zip(coordinates, bead, strict=True)
+                )
+                < 0.6**2
+            )
+            reference = expected * region
+            reference_xyz = np.array(
+                [np.sum(reference * value) / reference.sum() for value in coordinates]
+            )
+            target_zyx = reference_xyz[::-1] + center_zyx
+            aperture = (
+                sum(
+                    (value - position) ** 2
+                    for value, position in zip(
+                        saved_coordinates, target_zyx, strict=True
+                    )
+                )
+                < 0.6**2
+            )
+            mass = actual * aperture
+            assert mass.sum() > 0
+            centroid = np.array(
+                [np.sum(mass * value) / mass.sum() for value in saved_coordinates]
+            )
+            assert np.linalg.norm(centroid - target_zyx) < 0.15
+    state = ProcessingState.read(
+        processing_state_path(dataset.path.parent, "known_sparse")
+    )
+    assert state.completed_tiles(output) == set(np.ndindex(2, 1))
+    assert state.run(output)["reconstruction"] == {
+        "shape_syx": list(truth.shape),
+        "scan_axis_step_um": 0.4,
+    }
 
 
 @pytest.mark.integration

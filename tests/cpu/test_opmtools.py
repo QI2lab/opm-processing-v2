@@ -404,3 +404,18 @@ def test_saved_deskew_retains_complete_z_extent(
     if case.roi is None:
         width = case.acquisition.index_sizes["x"]
         np.testing.assert_array_equal(fusion._tile_profiles[0][2][width:], 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shape,step", [((73, 65, 49), 0.2), ((49, 65, 49), 0.4)])
+def test_deskew_preserves_known_object_photon_counts(shape, step):
+    """Preserve per-voxel photon counts without treating them as a density."""
+    from tests.simulation.objects import fluorescent_specimen
+
+    truth, _ = fluorescent_specimen(shape, step)
+    saved = orthogonal_deskew(
+        truth, theta=30, distance=step, pixel_size=0.115, downsample_factor=1
+    )
+    np.testing.assert_allclose(
+        saved.sum(dtype=np.float64), truth.sum(dtype=np.float64), rtol=0.1
+    )

@@ -7,6 +7,7 @@ from hashlib import sha256
 
 import numpy as np
 import pytest
+from scipy import ndimage
 from scipy.special import kl_div
 
 
@@ -709,3 +710,95 @@ def test_saved_fluorescence_with_detector_response(
     np.testing.assert_array_equal(
         saved, format_processed_output(accepted[0], False).reshape(saved.shape)
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("crop_scan", (4, 20))
+@pytest.mark.parametrize("seed", (31, 83))
+def test_detector_response_recovers_point_flux(
+    cupy_gpu, crop_scan, seed, production_forward_predictions
+):
+    """Recover known emitters from integer Poisson draws under a varying response."""
+    solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
+    z, y, x = np.mgrid[-2:3, -3:4, -3:4]
+    psf = np.exp(-0.5 * (z**2 + (y / 1.5) ** 2 + (x / 1.5) ** 2)).astype(np.float32)
+    psf /= psf.sum()
+    truth = np.zeros((9, 35, 37), np.float32)
+    truth[3, 10, 10], truth[6, 25, 27] = 20000, 30000
+    response = np.broadcast_to(np.linspace(0.25, 2, 37, dtype=np.float32), (35, 37))
+    expectation = response * (ndimage.convolve(truth, psf, mode="reflect") + 0.25)
+    measured = np.random.default_rng(seed).poisson(expectation).astype(np.float32)
+    actual = solver.rlgc(
+        measured, psf, crop_scan=crop_scan, detector_response=response, verbose=0
+    )
+    prediction = production_forward_predictions[-1]["prediction"]
+    baseline = ndimage.convolve(measured / response, psf, mode="reflect") * response
+    assert kl_div(expectation, prediction).sum() < kl_div(expectation, baseline).sum()
+    for point in ((3, 10, 10), (6, 25, 27)):
+        neighborhood = actual[tuple(slice(p - 1, p + 2) for p in point)]
+        assert np.unravel_index(np.argmax(neighborhood), neighborhood.shape) == (
+            1,
+            1,
+            1,
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "roi_preview", [("mirror", 1, False), ("stage", 2, False)], indirect=True
+)
+def test_roi_cli_deconvolves_every_timepoint_and_channel(
+    cupy_gpu, roi_preview, invoke_cli, monkeypatch, tmp_path
+):
+    """Retain all measured spectral/time samples through physical-PSF ROI RLGC."""
+    from opm_processing import export_rois
+    from opm_processing.dataio.deconvolution import scan_upsample_from_metadata
+    from opm_processing.dataio.position_collection import open_image_array
+    from opm_processing.dataio.processing_state import ProcessingState
+
+    case = roi_preview
+    solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
+    solve_chunk = solver._rlgc_once
+    chunks = []
+
+    def observe_chunk(image, psf, *args, **kwargs):
+        """Complete the real chunk solver and check its raw camera-space extent."""
+        result = solve_chunk(image, psf, *args, **kwargs)
+        chunks.append((image.shape, psf.shape, kwargs.get("storage")))
+        return result
+
+    monkeypatch.setattr(solver, "_rlgc_once", observe_chunk)
+    bounds = (3, 12, 2, 10)
+    monkeypatch.setattr(export_rois, "select_rois", lambda source, shape: [bounds])
+    destination = tmp_path / "selected"
+    invoke_cli(
+        "export-rois",
+        case.preview,
+        output=destination,
+        deconvolve=True,
+        save_float32=True,
+        decon_verbose=0,
+        decon_crop_scan=4 if case.positions > 1 else None,
+        registration_channel=1,
+    )
+    directory = destination / "roi_001"
+    image = open_image_array(directory / "sample_fused.ome.zarr").read().result()
+    assert image.shape[:2] == case.dataset.metadata.shape[:3:2]
+    assert image.shape[-2:] == (bounds[1] - bounds[0], bounds[3] - bounds[2])
+    assert image.dtype == np.float32 and np.isfinite(image).all()
+    assert np.all(image.max(axis=(2, 3, 4)) > 0)
+    state = ProcessingState.read(directory / "sample.processing.json")
+    tiles = directory / "sample_decon_deskewed.ome.zarr"
+    assert state.completed_channels(tiles) == set(np.ndindex(2, case.positions, 2))
+    factor = scan_upsample_from_metadata(case.dataset.metadata)
+    raw_shape = case.dataset.raw_data.shape[-3:]
+    assert len(chunks) >= 2 * case.positions * 2
+    for shape, psf_shape, storage in chunks:
+        assert storage == "gpu"
+        assert shape[1] == raw_shape[1]
+        assert shape[2] <= raw_shape[2]
+        if case.positions > 1:
+            limit = max(1, 4 // factor) + 2 * int(np.ceil(psf_shape[0] / factor))
+            assert shape[0] <= min(raw_shape[0], limit + int(factor > 1))
+    settings = state.run(tiles)["configuration"]["deconvolution"]
+    assert settings["read_noise"] == roi_preview.truth.microscope.camera.read_noise_e

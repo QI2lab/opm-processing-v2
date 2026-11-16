@@ -113,6 +113,29 @@ def test_illumination_signal_check_stops_after_32_nonempty_candidates():
 
 
 @pytest.mark.unit
+def test_disabled_empty_check_does_not_prescan_tiles():
+    """Observe actual TensorStore reads and require none when filtering is disabled."""
+    from opm_processing.process import build_illumination_signal_decisions
+
+    source = ts.array(np.full((1, 2, 3, 4, 5, 6), 100, np.uint16))
+    reads = []
+
+    def observe_read(domain, array, _parameters):
+        """Serve real source pixels while recording upstream storage requests."""
+        reads.append(domain)
+        array[...] = source[domain].read().result()
+
+    datastore = ts.virtual_chunked(observe_read, dtype=source.dtype, shape=source.shape)
+    assert (
+        build_illumination_signal_decisions(
+            datastore, np.zeros(2, np.int64), 100, 1, None, 0.01, detector_gain_x=None
+        )
+        is None
+    )
+    assert reads == []
+
+
+@pytest.mark.unit
 def test_processing_contract_uses_uint16_raw_float32_intermediates_and_final_cast(
     camera_gain_profile,
 ):

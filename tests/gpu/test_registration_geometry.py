@@ -16,6 +16,30 @@ from opm_processing.imageprocessing.tilefusion import (
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cupy_gpu")]
 
 
+def test_registration_fits_bounded_gpu_workspace(
+    cupy_gpu, aperiodic_registration_object
+):
+    """Retain the 512-MiB limit through the public upstream registration path."""
+    field = aperiodic_registration_object((24, 384, 128), seed=822).astype(np.float32)
+    pool = cupy_gpu.get_default_memory_pool()
+    plans = cupy_gpu.fft.config.get_plan_cache()
+    plans.clear()
+    pool.free_all_blocks()
+    previous_limit = pool.get_limit()
+    pool.set_limit(size=min(previous_limit or 512 * 2**20, 512 * 2**20))
+    try:
+        measured, score = TileFusion.register_and_score(
+            field, field.copy(), win_size=7, max_shift=(3, 9, 7)
+        )
+        np.testing.assert_allclose(measured, (0, 0, 0), atol=1e-6, rtol=0)
+        assert score == pytest.approx(1, abs=1e-6)
+        assert pool.total_bytes() <= 512 * 2**20
+    finally:
+        plans.clear()
+        pool.free_all_blocks()
+        pool.set_limit(size=previous_limit)
+
+
 @pytest.mark.parametrize("shape", [(17, 19), (7, 17, 19)])
 @pytest.mark.parametrize(
     ("blank_side", "level"),
