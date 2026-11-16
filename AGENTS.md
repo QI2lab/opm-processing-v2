@@ -3,6 +3,14 @@
 These are requirements, not suggestions. If a change cannot comply, stop and
 explain the conflict. Do not invent an exception or weaken these rules.
 
+If you discover that your own proposed or ongoing action violates a requirement,
+STOP IMMEDIATELY and report it to the user before any further work on that action.
+Identify the violated rule, the action and files involved, and any changes already
+made. Do not keep editing, testing, or committing the violating approach. Resume
+only with a compliant approach; if none is available, remain stopped and request
+guidance. Finding an existing violation during an authorized audit is a finding
+to report, not permission to rewrite the algorithm.
+
 - Use upstream numerical implementations. Do not introduce custom numerical
   algorithms, registration/correlation or FFT implementations, GPU kernels, or
   replacements for library functions unless the user explicitly requests that
