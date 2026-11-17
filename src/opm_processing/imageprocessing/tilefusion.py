@@ -3432,26 +3432,50 @@ class TileFusion:
             values = layer[0][valid]
         else:
             voxel_count = math.prod(int(value) for value in upper - lower)
-            if 16 * voxel_count > 0.8 * psutil.virtual_memory().available:
-                raise MemoryError("Insufficient RAM to combine a complete depth layer.")
-            bounds = tuple(
-                int(value) for pair in zip(lower, upper, strict=True) for value in pair
-            )
+            capacity = min(voxel_count, sum(math.prod(shape) for shape in shapes))
+            if (
+                capacity * self.output_dtype.itemsize
+                > 0.8 * psutil.virtual_memory().available
+            ):
+                raise MemoryError(
+                    "Insufficient RAM for complete depth histogram samples."
+                )
+            values = np.empty(capacity, dtype=self.output_dtype)
             contributors = [
                 (tile, tuple(origin))
                 for tile, origin in zip(active, origins, strict=True)
             ]
-            numerator, weights = self._accumulate_fusion_tiles(
-                bounds, contributors, channel
-            )
-            layer = (
-                numerator
-                if numerator.dtype == self.output_dtype
-                else np.empty(numerator.shape, dtype=self.output_dtype)
-            )
-            _normalize_block(numerator, weights, layer)
-            del numerator
-            values = layer[0][weights[0] > 0]
+            count = 0
+            z_step = self._fusion_z_step(int(upper[0] - lower[0]), output_chunk_z=1)
+            for z0 in range(int(lower[0]), int(upper[0]), z_step):
+                z1 = min(z0 + z_step, int(upper[0]))
+                block_y, block_x = self._fusion_block_shape(
+                    z1 - z0, int(upper[1] - lower[1]), int(upper[2] - lower[2])
+                )
+                for y0 in range(int(lower[1]), int(upper[1]), block_y):
+                    for x0 in range(int(lower[2]), int(upper[2]), block_x):
+                        bounds = (
+                            z0,
+                            z1,
+                            y0,
+                            min(y0 + block_y, int(upper[1])),
+                            x0,
+                            min(x0 + block_x, int(upper[2])),
+                        )
+                        numerator, weights = self._accumulate_fusion_tiles(
+                            bounds, contributors, channel
+                        )
+                        layer = (
+                            numerator
+                            if numerator.dtype == self.output_dtype
+                            else np.empty(numerator.shape, dtype=self.output_dtype)
+                        )
+                        _normalize_block(numerator, weights, layer)
+                        block_values = layer[0][weights[0] > 0]
+                        values[count : count + block_values.size] = block_values
+                        count += block_values.size
+                        del numerator, weights, layer, block_values
+            values = values[:count]
         if np.issubdtype(values.dtype, np.floating) and not np.isfinite(values).all():
             raise ValueError(
                 "Nonfinite processed intensities in depth histogram matching."
@@ -4106,20 +4130,25 @@ class TileFusion:
         ]
         return self._multiscale_arrays["0"], write_block_shape
 
-    def _fusion_z_step(self, z_size: int) -> int:
+    def _fusion_z_step(self, z_size: int, *, output_chunk_z: int | None = None) -> int:
         """Choose an input-aware Z depth that still permits aligned Y/X blocks.
 
         Parameters
         ----------
         z_size : int
             Output Z extent available to the fusion slab.
+        output_chunk_z : int or None
+            Required storage alignment. None uses the prepared output's chunks;
+            histogram assembly uses one before the output image exists.
 
         Returns
         -------
         int
             Z slab size fitting the memory budget and requested output extent.
         """
-        output_chunk_z = max(1, int(self._output_chunk_z))
+        if output_chunk_z is None:
+            output_chunk_z = self._output_chunk_z
+        output_chunk_z = max(1, int(output_chunk_z))
         target_z = min(
             int(z_size),
             max(int(self._input_chunk_zyx[0]), output_chunk_z),

@@ -81,6 +81,10 @@ deskew padding is excluded, while valid zero-intensity observations remain in
 the histogram. Combined layers retain the processed output dtype: uint16 inputs
 use the upstream integer histogram path and a lookup table of at most 65,536
 entries; float32 inputs retain floating-point precision.
+Multi-tile layers use the existing RAM-bounded fusion block planner to assemble
+their supported intensity vectors. Blend numerators and weights are limited to
+those blocks and released before the next block. All supported
+pixels still contribute to the same global histogram, including valid zeros.
 The upstream `match_histograms` implementation supplies the
 intensity mapping. cuCIM is preferred when its estimated workspace fits GPU
 memory; scikit-image handles volumes that do not fit or encounter a GPU allocation
