@@ -102,6 +102,7 @@ jobs:
           tests/gpu/test_rlgc_physics.py::test_sparse_rl_matches_independent_cpu_updates
           tests/gpu/test_rlgc_physics.py::test_fft_tiling_preserves_rlgc_updates
           tests/gpu/test_rlgc_physics.py::test_generated_psf_camera_reconstruction
+          tests/gpu/test_rlgc_physics.py::test_physical_specimens_reconstruct_independent_camera_data
           tests/gpu/test_rlgc_physics.py::test_native_gc_directional_rayleigh_pair
           tests/gpu/test_rlgc_detector_response.py::test_tiled_consensus_recovers_known_blurred_object
           tests/gpu/test_rlgc_detector_response.py::test_nonuniform_response_preserves_uniform_fluorescence

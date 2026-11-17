@@ -694,12 +694,12 @@ def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
     )
 
     @lru_cache(maxsize=2)
-    def create(kind, shape, integration):
+    def create(kind, shape, integration, *, large=True):
         """Sample the original object and its finite optical support once."""
         microscope = microscope_parameters
         scene = independent_photon_scene_factory(
             kind,
-            large=True,
+            large=large,
             integration_scan_planes=shape[0] if integration else None,
         )
         sensor_axes = centered_sensor_axes(
@@ -755,6 +755,50 @@ def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
         return source, dark
 
     return create
+
+
+@pytest.fixture(
+    scope="session",
+    params=[
+        pytest.param((kind, profile, budget), id=f"{kind}-{profile}-dose{budget}")
+        for kind in ("points", "line-pairs", "sphere", "siemens-star")
+        for profile in ("uniform", "edge-taper")
+        for budget in range(3)
+    ],
+)
+def physical_camera_sample(
+    request,
+    simulation_parameters,
+    independent_photon_scene_factory,
+    simulated_camera,
+    noisy_scene_masks,
+):
+    """Share the historical four-specimen, illumination and photon-dose matrix."""
+    from tests.simulation.scenes import acquisition_shape
+
+    kind, profile, budget_index = request.param
+    scene = independent_photon_scene_factory(kind)
+    shape = acquisition_shape(scene, include_psf=True)
+    budget = tuple(simulation_parameters["photon_budgets"][budget_index])
+    seed = simulation_parameters["camera_seed"]
+    observation = simulated_camera(
+        shape,
+        kind=kind,
+        illumination_profile=profile,
+        conversion=scene.microscope.camera.electrons_per_adu,
+        budget=budget,
+        seed=seed,
+    )
+    source, dark = noisy_scene_masks(kind, shape, False, large=False)
+    assert source.any() and dark.any()
+    return SimpleNamespace(
+        observation=observation,
+        source=source,
+        dark=dark,
+        profile=profile,
+        budget=budget,
+        seed=seed,
+    )
 
 
 @pytest.fixture(scope="session")

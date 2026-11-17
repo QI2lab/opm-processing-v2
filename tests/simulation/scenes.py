@@ -113,13 +113,18 @@ def prepare_scene(
     )
 
 
-def acquisition_shape(scene: OpticalScene) -> tuple[int, int, int]:
+def acquisition_shape(
+    scene: OpticalScene, *, include_psf: bool = False
+) -> tuple[int, int, int]:
     """Cover the full optical field with shared endpoints for factors 1, 3 and 4.
 
     Parameters
     ----------
     scene : OpticalScene
         Specimen support and declared acquisition sampling.
+    include_psf : bool
+        Include the full convolution halo and half a sensor pixel around the
+        object domain, including targets whose fluorescence reaches its edges.
 
     Returns
     -------
@@ -128,7 +133,11 @@ def acquisition_shape(scene: OpticalScene) -> tuple[int, int, int]:
     """
     p = scene.microscope
     theta = np.deg2rad(p.angle_deg)
-    hz, hy, hx = (axis[-1] for axis in scene.axes)
+    extent = np.array([axis[-1] for axis in scene.axes])
+    if include_psf:
+        extent += np.array([axis[-1] for axis in scene.psf_axes])
+        extent += p.pixel_size_um / 2 * np.array((np.sin(theta), np.cos(theta), 1))
+    hz, hy, hx = extent
     if p.scan_endpoint_divisor < 2 or p.scan_endpoint_divisor % 2:
         raise ValueError("Scan endpoint divisor must be a positive even integer")
     half_divisor = p.scan_endpoint_divisor // 2

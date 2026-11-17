@@ -416,6 +416,57 @@ def test_sparse_rl_matches_independent_cpu_updates(
     np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
 
 
+@pytest.mark.parametrize("factor", [1, 3], ids=["native", "sparse3"])
+def test_physical_specimens_reconstruct_independent_camera_data(
+    cupy_gpu,
+    physical_camera_sample,
+    factor,
+):
+    """Reconstruct every historical specimen/dose/profile using its proper camera model."""
+    from opm_processing.imageprocessing.rlgc import rlgc
+    from tests.simulation.camera_likelihood import camera_log_likelihood
+    from tests.simulation.forward_model import camera_psf
+
+    case = physical_camera_sample
+    observation = case.observation
+    camera = observation.microscope.camera
+    expected = observation.expectation
+    kernel, _ = camera_psf(observation.microscope)
+    measured = camera_correct(
+        observation.raw[::factor], camera.offset_adu, camera.electrons_per_adu
+    )
+    np.maximum(measured, 0, out=measured)
+    recovered = rlgc(
+        measured,
+        kernel,
+        read_noise=camera.read_noise_e,
+        scan_upsample_factor=factor,
+        boundary="zero",
+    )
+    assert recovered.shape == expected.shape
+    assert np.isfinite(recovered).all() and recovered.min() >= 0
+    positions = np.arange(measured.shape[0]) * factor
+    baseline = interp1d(positions, measured, axis=0)(np.arange(expected.shape[0]))
+    predicted, blurred = (
+        np.maximum(fftconvolve(volume, kernel, mode="same"), 0)
+        for volume in (recovered, baseline)
+    )
+    source_error = kl_div(expected[case.source], predicted[case.source]).sum()
+    baseline_error = kl_div(expected[case.source], blurred[case.source]).sum()
+    assert np.isfinite([source_error, baseline_error]).all()
+    assert source_error < baseline_error
+    # Fixed truth-defined source apertures, bounded independently of reconstruction.
+    source = np.flatnonzero(case.source)
+    indices = source[
+        np.linspace(0, source.size - 1, min(source.size, 20000), dtype=int)
+    ]
+    held_out = digitize(expected.ravel()[indices], camera, seed=case.seed + 1)
+    score = camera_log_likelihood(
+        held_out, predicted.ravel()[indices], camera
+    ) - camera_log_likelihood(held_out, blurred.ravel()[indices], camera)
+    assert score.sum() > 0
+
+
 def test_generated_psf_camera_reconstruction(
     cupy_gpu,
     production_point_acquisition,

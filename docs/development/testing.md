@@ -35,6 +35,7 @@ of those components against the same original physical truth.
 | Known object, fluorescence, localization and missing planes | GPU `test_rlgc_undersampled.py`; actual saved objects in `test_acquisition_deconvolution.py` |
 | Points, dim backgrounds, camera noise and planar recovery | GPU `test_rlgc_recovery.py` |
 | Directional Rayleigh pairs and independent camera likelihood | Focused GPU `test_rlgc_physics.py` units |
+| Full physical specimen matrix | `physical_camera_sample`: points, line pairs, meridian sphere and Siemens star; CPU `test_physical_forward_model.py` camera statistics and sampling; GPU `test_physical_specimens_reconstruct_independent_camera_data` |
 | RL updates, consensus, KL and continuation | Focused GPU RLGC units; scalar FFT/KL operators in `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Detector response and allocation fallback | GPU `test_rlgc_detector_response.py` units |

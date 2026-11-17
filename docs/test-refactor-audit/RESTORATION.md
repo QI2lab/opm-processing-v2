@@ -19,6 +19,33 @@ Optical kernels come from production functions. The real writer-backed object
 and planar workflows generate inverse kernels inside processing and include full
 PSF margins. Original numerical bounds remain explicit in the tests.
 
+The shared `physical_camera_sample` fixture also reinstates the complete specimen
+matrix from the configuration immediately before `43493e4`. Its microscope,
+specimen parameters, photon budgets and camera seed are identical to that
+archived configuration:
+
+| Specimen | Physical ground truth |
+| --- | --- |
+| Points | Two independent emitters at the recorded XYZ coordinates |
+| Line pairs | Finite 100-nm cylinders at six known spacings from 0.15 to 1.2 um |
+| Meridian sphere | 10-um sphere with twelve 1-um fluorescent meridian tubes |
+| Siemens star | Original 100-cycle, 50-nm-thick fluorescent sheet and flat central region |
+
+Each specimen runs with uniform and edge-taper excitation at all three archived
+source/background photon budgets: `(1000, 30)`, `(100, 3)` and `(10, 0)`.
+The existing physical forward model applies excitation before vectorial optical
+blur, tilted camera-pixel integration, QE, Poisson detection, calibrated read
+noise and unsigned ADC quantization. Original truth remains immutable. These
+fixtures use the full convolution halo so fluorescence at the target boundaries
+has complete optical context, including the Siemens star's square edges.
+
+CPU numerical checks exercise all 24 camera cases, their shot/read-noise moments,
+PSF margins and exact acquisition-plane selection. GPU reconstruction covers all
+48 native/sparse combinations with the fine-grid PSF and independent held-out
+camera draws. Gaussian-kernel analytical operator units remain separate from
+this physical acquisition matrix. The restored object, photon-count,
+localization and missing-plane assertions retain their existing owners.
+
 API and reference adaptations:
 
 - Calls to removed `rlgc_2d`, `rlgc_undersampled` and chunk-planner interfaces use
