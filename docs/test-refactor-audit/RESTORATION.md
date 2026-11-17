@@ -81,11 +81,3 @@ Hosted CI includes the restored CPU owners. The qualified GPU science selection
 includes the restored numerical and video families. Existing test selections are
 retained. CPU and CUDA results must be reported separately; collection and lint
 do not validate reconstruction quality.
-
-The scan-memory planner removed in `65a9dc9` and its original all-channel sizing
-and reuse test (R248) are restored. Automatic processing again estimates from
-all channel PSFs before starting a tile, with 20% device headroom and the existing
-startup allocation fallback. The planner also respects tighter CUDA pool limits;
-a second test reduces the actual pool limit without fabricating allocation
-errors. CUDA execution of these restored checks remains pending while the GPU
-is reserved for user processing.

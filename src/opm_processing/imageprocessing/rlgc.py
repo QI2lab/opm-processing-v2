@@ -495,119 +495,11 @@ def split_kl_scores(
     return tuple(_kl_div_into(predicted, half, scratch) for half in (split1, split2))
 
 
-def determine_rlgc_crop_scan(
-    image_shape: tuple[int, int, int],
-    psf_shapes: list[tuple[int, ...]] | tuple[tuple[int, ...], ...],
-    gpu_id: int = 0,
-    memory_fraction: float = 0.8,
-) -> int:
-    """Choose the largest scan crop estimated to fit available GPU memory.
-
-    The estimate includes scan processing halos, linear-convolution padding,
-    FFT workspaces, solver state, and iteration temporaries. All channel PSFs
-    are considered so the returned crop can be reused across channels.
-
-    Parameters
-    ----------
-    image_shape : tuple[int, int, int]
-        Unpadded input shape in scan, camera-Y, camera-X order.
-    psf_shapes : list[tuple[int, ...]] or tuple[tuple[int, ...], ...]
-        Shapes of every PSF that will be used during processing.
-    gpu_id : int, default=0
-        CUDA device used by RLGC.
-    memory_fraction : float, default=0.8
-        Fraction of available device/pool memory available to the solver.
-
-    Returns
-    -------
-    int
-        Retained scan-axis crop size.
-    """
-    if len(image_shape) != 3 or any(int(size) < 1 for size in image_shape):
-        raise ValueError(f"Expected a positive scan-Y-X shape, got {image_shape}")
-    if not psf_shapes:
-        raise ValueError("At least one PSF shape is required")
-    if not 0 < memory_fraction < 1:
-        raise ValueError("memory_fraction must be between 0 and 1")
-
-    normalized_psf_shapes = [
-        (1, *shape) if len(shape) == 2 else tuple(int(size) for size in shape)
-        for shape in psf_shapes
-    ]
-    if any(len(shape) != 3 for shape in normalized_psf_shapes):
-        raise ValueError("PSF shapes must be two- or three-dimensional")
-    psf_shape = tuple(
-        max(shape[axis] for shape in normalized_psf_shapes) for axis in range(3)
-    )
-
-    cp.cuda.Device(gpu_id).use()
-    free_bytes, _ = cp.cuda.runtime.memGetInfo()
-    pool = cp.get_default_memory_pool()
-    available_bytes = free_bytes + pool.free_bytes()
-    if pool.get_limit():
-        available_bytes = min(available_bytes, pool.get_limit() - pool.used_bytes())
-    memory_budget = max(0, int(available_bytes * memory_fraction))
-
-    # Reserve optical state, OTFs, FFT workspaces, split/reduction temporaries
-    # and optional detector-response buffers, before memory_fraction is applied.
-    estimated_bytes_per_voxel = 26 * np.dtype(np.float32).itemsize
-    scan_size, camera_y, camera_x = (int(size) for size in image_shape)
-    pad_y = _axis_linear_fft_padding(camera_y, psf_shape[1])
-    pad_x = _axis_linear_fft_padding(camera_x, psf_shape[2])
-    padded_y = camera_y + sum(pad_y)
-    padded_x = camera_x + sum(pad_x)
-
-    for retained_scan in range(scan_size, 0, -1):
-        if retained_scan == scan_size:
-            processing_scan = scan_size
-        else:
-            processing_scan = min(
-                scan_size,
-                retained_scan + 2 * psf_shape[0],
-            )
-        pad_scan = _axis_linear_fft_padding(processing_scan, psf_shape[0])
-        padded_scan = processing_scan + sum(pad_scan)
-        estimated_bytes = padded_scan * padded_y * padded_x * estimated_bytes_per_voxel
-        if estimated_bytes <= memory_budget:
-            return retained_scan
-    return 1
-
-
 @dataclass
 class RlgcChunkState:
-    """Store one process-local scan crop and reuse it across deconvolutions."""
+    """Reuse an allocation-tested scan crop across one tile's channels."""
 
     crop_scan: int | None = None
-
-    def determine_once(
-        self,
-        image_shape: tuple[int, int, int],
-        psf_shapes: list[tuple[int, ...]] | tuple[tuple[int, ...], ...],
-        gpu_id: int = 0,
-    ) -> int:
-        """Determine the crop only when this state has no stored value.
-
-        Parameters
-        ----------
-        image_shape : tuple[int, int, int]
-            Input image dimensions in scan, camera-Y, camera-X order.
-        psf_shapes : list[tuple[int, ...]] | tuple[tuple[int, ...], ...]
-            Point-spread function dimensions for the processed channels.
-        gpu_id : int
-            CUDA device index used for reconstruction or memory estimation.
-
-        Returns
-        -------
-        int
-            Shared retained scan size selected from the image and channel PSF dimensions.
-        """
-        if self.crop_scan is None:
-            self.crop_scan = determine_rlgc_crop_scan(
-                image_shape,
-                psf_shapes,
-                gpu_id=gpu_id,
-            )
-        return self.crop_scan
 
 
 def _split_observed_counts(
@@ -1557,9 +1449,9 @@ def _gpu_memory_budget(gpu_id: int) -> Iterator[None]:
     Yields
     ------
     None
-        Device state and FFT workspaces use at most 80 percent of available
-        physical memory, including this process's reusable allocations. Respect
-        a caller's tighter limit and restore it on success or failure. This makes
+        Device state and FFT workspaces use the available physical memory,
+        including this process's reusable allocations. Respect a caller's tighter
+        limit and restore it on success or failure. This makes
         allocation fallback effective on systems that otherwise spill into shared
         GPU memory instead of raising an allocation error.
     """
@@ -1567,7 +1459,7 @@ def _gpu_memory_budget(gpu_id: int) -> Iterator[None]:
         pool = cp.get_default_memory_pool()
         original_limit = pool.get_limit()
         free_bytes, total_bytes = cp.cuda.runtime.memGetInfo()
-        budget = max(1, int(0.8 * min(total_bytes, free_bytes + pool.total_bytes())))
+        budget = max(1, min(total_bytes, free_bytes + pool.total_bytes()))
         if original_limit:
             budget = min(budget, original_limit)
         pool.set_limit(size=budget)
@@ -1837,134 +1729,111 @@ def _shared_kl_chunks(
         else None
     )
     checkpoints = {}
-    completed_updates = 0
-    observer = solver_options.get("callback")
-
-    def on_update(iteration: int, recon: Array) -> None:
-        nonlocal completed_updates
-        completed_updates += 1
-        if observer is not None:
-            observer(iteration, recon)
-
-    options = dict(solver_options, callback=on_update, _optical_state={})
-    # Allocate the largest optical working set first. Startup allocation fallback
-    # remains available, but a later failure must never replay completed updates.
+    options = dict(solver_options, _optical_state={})
+    # Try the largest optical working set first so allocation failures can
+    # reduce the crop before finalized output is delivered.
     order = sorted(
         range(len(layouts)), key=lambda i: math.prod(shapes[i]), reverse=True
     )
     common_stop = 0
-    try:
-        for index in tqdm(order, desc="decon KL", unit="chunk", leave=False):
-            tile, start, stop, dest_start, dest_stop = layouts[index]
-            crop = work[start:stop]
-            local_start = dest_start - start * factor
-            state = _RlgcCheckpoint(
-                slice(local_start, local_start + dest_stop - dest_start)
+    for index in tqdm(order, desc="decon KL", unit="chunk", leave=False):
+        tile, start, stop, dest_start, dest_stop = layouts[index]
+        crop = work[start:stop]
+        local_start = dest_start - start * factor
+        state = _RlgcCheckpoint(
+            slice(local_start, local_start + dest_stop - dest_start)
+        )
+        prefix = f"{log_prefix}chunk={tile + 1}/{tile_count} "
+        if logger is not None:
+            logger.info(
+                "%sraw_scan=[%d:%d] retained_fine_scan=[%d:%d] storage=%s",
+                prefix,
+                start,
+                stop,
+                dest_start,
+                dest_stop,
+                storage,
             )
-            prefix = f"{log_prefix}chunk={tile + 1}/{tile_count} "
-            if logger is not None:
-                logger.info(
-                    "%sraw_scan=[%d:%d] retained_fine_scan=[%d:%d] storage=%s",
-                    prefix,
-                    start,
-                    stop,
+        _rlgc_once(
+            crop,
+            psf,
+            rng_seed=None if rng_seed is None else rng_seed + tile,
+            logger=logger,
+            log_prefix=prefix,
+            _checkpoint=state,
+            **options,
+        )
+        if state.estimate is None:
+            # The engine clips finite negative camera values to zero and
+            # returns empty chunks before constructing numerical state.
+            continue
+        checkpoints[index] = state
+        accepted = (
+            state.iterations if state.first_kl_stop is None else state.first_kl_stop
+        )
+        common_stop = max(common_stop, accepted)
+        if logger is not None:
+            logger.info(
+                "%sfirst_kl_stop=%s checkpoint_iteration=%d",
+                prefix,
+                state.first_kl_stop,
+                state.iterations,
+            )
+    reason = (
+        "max_iterations"
+        if any(state.first_kl_stop is None for state in checkpoints.values())
+        else "shared_split_kl"
+        if checkpoints
+        else "empty_observation"
+    )
+    finish_order = range(len(layouts)) if on_reconstructed_chunk is not None else order
+    for index in tqdm(finish_order, desc="decon finish", unit="chunk", leave=False):
+        tile, start, stop, dest_start, dest_stop = layouts[index]
+        state = checkpoints.pop(index, None)
+        if state is None:
+            if on_reconstructed_chunk is not None:
+                on_reconstructed_chunk(
+                    np.zeros((dest_stop - dest_start, *work.shape[1:]), np.float32),
                     dest_start,
                     dest_stop,
-                    storage,
                 )
-            _rlgc_once(
-                crop,
-                psf,
-                rng_seed=None if rng_seed is None else rng_seed + tile,
-                logger=logger,
-                log_prefix=prefix,
-                _checkpoint=state,
-                **options,
-            )
-            if state.estimate is None:
-                # The engine clips finite negative camera values to zero and
-                # returns empty chunks before constructing numerical state.
-                continue
-            checkpoints[index] = state
-            accepted = (
-                state.iterations if state.first_kl_stop is None else state.first_kl_stop
-            )
-            common_stop = max(common_stop, accepted)
-            if logger is not None:
-                logger.info(
-                    "%sfirst_kl_stop=%s checkpoint_iteration=%d",
-                    prefix,
-                    state.first_kl_stop,
-                    state.iterations,
+            continue
+        prefix = f"{log_prefix}chunk={tile + 1}/{tile_count} "
+        if state.first_kl_stop == common_stop:
+            result = state.accepted
+        elif state.first_kl_stop is not None and state.first_kl_stop + 1 == common_stop:
+            result = state.provisional
+        else:
+            if state.iterations < common_stop:
+                state.accepted = state.provisional = None
+                result = _rlgc_once(
+                    work[start:stop],
+                    psf,
+                    rng_seed=None if rng_seed is None else rng_seed + tile,
+                    logger=logger,
+                    log_prefix=prefix,
+                    _checkpoint=state,
+                    _finalize=True,
+                    **dict(options, max_iterations=common_stop),
                 )
-        reason = (
-            "max_iterations"
-            if any(state.first_kl_stop is None for state in checkpoints.values())
-            else "shared_split_kl"
-            if checkpoints
-            else "empty_observation"
-        )
-        finish_order = (
-            range(len(layouts)) if on_reconstructed_chunk is not None else order
-        )
-        for index in tqdm(finish_order, desc="decon finish", unit="chunk", leave=False):
-            tile, start, stop, dest_start, dest_stop = layouts[index]
-            state = checkpoints.pop(index, None)
-            if state is None:
-                if on_reconstructed_chunk is not None:
-                    on_reconstructed_chunk(
-                        np.zeros((dest_stop - dest_start, *work.shape[1:]), np.float32),
-                        dest_start,
-                        dest_stop,
-                    )
-                continue
-            prefix = f"{log_prefix}chunk={tile + 1}/{tile_count} "
-            if state.first_kl_stop == common_stop:
-                result = state.accepted
-            elif (
-                state.first_kl_stop is not None
-                and state.first_kl_stop + 1 == common_stop
-            ):
-                result = state.provisional
+            elif reflected:
+                fine_shape = ((stop - start - 1) * factor + 1, *work.shape[1:])
+                pads = _linear_fft_pad_width(
+                    fine_shape,
+                    psf_shape,
+                    pad_yx=solver_options.get("pad_yx", True),
+                )
+                core = _observed_region_slices(shapes[index], pads)
+                result = state.estimate[core][state.retained_scan]
             else:
-                if state.iterations < common_stop:
-                    state.accepted = state.provisional = None
-                    result = _rlgc_once(
-                        work[start:stop],
-                        psf,
-                        rng_seed=None if rng_seed is None else rng_seed + tile,
-                        logger=logger,
-                        log_prefix=prefix,
-                        _checkpoint=state,
-                        _finalize=True,
-                        **dict(options, max_iterations=common_stop),
-                    )
-                elif reflected:
-                    fine_shape = ((stop - start - 1) * factor + 1, *work.shape[1:])
-                    pads = _linear_fft_pad_width(
-                        fine_shape,
-                        psf_shape,
-                        pad_yx=solver_options.get("pad_yx", True),
-                    )
-                    core = _observed_region_slices(shapes[index], pads)
-                    result = state.estimate[core][state.retained_scan]
-                else:
-                    result = state.estimate[state.retained_scan]
-            if on_reconstructed_chunk is None:
-                output[dest_start:dest_stop] = result
-            else:
-                on_reconstructed_chunk(result, dest_start, dest_stop)
-            if logger is not None:
-                logger.info("%sstop=%s iterations=%d", prefix, reason, common_stop)
-            del state, result
-    except Exception as exc:
-        if completed_updates and _is_gpu_memory_error(exc):
-            raise RuntimeError(
-                "RLGC allocation failed after reconstruction updates; refusing "
-                "to restart completed chunk iterations. Free device memory or "
-                "select a smaller initial crop."
-            ) from exc
-        raise
+                result = state.estimate[state.retained_scan]
+        if on_reconstructed_chunk is None:
+            output[dest_start:dest_stop] = result
+        else:
+            on_reconstructed_chunk(result, dest_start, dest_stop)
+        if logger is not None:
+            logger.info("%sstop=%s iterations=%d", prefix, reason, common_stop)
+        del state, result
     if logger is not None:
         logger.info("%sstop=%s iterations=%d", log_prefix, reason, common_stop)
     return output
@@ -1994,7 +1863,8 @@ def rlgc(
     """Deconvolve raw scan chunks with bounded device state and shared KL stopping.
 
     The solver first attempts the requested ``crop_scan``. If CUDA memory
-    allocation fails before any update, it retries with smaller scan-axis chunks.
+    allocation fails before finalized output is delivered, it releases the failed
+    attempt and retries with smaller scan-axis chunks.
     KL-enabled chunks park in system RAM and resume to the latest first local
     KL trigger without replaying iterations. Every solver
     call retains the full camera Y and X extents. If provided,
@@ -2010,10 +1880,9 @@ def rlgc(
     gpu_id : int, default=0
         CUDA device ID to use.
     crop_scan : int or None, default=None
-        Requested retained scan-axis tile size. None estimates a crop from
-        available GPU memory and this PSF, reserving headroom for iteration
-        temporaries. Values at least as large as the reconstructed scan-axis
-        length select full-frame processing.
+        Requested retained scan-axis tile size. None attempts the full scan
+        and uses actual allocation failures to reduce it. Values at least as
+        large as the reconstructed scan-axis length select full-frame processing.
         Refined scans round retained extents to at least one acquired scan interval.
     safe_mode : bool, default=True
         Retained for compatibility. The reference KL rule always requires both
@@ -2106,15 +1975,7 @@ def rlgc(
         solver_options.get("scan_upsample_factor", 1)
     ) + 1
     if crop_scan is None:
-        crop_scan = (
-            1
-            if image_arr.ndim == 2
-            else determine_rlgc_crop_scan(
-                (image_scan, *image_arr.shape[-2:]),
-                [tuple(int(size) for size in np.asarray(psf).shape)],
-                gpu_id=gpu_id,
-            )
-        )
+        crop_scan = image_scan
     if fallback_step_scan is not None and fallback_step_scan < 1:
         raise ValueError("fallback_step_scan must be at least 1")
     min_crop_scan = 1

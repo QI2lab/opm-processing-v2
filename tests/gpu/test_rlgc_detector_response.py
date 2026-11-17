@@ -525,6 +525,7 @@ def test_tiled_consensus_recovers_known_blurred_object(
         (32, (256, 256), 20, "host", None, None),
         (32, (256, 256), 20, "gpu", 128 * 1024**2, "isolated"),
         (32, (256, 256), None, "gpu", 128 * 1024**2, "default"),
+        (32, (256, 256), 20, "gpu", 128 * 1024**2, "late-isolated"),
     ],
     ids=[
         "single-plane",
@@ -537,6 +538,7 @@ def test_tiled_consensus_recovers_known_blurred_object(
         "host-large-chunks",
         "limited-cuda-pool",
         "limited-default-pool",
+        "limited-after-first-update",
     ],
 )
 def test_nonuniform_response_preserves_uniform_fluorescence(
@@ -555,14 +557,23 @@ def test_nonuniform_response_preserves_uniform_fluorescence(
     states = []
     plan_keys = set()
     iterate = solver._iterate_rlgc
+    late_limit = allocator == "late-isolated"
+    limited_after_update = failed_after_update = False
 
     def observe_state(observed, shape, *args, **kwargs):
         """Inspect real allocations and execute the unmodified numerical engine."""
+        nonlocal failed_after_update
         cache = cupy_gpu.fft.config.get_plan_cache()
         if states and shape != states[-1][1]:
             assert plan_keys.isdisjoint(key for key, _ in cache)
         assert (cupy_gpu.get_array_module(observed) is np) == (storage == "host")
-        result = iterate(observed, shape, *args, **kwargs)
+        try:
+            result = iterate(observed, shape, *args, **kwargs)
+        except cupy_gpu.cuda.memory.OutOfMemoryError:
+            if late_limit:
+                assert limited_after_update
+                failed_after_update = True
+            raise
         states.append((observed.shape, shape))
         # Keep keys alone: retaining plan objects would itself retain GPU memory.
         plan_keys.clear()
@@ -594,7 +605,17 @@ def test_nonuniform_response_preserves_uniform_fluorescence(
     )
     original_limit = pool.get_limit() if pool is not None else None
     if pool is not None:
-        pool.set_limit(size=gpu_budget)
+        pool.set_limit(size=4 * gpu_budget if late_limit else gpu_budget)
+
+    def limit_after_update(iteration, reconstruction):
+        """Reduce the real allocator budget after a real reconstruction update."""
+        nonlocal limited_after_update
+        if not limited_after_update:
+            assert iteration == 1
+            limited_after_update = True
+            pool.free_all_blocks()
+            pool.set_limit(size=gpu_budget)
+
     allocator = (
         cupy_gpu.cuda.using_allocator(pool.malloc)
         if pool is not None
@@ -611,6 +632,7 @@ def test_nonuniform_response_preserves_uniform_fluorescence(
                 storage=storage,
                 on_successful_crop_scan=successful_crops.append,
                 on_reconstructed_chunk=collect_chunk,
+                callback=limit_after_update if late_limit else None,
             )
     finally:
         if pool is not None:
@@ -618,6 +640,8 @@ def test_nonuniform_response_preserves_uniform_fluorescence(
             pool.free_all_blocks()
             pool.set_limit(size=original_limit)
     assert result is None
+    if late_limit:
+        assert limited_after_update and failed_after_update
     assert written == truth.shape[0]
     np.testing.assert_allclose(restored, truth, rtol=2e-6, atol=2e-3)
     (successful_crop,) = successful_crops
