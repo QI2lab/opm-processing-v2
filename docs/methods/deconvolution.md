@@ -97,7 +97,7 @@ Here `acquisition` is returned by `inspect_acquisition`; `calibrated_data` and
 | `read_noise` | RMS in the same units as `image`; default `0` selects no read noise. |
 | `detector_response` | Optional positive YX illumination/sensitivity response, broadcast over scan planes. Pass the image before dividing by this response; default `None`. |
 | `gpu_id` | CUDA device index; default `0`. |
-| `crop_scan` | Retained scan-chunk length in reconstruction planes; default `None` attempts the full scan and reduces it only after an actual allocation failure. Successful sizes are reused across a tile's channels. KL-enabled tiling parks chunks in RAM and continues them to one shared iteration budget. |
+| `crop_scan` | Retained scan-chunk length in reconstruction planes; default `None` estimates a size from available GPU memory, including PSF halos, FFT padding and iteration temporaries, with 20% headroom. Processing considers every channel's PSF and reuses successful sizes across a tile's channels. An allocation failure before updates still retries a smaller crop. KL-enabled tiling parks chunks in RAM and continues them to one shared iteration budget. |
 | `fallback_step_scan` | Tile reduction after allocation failure; default reduces the length by one quarter. Shared-KL runs allow fallback only before any completed update. |
 | `rng_seed` | Seed for fresh half-image splits; default `42`. |
 | `verbose` | Progress bars show chunk visits. Diagnostics are off by default (`0`); set `1` for chunk geometry, iterations and stopping reasons. |
@@ -207,7 +207,7 @@ halves remain per chunk, so tiled and whole-volume reconstructions need not matc
 
 Before allocating checkpoints, the solver checks available RAM for their total
 storage, output and workspace. Insufficient RAM raises an error. Device allocations
-are limited to available physical GPU memory, respecting tighter caller limits.
+are limited to 80% of available physical GPU memory, respecting tighter caller limits.
 In shared-KL runs, startup allocation failure can reduce the scan
 chunk, but an allocation failure after a completed update is reported without
 restarting the reconstruction. FFT plans and device allocations are reused between chunks and
