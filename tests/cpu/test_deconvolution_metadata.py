@@ -218,6 +218,82 @@ def test_invalid_detector_calibration_is_rejected(acquisition_metadata, profile)
 
 
 @pytest.mark.parametrize(
+    "origin,width",
+    [(0, 1900), (201, 1900), (251, 1900), (1290, 80), (1330, 20), (1355, 80)],
+)
+def test_stage_gain_retains_measured_sensor_coordinates(
+    acquisition_metadata, origin, width
+):
+    """Recover fixed calibrated sensor samples through full and partial camera ROIs."""
+    from opm_processing.imageprocessing.camera import camera_correct
+
+    acquisition = replace(
+        acquisition_metadata,
+        mode="stage",
+        camera_name="OrcaFusionBT",
+        camera_roi_x_start=origin,
+    )
+    gain = detector_gain_from_metadata(acquisition, width)
+    assert gain.shape == (width,) and gain.dtype == np.float32
+    raw = np.full((2, 3, width), 1100, np.uint16)
+    corrected = camera_correct(raw, 100, 0.24, detector_gain_x=gain)
+    for sensor, expected in (
+        (1296, 1),
+        (1297, 0.998620),
+        (1330, 0.717388),
+        (1354, 0.992173),
+        (1355, 1),
+    ):
+        column = sensor - origin
+        if 0 <= column < width:
+            assert gain[column] == np.float32(expected)
+            np.testing.assert_allclose(
+                corrected[..., column], 240 / expected, rtol=2e-7
+            )
+
+
+@pytest.mark.parametrize(
+    "camera,mode,origin",
+    [
+        ("SyntheticCamera", "stage", 201),
+        ("OrcaFusionBT", "mirror", 201),
+        ("OrcaFusionBT", "stage", None),
+    ],
+)
+def test_other_acquisitions_require_recorded_detector_gain(
+    acquisition_metadata, camera, mode, origin
+):
+    """Keep instrument calibration confined to its recorded camera and stage mode."""
+    acquisition = replace(
+        acquisition_metadata, camera_name=camera, mode=mode, camera_roi_x_start=origin
+    )
+    assert detector_gain_from_metadata(acquisition, 1900) is None
+
+
+def test_stage_camera_identity_and_roi_are_read_from_producer(
+    opm_v2_acquisition_factory,
+):
+    """Read real writer metadata and let explicit calibration override the stage default."""
+    case = opm_v2_acquisition_factory(
+        np.full((1, 1, 1, 3, 4, 5), 1100, np.uint16),
+        mode="stage",
+        camera_name="OrcaFusionBT",
+        camera_roi_x_start=1330,
+    )
+    acquisition = inspect_acquisition(case.path)
+    assert acquisition.camera_name == "OrcaFusionBT"
+    assert acquisition.camera_roi_x_start == 1330
+    assert detector_gain_from_metadata(acquisition, 5)[0] == np.float32(0.717388)
+    for response in (None, [1] * 5):
+        recorded = replace(acquisition, deconvolution={"detector_gain_x": response})
+        gain = detector_gain_from_metadata(recorded, 5)
+        if response is None:
+            assert gain is None
+        else:
+            np.testing.assert_array_equal(gain, 1)
+
+
+@pytest.mark.parametrize(
     "field",
     [
         "pixel_size_um",

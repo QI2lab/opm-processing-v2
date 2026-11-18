@@ -788,6 +788,8 @@ def tile_is_empty(
 def read_current_flatfield(
     path: Path,
     expected_shape: tuple[int, int, int, int],
+    *,
+    software: str = FLATFIELD_SOFTWARE,
 ) -> np.ndarray | None:
     """Read a flatfield only when it was made by the current estimator.
 
@@ -797,6 +799,8 @@ def read_current_flatfield(
         Filesystem path of the artifact to read or write.
     expected_shape : tuple[int, int, int, int]
         Required singleton depth, channel, Y, X dimensions.
+    software : str
+        Estimator identifier, including the detector calibration when applicable.
 
     Returns
     -------
@@ -806,7 +810,7 @@ def read_current_flatfield(
     """
     with TiffFile(path) as tif:
         tag = tif.pages[0].tags.get("Software")
-        if tag is None or tag.value != FLATFIELD_SOFTWARE:
+        if tag is None or tag.value != software:
             return None
         flatfields = tif.asarray().astype(np.float32)
     if expected_shape[0] == 1 and flatfields.shape == expected_shape[1:]:
@@ -824,6 +828,8 @@ def write_flatfield(
     path: Path,
     flatfields: np.ndarray,
     pixel_size_um: float,
+    *,
+    software: str = FLATFIELD_SOFTWARE,
 ) -> None:
     """Write one reusable illumination field per channel, shared across depth.
 
@@ -835,6 +841,8 @@ def write_flatfield(
         Positive float32 illumination fields in singleton-depth, channel, Y, X order.
     pixel_size_um : float
         Camera pixel pitch in micrometers.
+    software : str
+        Estimator identifier, including the detector calibration when applicable.
 
     Returns
     -------
@@ -861,7 +869,7 @@ def write_flatfield(
             resolution=(1e4 / pixel_size_um, 1e4 / pixel_size_um),
             photometric="minisblack",
             resolutionunit="CENTIMETER",
-            software=FLATFIELD_SOFTWARE,
+            software=software,
             metadata=metadata,
         )
 
@@ -918,15 +926,24 @@ def load_or_estimate_flatfield(
         datastore.shape[-2],
         datastore.shape[-1],
     )
+    software = FLATFIELD_SOFTWARE
+    if detector_gain_x is not None:
+        digest = hashlib.sha256(
+            np.ascontiguousarray(detector_gain_x, dtype=np.float32).tobytes()
+        ).hexdigest()
+        software += f"; detector_gain_sha256={digest}"
     if path.exists():
         calibration = read_current_flatfield(
             path,
             expected_shape,
+            software=software,
         )
         if calibration is not None:
             print(f"Using existing flatfield: {path}")
             return calibration
-        print("Existing flatfield uses an obsolete estimator; re-estimating it.")
+        print(
+            "Existing flatfield estimator or detector calibration differs; re-estimating it."
+        )
 
     if signal_threshold is not None and signal_mask is None:
         signal_mask = build_illumination_signal_decisions(
@@ -951,6 +968,7 @@ def load_or_estimate_flatfield(
         path,
         flatfields,
         pixel_size_um,
+        software=software,
     )
     return flatfields
 

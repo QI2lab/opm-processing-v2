@@ -769,10 +769,12 @@ def test_detector_response_recovers_point_flux(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "roi_preview", [("mirror", 1, False), ("stage", 2, False)], indirect=True
+    "roi_preview",
+    [("mirror", 1, False), ("stage", 2, False), ("stage", 1, False, 380)],
+    indirect=True,
 )
 def test_roi_cli_deconvolves_every_timepoint_and_channel(
-    cupy_gpu, roi_preview, invoke_cli, monkeypatch, tmp_path
+    cupy_gpu, roi_preview, invoke_cli, monkeypatch, tmp_path, assert_roi_point_accuracy
 ):
     """Retain all measured spectral/time samples through physical-PSF ROI RLGC."""
     from opm_processing import export_rois
@@ -787,12 +789,41 @@ def test_roi_cli_deconvolves_every_timepoint_and_channel(
 
     def observe_chunk(image, psf, *args, **kwargs):
         """Complete the real chunk solver and check its raw camera-space extent."""
+        if case.detector_gain_x is not None:
+            saved = ProcessingState.read(
+                destination / "roi_001" / "sample.processing.json"
+            )
+            records = saved.roi_series(
+                destination / "roi_001" / "sample_decon_deskewed.ome.zarr"
+            )
+            x0 = records[0]["skewed_bounds_sx"][2]
+            np.testing.assert_array_equal(
+                kwargs["detector_response"],
+                np.broadcast_to(
+                    case.detector_gain_x[x0 : x0 + image.shape[-1]], image.shape[1:]
+                ),
+            )
         result = solve_chunk(image, psf, *args, **kwargs)
         chunks.append((image.shape, psf.shape, kwargs.get("storage")))
         return result
 
     monkeypatch.setattr(solver, "_rlgc_once", observe_chunk)
     bounds = (3, 12, 2, 10)
+    if case.detector_gain_x is not None:
+        pixel = case.truth.microscope.pixel_size_um
+        points = case.truth.centers_zyx_um + np.asarray(case.raw_origin_zyx_um)
+        halo = np.asarray(case.truth.microscope.psf_half_extent_zyx_um)
+        low = np.floor(
+            (points[:, 1:].min(axis=0) - halo[1:] - np.asarray(case.origin)[1:]) / pixel
+        ).astype(int)
+        high = (
+            np.ceil(
+                (points[:, 1:].max(axis=0) + halo[1:] - np.asarray(case.origin)[1:])
+                / pixel
+            ).astype(int)
+            + 1
+        )
+        bounds = (int(low[0]), int(high[0]), int(low[1]), int(high[1]))
     monkeypatch.setattr(export_rois, "select_rois", lambda source, shape: [bounds])
     destination = tmp_path / "selected"
     invoke_cli(
@@ -826,3 +857,23 @@ def test_roi_cli_deconvolves_every_timepoint_and_channel(
             assert shape[0] <= min(raw_shape[0], limit + int(factor > 1))
     settings = state.run(tiles)["configuration"]["deconvolution"]
     assert settings["read_noise"] == roi_preview.truth.microscope.camera.read_noise_e
+    if case.detector_gain_x is not None:
+        from yaozarrs import open_group
+
+        np.testing.assert_array_equal(
+            state.run(tiles)["configuration"]["detector_gain_x"], case.detector_gain_x
+        )
+        grid = (
+            open_group(directory / "sample_fused.ome.zarr")
+            .ome_metadata()
+            .multiscales[0]
+            .datasets[0]
+        )
+        assert_roi_point_accuracy(
+            image,
+            case.truth,
+            grid.translation_transform.translation[-3:],
+            grid.scale_transform.scale[-3:],
+            raw_origin=case.raw_origin_zyx_um,
+            required_point=0,
+        )

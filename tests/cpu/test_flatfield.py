@@ -1,5 +1,7 @@
 """Illumination correction units against known detector response."""
 
+import hashlib
+
 import numpy as np
 import pytest
 import tensorstore as ts
@@ -12,6 +14,41 @@ from opm_processing.imageprocessing.flatfield import (
     _flatfield_sample_indices,
     estimate_illuminations,
 )
+
+
+@pytest.mark.unit
+def test_flatfield_reuse_requires_matching_detector_gain(tmp_path):
+    """Reuse durable calibrated fields only under the same detector response."""
+    from opm_processing import process
+
+    gain = np.linspace(0.7, 1.3, 8, dtype=np.float32)
+    software = (
+        process.FLATFIELD_SOFTWARE
+        + "; detector_gain_sha256="
+        + hashlib.sha256(gain.tobytes()).hexdigest()
+    )
+    field = np.ones((1, 1, 4, 8), np.float32)
+    path = tmp_path / "illumination.ome.tif"
+    process.write_flatfield(path, field, 0.115, software=software)
+    raw = ts.array(np.full((1, 1, 1, 3, 4, 8), 110, np.uint16))
+    actual = process.load_or_estimate_flatfield(
+        path,
+        raw,
+        100,
+        0.24,
+        0.115,
+        np.zeros((1, 3)),
+        detector_gain_x=gain,
+        signal_threshold=None,
+        minimum_signal_fraction=0.01,
+        signal_mask=None,
+    )
+    np.testing.assert_array_equal(actual, field)
+    assert process.read_current_flatfield(path, field.shape) is None
+    assert (
+        process.read_current_flatfield(path, field.shape, software=software + "changed")
+        is None
+    )
 
 
 @pytest.mark.unit

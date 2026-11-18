@@ -46,13 +46,23 @@ Optional overrides belong under the root's `opm_processing.deconvolution` object
 | `read_noise` | Optional object with `rms` and `units`. Units are `ADU`, `electrons`, or `calibrated-detector-counts`. Missing calibration selects zero read noise. |
 | `emission_wavelengths_nm` | One positive emission wavelength per channel, in storage order; overrides the channel wavelength approximation. |
 | `psf_parameters` | Complete optical and numerical PSF settings described below; overrides the processing defaults. |
-| `detector_gain_x` | Optional measured positive response, one value per detector column. Applied only when recorded, independently of image width or acquisition mode. |
+| `detector_gain_x` | Optional measured positive response, one value per recorded detector column; overrides the qi2lab stage-camera calibration. An explicit `null` disables it. |
 
 Frame `Camera.read_noise_e` or `Camera.read_noise_adu` is also read when the root
 has no read-noise calibration. Noise specified in ADU is multiplied by the recorded
 camera intensity conversion. Offset subtraction does not change noise RMS.
 Noise already in calibrated units is used directly, without applying the gain again.
 No camera model or scan mode is inferred when calibration is missing.
+
+Stage acquisitions recorded with the qi2lab OrcaFusionBT camera use the stored
+58-column gain measurement at sensor columns `1297:1355`. The recorded camera ROI
+origin places it within the raw image: an origin of 201 gives raw columns
+`1096:1154`. Subsequent software ROI crops retain those detector coordinates.
+Other cameras require an explicit response. Ordinary processing divides out the
+gain; deconvolution includes it once in the existing detector-response operator.
+Flatfields are reusable only with the same detector gain, so enabling or changing
+the correction requires a new BaSiC fit. Previously completed channels retain
+their recorded calibration and must be reprocessed to acquire the correction.
 
 `psf_parameters.lens` contains `NA`, `ni0`, `ni`, `ns`, `ng0`, `ng`, `tg0`, `tg`,
 and `ti0`: numerical aperture, design/actual immersion and specimen refractive

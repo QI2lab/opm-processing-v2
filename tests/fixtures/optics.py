@@ -189,6 +189,7 @@ def simulated_camera(simulation_parameters, optical_camera_data):
         exposure=1.0,
         seed=42,
         budget=None,
+        detector_gain_x=None,
     ):
         """Digitize the shared optical means with the requested detector seed."""
         if not np.isfinite(exposure) or exposure < 0:
@@ -217,6 +218,7 @@ def simulated_camera(simulation_parameters, optical_camera_data):
                 exposure=exposure,
                 seed=seed,
                 budget=budget,
+                detector_gain_x=detector_gain_x,
             )
             return CameraObservation(
                 ground_truth=native.ground_truth,
@@ -240,6 +242,8 @@ def simulated_camera(simulation_parameters, optical_camera_data):
         )
         if exposure != 1:
             expectation = freeze_metadata(expectation * exposure)
+        if detector_gain_x is not None:
+            expectation = freeze_metadata(expectation * np.asarray(detector_gain_x))
         raw = digitize(expectation, microscope.camera, seed=seed)
         return CameraObservation(
             ground_truth=scene,

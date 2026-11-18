@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from opm_processing.imageprocessing.camera import qi2lab_stage_scan_camera_gain
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -149,7 +151,7 @@ def psf_parameters_from_metadata(acquisition: AcquisitionMetadata) -> dict:
 def detector_gain_from_metadata(
     acquisition: AcquisitionMetadata, detector_width: int
 ) -> np.ndarray | None:
-    """Read an optional measured detector-X response; never infer it from width.
+    """Resolve recorded response or the calibrated qi2lab stage-camera response.
 
     Parameters
     ----------
@@ -161,15 +163,27 @@ def detector_gain_from_metadata(
     Returns
     -------
     numpy.ndarray or None
-        Positive float32 detector-X response, or None when absent.
+        Positive float32 response in recorded-camera coordinates. The qi2lab
+        OrcaFusionBT stage calibration uses the recorded sensor ROI origin.
+        Other cameras require explicit calibration; None disables correction.
 
     Raises
     ------
     ValueError
         The recorded response has invalid values or a different width.
     """
-    values = (acquisition.deconvolution or {}).get("detector_gain_x")
+    calibration = acquisition.deconvolution or {}
+    values = calibration.get("detector_gain_x")
     if values is None:
+        if (
+            "detector_gain_x" not in calibration
+            and "stage" in acquisition.mode.casefold()
+            and acquisition.camera_name == "OrcaFusionBT"
+            and acquisition.camera_roi_x_start is not None
+        ):
+            return qi2lab_stage_scan_camera_gain(
+                detector_width, acquisition.camera_roi_x_start
+            )
         return None
     gain = np.asarray(values, dtype=np.float32)
     if gain.shape != (detector_width,) or not np.all(np.isfinite(gain) & (gain > 0)):
