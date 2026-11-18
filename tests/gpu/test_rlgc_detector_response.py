@@ -773,6 +773,9 @@ def test_detector_response_recovers_point_flux(
     [("mirror", 1, False), ("stage", 2, False), ("stage", 1, False, 380)],
     indirect=True,
 )
+@pytest.mark.filterwarnings(
+    "default:pkg_resources is deprecated as an API\\.:DeprecationWarning:prysm"
+)
 def test_roi_cli_deconvolves_every_timepoint_and_channel(
     cupy_gpu, roi_preview, invoke_cli, monkeypatch, tmp_path, assert_roi_point_accuracy
 ):
