@@ -883,8 +883,8 @@ def _partition_fusion_block(
     """Partition a block wherever its set of contributing tiles changes.
 
     This preserves the block-oriented memory bound while exposing exclusive tile
-    interiors for direct copying. Adjacent X regions with identical contributors
-    are merged to avoid unnecessary TensorStore reads and writes.
+    interiors for direct copying. Adjacent regions with identical contributors
+    are merged to avoid unnecessary TensorStore reads and repeated DCT context.
 
     Parameters
     ----------
@@ -952,6 +952,33 @@ def _partition_fusion_block(
                     )
                 else:
                     regions.append((region, region_contributors))
+    # Edges belonging to other tiles may also split an unchanged contributor set
+    # along Y or Z. Coalesce those cuts before rendering the same overlap again.
+    for axis in (1, 0):
+        merged = []
+        latest = {}
+        for bounds, region_contributors in regions:
+            key = (
+                tuple(region_contributors),
+                tuple(
+                    value
+                    for dimension in range(3)
+                    if dimension != axis
+                    for value in bounds[2 * dimension : 2 * dimension + 2]
+                ),
+            )
+            previous = latest.get(key)
+            if (
+                previous is not None
+                and merged[previous][0][2 * axis + 1] == bounds[2 * axis]
+            ):
+                combined = list(merged[previous][0])
+                combined[2 * axis + 1] = bounds[2 * axis + 1]
+                merged[previous] = (tuple(combined), region_contributors)
+            else:
+                latest[key] = len(merged)
+                merged.append((bounds, region_contributors))
+        regions = merged
     return regions
 
 

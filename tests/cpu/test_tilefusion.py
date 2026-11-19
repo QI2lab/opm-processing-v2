@@ -230,6 +230,40 @@ def test_zero_max_projection_tile_does_not_reduce_weighted_fusion(
     )
 
 
+def test_fusion_partitions_merge_unchanged_contributors_across_tile_edges() -> None:
+    """Unrelated Y/Z edges must not split an unchanged overlap or copy region."""
+    bounds = (0, 12, 0, 12, 0, 20)
+    contributors = [(0, (0, 0, 0)), (1, (0, 0, 8)), (2, (4, 4, 16))]
+    shapes = [(12, 12, 12), (12, 12, 12), (4, 4, 4)]
+    regions = tilefusion_module._partition_fusion_block(bounds, contributors, shapes)
+    overlaps = [
+        (region, [tile for tile, _ in tiles])
+        for region, tiles in regions
+        if len(tiles) > 1
+    ]
+    assert overlaps == [
+        ((0, 12, 0, 12, 8, 12), [0, 1]),
+        ((4, 8, 4, 8, 16, 20), [1, 2]),
+    ]
+    actual = np.zeros((12, 12, 20), dtype=np.uint8)
+    coverage = np.zeros_like(actual)
+    expected = np.zeros_like(actual)
+    for tile, origin in contributors:
+        selection = tuple(
+            slice(start, start + size)
+            for start, size in zip(origin, shapes[tile], strict=True)
+        )
+        expected[selection] += 1 << tile
+    for region, tiles in regions:
+        selection = tuple(
+            slice(a, b) for a, b in zip(region[::2], region[1::2], strict=True)
+        )
+        actual[selection] = sum(1 << tile for tile, _ in tiles)
+        coverage[selection] += 1
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(coverage, 1)
+
+
 def test_registration_pairs_include_every_physical_overlap() -> None:
     """Select every physical face, edge and corner overlap."""
     positions = [(z, y, x) for z in (0.0, 8.0) for y in (0.0, 8.0) for x in (0.0, 8.0)]
