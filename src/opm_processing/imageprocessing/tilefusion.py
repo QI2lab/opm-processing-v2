@@ -4178,6 +4178,9 @@ class TileFusion:
         z_depth: int,
         y_size: int,
         x_size: int,
+        *,
+        content_aware: bool = False,
+        contributor_count: int = 8,
     ) -> tuple[int, int]:
         """Choose a host-RAM-bounded Y/X accumulator shape for one Z slab.
 
@@ -4189,6 +4192,12 @@ class TileFusion:
             Full output extent along Y, in pixels.
         x_size : int
             Full output extent along X, in pixels.
+        content_aware : bool
+            Size a GPU overlap, including its aligned YX context. Its Z depth
+            already includes context. False sizes ordinary host copy/write and
+            histogram blocks, including when content-aware fusion is enabled.
+        contributor_count : int
+            Number of tiles in the overlap, used for the GPU working-memory bound.
 
         Returns
         -------
@@ -4210,15 +4219,19 @@ class TileFusion:
         bytes_per_voxel = buffer_bytes * max(1, int(self.channels))
         halo = 0
         align_y, align_x = self.chunk_y, self.chunk_x
-        if self.content_aware:
-            # Eight neighboring tiles, twelve float32 work arrays, one GPU worker.
-            # Include lattice alignment and interpolation context at both ends.
+        if content_aware:
+            # Twelve float32 work arrays per actual contributor, one GPU worker.
+            # Only overlap subdivisions need the GPU working-memory bound.
+            pool = cp.get_default_memory_pool()
+            gpu_available = int(cp.cuda.runtime.memGetInfo()[0]) + pool.free_bytes()
+            if pool.get_limit():
+                gpu_available = min(gpu_available, pool.get_limit() - pool.used_bytes())
             per_block_budget = min(
                 per_block_budget,
-                int(cp.cuda.runtime.memGetInfo()[0] * self.fusion_ram_fraction),
+                max(1, int(gpu_available * self.fusion_ram_fraction)),
             )
-            bytes_per_voxel = 384 * self.channels
-            z_depth = min(self.z_dim, z_depth + 128)
+            bytes_per_voxel = 48 * contributor_count * self.channels
+            # Include YX lattice alignment and interpolation context at both ends.
             halo = 128
             align_y, align_x = min(32, align_y), min(32, align_x)
         max_xy_pixels = max(
@@ -4660,9 +4673,30 @@ class TileFusion:
                 direct_regions += 1
                 continue
             if self.content_aware:
-                region_output[:] = self._render_content_overlap(
-                    region, region_contributors, blend_channels
+                # Keep storage writes large; subdivide only the actual overlap.
+                # Z context cannot extend beyond the common contributor extent.
+                overlap_z = min(
+                    offset[0] + self._tile_shapes[p][0]
+                    for p, offset in region_contributors
+                ) - max(offset[0] for _, offset in region_contributors)
+                block_y, block_x = self._fusion_block_shape(
+                    min(overlap_z, rz1 - rz0 + 128),
+                    ry1 - ry0,
+                    rx1 - rx0,
+                    content_aware=True,
+                    contributor_count=len(region_contributors),
                 )
+                for cy0 in range(ry0, ry1, block_y):
+                    cy1 = min(cy0 + block_y, ry1)
+                    for cx0 in range(rx0, rx1, block_x):
+                        cx1 = min(cx0 + block_x, rx1)
+                        region_output[
+                            :, :, cy0 - ry0 : cy1 - ry0, cx0 - rx0 : cx1 - rx0
+                        ] = self._render_content_overlap(
+                            (rz0, rz1, cy0, cy1, cx0, cx1),
+                            region_contributors,
+                            blend_channels,
+                        )
                 blended_regions += 1
                 continue
             if match_roi_layers:

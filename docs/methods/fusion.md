@@ -128,7 +128,9 @@ Registration requires CuPy/cuCIM. The scikit-image fallback applies only to
 depth histogram matching.
 Fusion uses threaded blocks and Numba CPU kernels with bounded memory and queued
 writes. Content-aware fusion instead uses one GPU render worker, with block
-sizing that accounts for GPU working memory and DCT context. Depth and coverage
+sizing applied only to overlapping regions. CPU copies, histogram assembly and
+storage writes retain host-memory-sized blocks. GPU subdivisions account for
+the CUDA pool limit and required DCT context within the overlap. Depth and coverage
 corrections retain source precision before the final output cast, including
 directly copied regions. Full-volume integer output clips
 and truncates; maximum-projection

@@ -59,12 +59,14 @@ def test_normalization_matches_depths_and_preserves_xy_brightness(
 
 @pytest.mark.parametrize("dtype", [np.uint16, np.float32])
 @pytest.mark.parametrize("channel", [0, 1])
+@pytest.mark.parametrize("content_aware", [False, True])
 def test_depth_layer_histograms_keep_all_pixels_in_bounded_blocks(
     tile_fusion,
     fusion_mosaic,
     monkeypatch,
     dtype,
     channel,
+    content_aware,
 ):
     """Retain the full histogram while limiting blend buffers and keeping valid zeros."""
     case = fusion_mosaic
@@ -76,6 +78,7 @@ def test_depth_layer_histograms_keep_all_pixels_in_bounded_blocks(
         fusion_ram_fraction=64 * 1024 / psutil.virtual_memory().available,
     )
     fusion.output_dtype = np.dtype(dtype)
+    fusion.content_aware = content_aware
     fusion._tile_support_zy = case.supports
     fusion._tile_profiles = case.profiles
     fusion._compute_fused_image_space()

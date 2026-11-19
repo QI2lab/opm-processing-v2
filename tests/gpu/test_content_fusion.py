@@ -106,3 +106,43 @@ def test_content_fusion_recovers_supported_mosaic(fusion_mosaic, block_fusion):
     np.testing.assert_allclose(
         fusion.fused_ts.read().result(), case.expected, rtol=2e-6, atol=1e-5
     )
+
+
+@pytest.mark.integration
+def test_content_fusion_subdivides_only_overlaps(block_fusion, monkeypatch):
+    """Keep large storage blocks while bounding real DCT work to a narrow overlap."""
+    z, y, x = np.indices((9, 96, 312))
+    truth = np.stack((100 + z + y + x, 200 + 2 * z + y + 2 * x)).astype(np.float32)
+    fusion = block_fusion(
+        [truth[..., :176], truth[..., 136:]],
+        [(0, 0, 0), (0, 0, 136)],
+        truth.shape[-3:],
+        output_dtype=np.float32,
+        block_shape=[1, 2, 9, 96, 312],
+        content_aware=True,
+        fusion_ram_fraction=0.001,
+    )
+    stored_regions, content_regions = [], []
+    render_block = fusion._render_fusion_block
+    render_content = fusion._render_content_overlap
+
+    def record_block(time, bounds, contributors):
+        """Record storage bounds while executing the real renderer."""
+        stored_regions.append(bounds)
+        return render_block(time, bounds, contributors)
+
+    def record_content(bounds, contributors, channels):
+        """Record GPU subdivision bounds without replacing numerical results."""
+        content_regions.append(bounds)
+        return render_content(bounds, contributors, channels)
+
+    monkeypatch.setattr(fusion, "_render_fusion_block", record_block)
+    monkeypatch.setattr(fusion, "_render_content_overlap", record_content)
+    fusion._fuse_by_blocks()
+
+    assert stored_regions == [(0, 9, 0, 96, 0, 312)]
+    assert len(content_regions) > 1
+    assert all(136 <= bounds[4] < bounds[5] <= 176 for bounds in content_regions)
+    np.testing.assert_allclose(
+        fusion.fused_ts.read().result()[0], truth, rtol=2e-6, atol=1e-5
+    )
