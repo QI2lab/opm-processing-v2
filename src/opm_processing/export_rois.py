@@ -144,7 +144,7 @@ def configure_roi_projection(viewer: "ViewerModel", layers: list["Image"]) -> No
 
 
 def rectangle_bounds(
-    vertices: np.ndarray, shape: tuple[int, ...]
+    vertices: np.ndarray, shape: tuple[int, ...], *, keep_outside: bool = False
 ) -> tuple[int, int, int, int]:
     """Round outward on the level-zero grid and clip to the image extent.
 
@@ -154,6 +154,8 @@ def rectangle_bounds(
         Four axis-aligned rectangle vertices in level-zero data coordinates.
     shape : tuple of int
         Full image dimensions, ending in YX.
+    keep_outside : bool
+        Retain a wholly outside rectangle at its drawn location for saving.
 
     Returns
     -------
@@ -163,7 +165,8 @@ def rectangle_bounds(
     Raises
     ------
     ValueError
-        The rectangle is invalid, rotated, nonfinite or outside the image.
+        The rectangle is invalid, rotated, nonfinite or outside the image
+        when keep_outside is false.
     """
     vertices = np.asarray(vertices, dtype=float)
     if vertices.ndim != 2 or vertices.shape[0] != 4 or vertices.shape[1] < 2:
@@ -178,10 +181,14 @@ def rectangle_bounds(
         | np.isclose(points, points.max(axis=0), rtol=0, atol=1e-7)
     ):
         raise ValueError("ROIs must be axis-aligned YX rectangles")
-    low = np.maximum(0, np.floor(points.min(axis=0) + 1e-7)).astype(int)
-    high = np.minimum(shape[-2:], np.ceil(points.max(axis=0) - 1e-7)).astype(int)
+    start = np.floor(points.min(axis=0) + 1e-7)
+    stop = np.ceil(points.max(axis=0) - 1e-7)
+    low = np.maximum(0, start)
+    high = np.minimum(shape[-2:], stop)
     if np.any(high <= low):
-        raise ValueError("ROI does not intersect the image")
+        if not keep_outside or np.any(stop <= start):
+            raise ValueError("ROI does not intersect the image")
+        low, high = start, stop
     return int(low[0]), int(high[0]), int(low[1]), int(high[1])
 
 
@@ -292,6 +299,7 @@ def select_rois(
                     ]
                 ),
                 shape,
+                keep_outside=True,
             )
             for vertices in rois.data
         ]
@@ -316,7 +324,11 @@ def select_rois(
                     self.exporting = True
                     errors.clear()
                     try:
-                        bounds = current_bounds()
+                        bounds = [
+                            box
+                            for box in current_bounds()
+                            if 0 <= box[0] < shape[-2] and 0 <= box[2] < shape[-1]
+                        ]
                         if bounds:
                             typer.echo("Exporting JPEGli ROI overview...")
                             export_roi_overview(
@@ -580,8 +592,6 @@ def export_rois(
             )
             for y0, y1, x0, x1 in bounds
         ]
-        if any(not roi.position_indices for roi in rois):
-            raise ValueError("An ROI does not intersect any acquired tiles")
         selections = [
             destination / f"roi_{index:03d}" / "roi.json"
             for index in range(1, len(rois) + 1)
@@ -598,15 +608,29 @@ def export_rois(
         temporary = manifest_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         temporary.replace(manifest_path)
+
+    # Keep every selection in the manifest and retain its number on resume.
+    active = []
+    for index, selection in enumerate(selections, 1):
+        roi = PhysicalRoi.read(selection)
+        if not roi.position_indices:
+            typer.echo(
+                f"Skipping {selection.parent.name} because it does not intersect any acquired tiles."
+            )
+            continue
+        active.append((index, selection, roi))
+    if not active:
+        return
+
     from opm_processing.dataio.ao_results import read_ao_layers
     from opm_processing.export_roi_ao import export_roi_ao
 
     ao_layers = read_ao_layers(acquisition, source, ao_root)
     colorbar_path = None
-    for selection in selections:
+    for _, selection, roi in active:
         report = export_roi_ao(
             acquisition,
-            PhysicalRoi.read(selection),
+            roi,
             selection.parent,
             ao_root=ao_root,
             wavelength_nm=ao_wavelength_nm,
@@ -626,10 +650,10 @@ def export_rois(
             reconstruction_step_um=acquisition.scan_axis_step_um
             / scan_upsample_from_metadata(acquisition),
         )
-        if deconvolve and selections
+        if deconvolve
         else None
     )
-    for index, selection in enumerate(selections, 1):
+    for index, selection, _ in active:
         result = process_roi(
             acquisition.path,
             selection,

@@ -44,6 +44,12 @@ pyramid level. Every rectangle applies to all timepoints; the displayed
 channel and timepoint do not restrict the output. Closing without rectangles
 creates no exports.
 
+Rectangles that cross the preview edge are clipped to the image. Every rectangle
+keeps its original number in `roi_exports/selections.json` and has a saved
+`roi.json`. If a rectangle falls entirely outside the preview or in a gap between
+tiles, the exporter reports its number and skips it on both the initial run and
+resume. Later rectangles keep the same folder and TIFF numbers.
+
 Raw data are camera-calibrated, optionally deconvolved with RLGC, and
 orthogonally deskewed. Raw reads are restricted to the selected region plus
 registration context and discarded PSF halos before deconvolution. Registration
