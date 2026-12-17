@@ -16,6 +16,29 @@ from opm_processing.imageprocessing.tilefusion import (
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cupy_gpu")]
 
 
+@pytest.mark.parametrize("overlap", [6, 14])
+def test_roi_depth_pair_uses_actual_z_sampling_for_neighbor_filter(
+    tile_fusion, aperiodic_registration_object, overlap
+):
+    """A closer cropped origin must not hide a full-window depth overlap."""
+    starts = (0, 2, 32 - overlap)
+    field = aperiodic_registration_object((64, 64, 64), seed=841).astype(np.float32)
+    fusion = tile_fusion(
+        [field[None, start : start + 32] for start in starts],
+        [(start, 0, 0) for start in starts],
+        downsample_factors=(3, 2, 2),
+        ssim_window=7,
+        max_registration_shift_zyx=(4, 8, 8),
+    )
+    fusion.refine_tile_positions_with_cross_correlation()
+    if overlap < fusion.ssim_window:
+        assert (0, 2) not in fusion._registration_pair_sampling
+    else:
+        assert fusion._registration_pair_sampling[0, 2] == (1, 2, 2)
+        assert fusion.pairwise_metrics[0, 2][:3] == (0, 0, 0)
+        assert fusion.pairwise_metrics[0, 2][3] >= fusion.threshold
+
+
 def test_registration_fits_bounded_gpu_workspace(
     cupy_gpu, aperiodic_registration_object
 ):

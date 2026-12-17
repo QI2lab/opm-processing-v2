@@ -2844,11 +2844,6 @@ class TileFusion:
                     thin_z_overlap = (
                         not self._is_2d and overlap_shape[0] // df_zyx_base[0] < sw
                     )
-                    if (
-                        thin_z_overlap
-                        and (i_pos, j_pos) not in nearest_registration_pairs
-                    ):
-                        continue
                     if thin_z_overlap and sw > 1:
                         maximum_z_factor = max(
                             1,
@@ -2897,6 +2892,20 @@ class TileFusion:
                             bounds_j[0] = (bounds_j[0][0], bounds_j[0][0] + length)
                             context_z = dz + bounds_j[0][0] - bounds_i[0][0]
                             df_zyx_eff[0] = 1
+                    # Cropping can make a diagonal neighbor appear closer than
+                    # the tile directly above. Contextual ROI depth pairs use
+                    # native Z sampling. Count only the nominal overlap, never
+                    # the extra search context, when checking window support.
+                    if (
+                        thin_z_overlap
+                        and (i_pos, j_pos) not in nearest_registration_pairs
+                        and not (
+                            self._variable_roi_tiles
+                            and context_z is not None
+                            and overlap_shape[0] >= sw
+                        )
+                    ):
+                        continue
                     df_zyx_eff_tuple = tuple(df_zyx_eff)
                     pair_specs.append(
                         (
@@ -3919,7 +3928,11 @@ class TileFusion:
             "stage_z_reversed_to_lab": self.reverse_stage_z,
             "stage_z_to_image_y": "none-orthogonal-stage-placement-v3",
             "deskew_coverage": "normalize-valid-z-bin-samples-v1",
-            "pair_selection": "all-thick-overlaps-nearest-thin-z-overlaps-v2",
+            "pair_selection": (
+                "roi-native-contextual-depth-overlaps-v3"
+                if self._variable_roi_tiles
+                else "all-thick-overlaps-nearest-thin-z-overlaps-v2"
+            ),
             "acceptance": "reject-constant-threshold-only-no-forced-bridges-v3",
             "overlap_roi": "depth-context-lateral-fallback-axial-contrast-refinement-v4",
             "downsample": ("upstream-block-reduce-with-adaptive-zyx-ssim-support-v2"),
