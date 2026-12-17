@@ -94,6 +94,14 @@ Deconvolution is disabled unless `--deconvolve` is supplied.
 single-channel data. Saved full-volume transforms, displaced for the raw and
 deskew crops, initialize the local registration.
 
+If local refinement fails, overlapping tiles keep their relative placement
+from the registered preview. The optimizer uses the saved spacing for failed
+links and local measurements for successful ones. Where the full registration
+connects two groups through tiles outside the ROI, it can also supply their
+relative placement. The ROI journal records these as `inherited_pairs`
+separately from local measurements. Stage-only previews and disconnected
+parts of the full registration supply no such links.
+
 Contributing tiles are combined by acquisition depth inside the ROI, using
 recorded stage positions to identify layers. For each channel and timepoint,
 each combined cropped depth layer is histogram-matched to the first acquired

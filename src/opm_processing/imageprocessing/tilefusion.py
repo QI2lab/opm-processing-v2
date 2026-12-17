@@ -60,8 +60,10 @@ from opm_processing.dataio.ngff import (
 from opm_processing.dataio.position_collection import open_position_collection
 from opm_processing.dataio.processing_state import (
     ProcessingState,
+    image_processing_state_path,
     processing_state_image_attributes,
     processing_state_path,
+    resolve_store_path,
 )
 from opm_processing.imageprocessing.coordinates import (
     STAGE_COORDINATE_VERSION,
@@ -1917,6 +1919,8 @@ class TileFusion:
         self._load_zero_channel_metadata()
 
         self.pairwise_metrics: dict[tuple[int, int], tuple[int, int, int, float]] = {}
+        self._roi_global_pairs = self._registered_roi_pairs()
+        self.inherited_pairs: dict[tuple[int, int], str] = {}
         self.global_offsets: np.ndarray | None = None
 
         self.offset_um: tuple[float, float, float] | None = None
@@ -1925,6 +1929,90 @@ class TileFusion:
 
         self.fused_ts: ts.TensorStore | None = None
         self.write_block_shape: list[int] | None = None
+
+    def _registered_roi_pairs(self) -> dict[tuple[int, int], str]:
+        """Identify cropped overlaps with verified relative placement in the parent.
+
+        Returns
+        -------
+        dict
+            ROI tile pairs with a saved parent link or a path through other tiles.
+            Stage-only previews and separate parent components confer no links.
+        """
+        if not self._variable_roi_tiles or self.roi_selection is None:
+            return {}
+        from yaozarrs import open_group
+
+        from opm_processing.dataio.roi import projection_tile_footprints
+
+        roi = self.roi_selection
+        source = resolve_store_path(
+            roi.source_path, self.root.parent, prefer_local=True
+        )
+        if not source.name.endswith("_max_z_fused.ome.zarr") or not source.is_dir():
+            return {}
+        projection = open_group(source).attrs.get("opm_processing_projection", {})
+        if projection.get("placement") == "stage":
+            return {}
+        path = image_processing_state_path(source, self.acquisition_name)
+        if not path.is_file():
+            return {}
+        state = ProcessingState.read(path)
+        if state.source_path() != self.root or not any(
+            record.get("max_projection_path")
+            and (path.parent / record["max_projection_path"]).resolve() == source
+            for record in state.document["registration"].values()
+        ):
+            return {}
+        processed = state.registered_output_for_max_projection(source)
+        parent = state.registration(processed)
+        metrics = parent["pairwise_metrics"]
+        if not metrics or state.roi_series(processed):
+            return {}
+        if self._count_invalid_pairwise_metrics(metrics):
+            raise ValueError("Invalid full registration metrics for ROI placement")
+        footprints = projection_tile_footprints(source)
+        indices = {
+            (tile["time_index"], tile["position_index"]): i
+            for i, tile in enumerate(footprints)
+        }
+        saved = {(t["time_index"], t["position_index"]): t for t in roi.tile_footprints}
+        links = {tuple(map(int, key.split(","))) for key in metrics}
+        pairs = {}
+        for time, tiles in enumerate(self._tiles_by_time):
+            if len(tiles) < 2:
+                continue
+            components = _connected_tile_components(
+                [i for (t, _), i in indices.items() if t == time], links
+            )
+            group = {i: k for k, members in enumerate(components) for i in members}
+            mapped = {}
+            for i in tiles:
+                key = (time, self._tile_source_position_indices[i])
+                if key not in indices or footprints[indices[key]] != saved.get(key):
+                    raise ValueError(
+                        "Saved ROI footprints differ from the full registration"
+                    )
+                if (
+                    list(self._tile_positions[i])
+                    != self._roi_tile_records[i]["origin_zyx_um"]
+                ):
+                    raise ValueError("ROI tile origin differs from its recorded crop")
+                mapped[i] = indices[key]
+            overlaps = _select_registration_pairs(
+                [self._tile_positions[i] for i in tiles],
+                [self._tile_shapes[i] for i in tiles],
+                self._pixel_size,
+                is_2d=self._is_2d,
+            )
+            for left, right in overlaps:
+                i, j = tiles[left], tiles[right]
+                a, b = mapped[i], mapped[j]
+                if group[a] == group[b]:
+                    pairs[i, j] = (
+                        "direct" if (min(a, b), max(a, b)) in links else "indirect"
+                    )
+        return pairs
 
     @property
     def debug(self) -> bool:
@@ -3314,7 +3402,8 @@ class TileFusion:
 
         self.global_offsets = np.zeros((n_tiles_total, 3), dtype=np.float64)
         self.optimized_pairwise_metrics = {}
-        if not self.pairwise_metrics:
+        self.inherited_pairs = {}
+        if not self.pairwise_metrics and not self._roi_global_pairs:
             return
 
         def pair_sampling(i: int, j: int) -> tuple[int, int, int]:
@@ -3396,7 +3485,12 @@ class TileFusion:
                         }
                     )
 
-            if not local_links:
+            prior = {
+                (global_to_local[i], global_to_local[j]): kind
+                for (i, j), kind in self._roi_global_pairs.items()
+                if i in global_to_local and j in global_to_local
+            }
+            if not local_links and not prior:
                 continue
 
             fixed = [
@@ -3422,6 +3516,39 @@ class TileFusion:
             for link in retained_links:
                 pair = (tile_indices[link["i"]], tile_indices[link["j"]])
                 self.optimized_pairwise_metrics[pair] = self.pairwise_metrics[pair]
+
+            if prior:
+                # The crop origins already include the full registration. A
+                # retained parent placement therefore has zero *additional*
+                # displacement. Keep it out of local SSIM and outlier testing.
+                connected = DisjointSet(range(n_pos))
+                for link in retained_links:
+                    connected.merge(link["i"], link["j"])
+                constraints = []
+                for (i, j), kind in sorted(
+                    prior.items(), key=lambda item: item[1] == "indirect"
+                ):
+                    pair = (tile_indices[i], tile_indices[j])
+                    if pair in self.optimized_pairwise_metrics:
+                        continue
+                    # Use indirect paths only to connect remaining groups.
+                    if not connected.merge(i, j) and kind == "indirect":
+                        continue
+                    self.inherited_pairs[pair] = kind
+                    constraints.append(
+                        {
+                            "i": i,
+                            "j": j,
+                            "t": np.zeros(3),
+                            "w": 1.0,
+                            "sampling": pair_sampling(*pair),
+                        }
+                    )
+                if constraints:
+                    anchors = [min(group) for group in connected.subsets()]
+                    self.global_offsets[list(tile_indices), :] = self._solve_global(
+                        retained_links + constraints, n_pos, anchors
+                    )
 
     def _depth_layer_values(self, tiles: list[int], channel: int) -> np.ndarray:
         """Combine supported processed pixels in one acquisition depth layer.
@@ -3693,16 +3820,13 @@ class TileFusion:
         None
             Connectivity diagnostics are printed without changing placements.
         """
+        local = getattr(self, "optimized_pairwise_metrics", self.pairwise_metrics)
+        placements = local.keys() | self.inherited_pairs.keys()
         for time_index, tile_indices in enumerate(self._tiles_by_time):
             component_by_tile = {
                 tile: index
                 for index, component in enumerate(
-                    _connected_tile_components(
-                        tile_indices,
-                        getattr(
-                            self, "optimized_pairwise_metrics", self.pairwise_metrics
-                        ),
-                    )
+                    _connected_tile_components(tile_indices, placements)
                 )
                 for tile in component
             }
@@ -3832,6 +3956,11 @@ class TileFusion:
             )
         if recomputed:
             self.save_pairwise_metrics()
+        if self.inherited_pairs:
+            print(
+                f"ROI registration retained {len(self.optimized_pairwise_metrics)} local "
+                f"links and {len(self.inherited_pairs)} full-registration placements."
+            )
         self.report_registration_connectivity()
 
     def save_pairwise_metrics(self) -> None:
@@ -3845,6 +3974,10 @@ class TileFusion:
             },
         )
         record = self.processing_state.registration(self.data)
+        if self._roi_global_pairs:
+            record["inherited_pairs"] = {
+                f"{i},{j}": kind for (i, j), kind in self.inherited_pairs.items()
+            }
         record["effective_registration_limits"] = {
             "maximum_zyx": list(self.max_registration_shift_zyx),
             "pairs": {
@@ -3966,6 +4099,16 @@ class TileFusion:
                 else list(self.roi_selection.bounds_yx_um)
             ),
             "roi_position_indices": list(self._source_position_indices),
+            **(
+                {
+                    "roi_global_placements": {
+                        f"{i},{j}": kind
+                        for (i, j), kind in self._roi_global_pairs.items()
+                    }
+                }
+                if self._roi_global_pairs
+                else {}
+            ),
             "zero_registration_tiles": [
                 tile_index
                 for tile_index in range(len(self._tile_positions))
