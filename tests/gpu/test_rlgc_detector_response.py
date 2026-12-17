@@ -769,15 +769,26 @@ def test_detector_response_recovers_point_flux(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "roi_preview",
-    [("mirror", 1, False), ("stage", 2, False), ("stage", 1, False, 380)],
-    indirect=True,
+    "roi_preview, supply_flatfield",
+    [
+        (("mirror", 1, False), False),
+        (("stage", 2, False), False),
+        (("stage", 1, False, 380), False),
+        pytest.param(("stage", 1, False, 380), True, id="flatfield-without-fixed-gain"),
+    ],
+    indirect=["roi_preview"],
 )
 @pytest.mark.filterwarnings(
     "default:pkg_resources is deprecated as an API\\.:DeprecationWarning:prysm"
 )
 def test_roi_cli_deconvolves_every_timepoint_and_channel(
-    cupy_gpu, roi_preview, invoke_cli, monkeypatch, tmp_path, assert_roi_point_accuracy
+    cupy_gpu,
+    roi_preview,
+    supply_flatfield,
+    invoke_cli,
+    monkeypatch,
+    tmp_path,
+    assert_roi_point_accuracy,
 ):
     """Retain all measured spectral/time samples through physical-PSF ROI RLGC."""
     from opm_processing import export_rois
@@ -829,11 +840,26 @@ def test_roi_cli_deconvolves_every_timepoint_and_channel(
         bounds = (int(low[0]), int(high[0]), int(low[1]), int(high[1]))
     monkeypatch.setattr(export_rois, "select_rois", lambda source, shape: [bounds])
     destination = tmp_path / "selected"
+    field_path = None
+    if supply_flatfield:
+        from opm_processing.process import write_flatfield
+
+        # The full-camera field already contains the simulated detector response.
+        # The chunk check above must see it exactly once after cropping.
+        field_path = tmp_path / "combined.ome.tif"
+        write_flatfield(
+            field_path,
+            np.broadcast_to(
+                case.detector_gain_x, (1, 2, *case.truth.pixels.shape[-2:])
+            ),
+            case.truth.microscope.pixel_size_um,
+        )
     invoke_cli(
         "export-rois",
         case.preview,
         output=destination,
         deconvolve=True,
+        flatfield_without_fixed_gain=field_path,
         save_float32=True,
         decon_verbose=0,
         decon_crop_scan=4 if case.positions > 1 else None,
@@ -863,9 +889,18 @@ def test_roi_cli_deconvolves_every_timepoint_and_channel(
     if case.detector_gain_x is not None:
         from yaozarrs import open_group
 
-        np.testing.assert_array_equal(
-            state.run(tiles)["configuration"]["detector_gain_x"], case.detector_gain_x
-        )
+        config = state.run(tiles)["configuration"]
+        if supply_flatfield:
+            assert config["detector_gain_x"] is None
+            assert config["flatfield"] is True
+            assert (
+                config["illumination_sha256"]
+                == sha256(field_path.read_bytes()).hexdigest()
+            )
+        else:
+            np.testing.assert_array_equal(
+                config["detector_gain_x"], case.detector_gain_x
+            )
         grid = (
             open_group(directory / "sample_fused.ome.zarr")
             .ome_metadata()

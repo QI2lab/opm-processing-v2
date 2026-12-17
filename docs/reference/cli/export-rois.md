@@ -31,6 +31,7 @@ when the acquisition and preview retain their names and relative layout.
 | `--ao-root PATH` | Saved AO grid directory; otherwise discover beside the raw acquisition or preview. |
 | `--ao-wavelength-nm FLOAT` | Explicit phase wavelength in nanometers when recorded AO illumination is missing or ambiguous. |
 | `--flatfield-correction` | Reuse or estimate illumination correction. |
+| `--flatfield-without-fixed-gain PATH` | Apply a full-camera BaSiC TIFF fitted without detector gain. Enables flatfield correction and disables the automatic stage-camera gain for this run. |
 | `--content-aware` | Use GPU DCT-entropy overlap fusion of processed ROI tiles; default disabled. |
 | `--save-float32` | Preserve fractional intensities; default uint16. |
 | `--z-downsample-level INTEGER` | Output Z binning factor; default 1. |

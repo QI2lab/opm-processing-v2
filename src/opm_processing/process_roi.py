@@ -134,6 +134,7 @@ def process_roi(
     registration_channel: int,
     deconvolve: bool = False,
     flatfield_correction: bool = False,
+    illumination_path: Path | None = None,
     save_float32: bool = False,
     z_downsample_level: int = 2,
     crop_after_deskew: bool = False,
@@ -160,6 +161,8 @@ def process_roi(
         Deconvolve the selected raw regions before deskewing.
     flatfield_correction : bool
         Estimate or reuse illumination fields for camera-calibrated images.
+    illumination_path : pathlib.Path or None
+        Explicit full-camera illumination TIFF for the selected detector calibration.
     save_float32 : bool
         Save float32 intensities; False clips final output to uint16.
     z_downsample_level : int
@@ -272,7 +275,8 @@ def process_roi(
         deconvolve=deconvolve,
         save_float32=save_float32,
         max_projection=False,
-        flatfield_correction=flatfield_correction,
+        flatfield_correction=flatfield_correction or illumination_path is not None,
+        illumination_path=illumination_path,
         create_fused_max_projection=False,
         z_downsample_level=z_downsample_level,
         crop_after_deskew=crop_after_deskew,

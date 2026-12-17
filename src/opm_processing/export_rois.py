@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated
 
@@ -35,6 +36,7 @@ from opm_processing.dataio.roi import (
     projection_tile_footprints,
     roi_from_image_pixel_rectangle,
 )
+from opm_processing.process import read_current_flatfield
 from opm_processing.process_roi import process_roi
 
 app = typer.Typer(pretty_exceptions_enable=False)
@@ -440,6 +442,15 @@ def export_rois(
         ),
     ] = True,
     workers: Annotated[int, typer.Option(min=1, help="TIFF compression workers.")] = 4,
+    flatfield_without_fixed_gain: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            resolve_path=True,
+            help="Apply a full-camera BaSiC TIFF fitted without the fixed stage gain. Disables the automatic gain for this run.",
+        ),
+    ] = None,
 ) -> None:
     """Draw multiple XY ROIs, process their raw volumes, and export each result.
 
@@ -483,6 +494,8 @@ def export_rois(
         Reuse saved selections and compatible processing checkpoints.
     workers : int
         TIFF compression workers.
+    flatfield_without_fixed_gain : pathlib.Path or None
+        Full-acquisition field fitted without the automatic stage-camera gain.
     """
     figures = figures or ao_grid
     source = resolve_roi_source(root_path)
@@ -500,6 +513,22 @@ def export_rois(
         raise ValueError("ROI reconstruction requires a raw oblique 3D acquisition")
     if registration_channel >= len(acquisition.channels):
         raise ValueError("Registration channel is outside the acquired channel range")
+    if flatfield_without_fixed_gain is not None:
+        calibration = acquisition.deconvolution or {}
+        if calibration.get("detector_gain_x") is not None:
+            raise ValueError("Cannot override an explicitly recorded detector_gain_x")
+        expected_shape = (1, len(acquisition.channels), *acquisition.shape[-2:])
+        if read_current_flatfield(flatfield_without_fixed_gain, expected_shape) is None:
+            raise ValueError(
+                "Expected a current BaSiC flatfield fitted without detector gain "
+                f"with positive finite values and shape {expected_shape} (ZCYX)"
+            )
+        acquisition = replace(
+            acquisition, deconvolution={**calibration, "detector_gain_x": None}
+        )
+        typer.echo(
+            f"Using flatfield without fixed gain: {flatfield_without_fixed_gain}"
+        )
     destination = (
         output.expanduser().resolve() if output else source.parent / "roi_exports"
     )
@@ -660,6 +689,7 @@ def export_rois(
             output=selection.parent,
             deconvolve=deconvolve,
             flatfield_correction=flatfield_correction,
+            illumination_path=flatfield_without_fixed_gain,
             content_aware=content_aware,
             save_float32=save_float32,
             z_downsample_level=z_downsample_level,

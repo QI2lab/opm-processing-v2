@@ -65,6 +65,14 @@ ROIs are assembled across time without measuring pairwise registration links.
 ROIs share the flatfield beside the preview's linked processing journal, falling
 back to the raw acquisition directory when no journal is available. A missing
 field is estimated from the full acquisition; ROI-local fields are ignored.
+When a full-acquisition BaSiC field already includes the camera response, use
+`--flatfield-without-fixed-gain PATH` to apply that TIFF directly. It must have
+the current estimator tag without a gain hash and one positive, finite field
+per channel at the full detector dimensions. The exporter crops this field
+to each ROI and disables the automatic stage-camera gain for this run. It
+rejects an explicitly recorded detector gain and leaves the shared TIFF and
+raw metadata unchanged. Use a new `--output` directory when changing calibration
+to reuse saved rectangles with fresh processing checkpoints.
 Deconvolution is disabled unless `--deconvolve` is supplied.
 `--registration-channel` is required and uses zero-based indices; choose 0 for
 single-channel data. Saved full-volume transforms, displaced for the raw and
