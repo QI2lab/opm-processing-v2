@@ -65,14 +65,30 @@ ROIs are assembled across time without measuring pairwise registration links.
 ROIs share the flatfield beside the preview's linked processing journal, falling
 back to the raw acquisition directory when no journal is available. A missing
 field is estimated from the full acquisition; ROI-local fields are ignored.
+
+To fit a fresh field directly from the raw acquisition and rebuild the saved
+ROIs in place, run
+
+```bash
+uv run export-rois "/path/to/processed" --registration-channel 1 --deconvolve --tiff --fit-flatfield-without-fixed-gain --overwrite
+```
+
+This runs BaSiC once per channel on the CUDA device selected by
+`--decon-gpu-id` (default 0). It samples full camera frames from the first
+timepoint across all acquisition depths before any ROI processing. The
+estimator samples up to 32 positions per depth and 10 planes per position.
+It fits the combined response with the automatic camera gain disabled.
+The resulting `<stem>_flatfield_no_fixed_gain.ome.tif` in the export directory
+is cropped for each raw tile. This mode ignores existing flatfields and
+leaves the acquisition's shared TIFF untouched.
+
 When a full-acquisition BaSiC field already includes the camera response, use
 `--flatfield-without-fixed-gain PATH` to apply that TIFF directly. It must have
 the current estimator tag without a gain hash and one positive, finite field
 per channel at the full detector dimensions. The exporter crops this field
 to each ROI and disables the automatic stage-camera gain for this run. It
 rejects an explicitly recorded detector gain and leaves the shared TIFF and
-raw metadata unchanged. Use a new `--output` directory when changing calibration
-to reuse saved rectangles with fresh processing checkpoints.
+raw metadata unchanged. Both options enable correction automatically.
 Deconvolution is disabled unless `--deconvolve` is supplied.
 `--registration-channel` is required and uses zero-based indices; choose 0 for
 single-channel data. Saved full-volume transforms, displaced for the raw and
@@ -170,11 +186,15 @@ display settings and scale-bar length.
 An existing PNG-only overview is resized and converted to JPEG without
 rerendering the tissue or reopening napari.
 
-Rerun the same command to reuse saved selections and compatible completed
-checkpoints without reopening napari. Local registration checkpoints belong to
-the ROI run; preview registration is never used as the final ROI solution.
-Use `--no-resume` to draw new rectangles and restart processing. An incompatible
-configuration is rejected during resume.
+By default, rerunning the command reuses saved selections and compatible
+checkpoints without reopening napari. Registration checkpoints belong to the
+ROI run. Each ROI has its own final registration.
+
+Use `--overwrite` to keep the saved rectangles and rebuild their outputs from
+scratch. It requires `selections.json` in the destination and takes precedence
+over the resume setting. Use `--no-resume` alone to draw new rectangles and
+restart processing. Resume rejects incompatible settings.
+
 To retain existing outputs while using a different crop layout, choose a new
 `--output` directory. With resume enabled, selections from the default
 `roi_exports` directory are reused without copying or overwriting its image data.

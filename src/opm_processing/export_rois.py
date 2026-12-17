@@ -20,7 +20,11 @@ if TYPE_CHECKING:
     from napari.components import ViewerModel
     from napari.layers import Image
 
-from opm_processing.dataio.acquisition import acquisition_stem, inspect_acquisition
+from opm_processing.dataio.acquisition import (
+    acquisition_stem,
+    inspect_acquisition,
+    open_acquisition_datastore,
+)
 from opm_processing.dataio.deconvolution import (
     load_deconvolution_psfs,
     scan_upsample_from_metadata,
@@ -36,7 +40,11 @@ from opm_processing.dataio.roi import (
     projection_tile_footprints,
     roi_from_image_pixel_rectangle,
 )
-from opm_processing.process import read_current_flatfield
+from opm_processing.process import (
+    call_estimate_illuminations,
+    read_current_flatfield,
+    write_flatfield,
+)
 from opm_processing.process_roi import process_roi
 
 app = typer.Typer(pretty_exceptions_enable=False)
@@ -451,6 +459,20 @@ def export_rois(
             help="Apply a full-camera BaSiC TIFF fitted without the fixed stage gain. Disables the automatic gain for this run.",
         ),
     ] = None,
+    fit_flatfield_without_fixed_gain: Annotated[
+        bool,
+        typer.Option(
+            "--fit-flatfield-without-fixed-gain",
+            help="Fit BaSiC once on CUDA from the full raw acquisition. Disable the automatic stage gain.",
+        ),
+    ] = False,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite",
+            help="Keep the destination's saved rectangles and rebuild all their outputs from scratch.",
+        ),
+    ] = False,
 ) -> None:
     """Draw multiple XY ROIs, process their raw volumes, and export each result.
 
@@ -496,6 +518,10 @@ def export_rois(
         TIFF compression workers.
     flatfield_without_fixed_gain : pathlib.Path or None
         Full-acquisition field fitted without the automatic stage-camera gain.
+    fit_flatfield_without_fixed_gain : bool
+        Fit a new full-camera field on CUDA before processing any selected tiles.
+    overwrite : bool
+        Require saved rectangles and replace their outputs without resuming.
     """
     figures = figures or ao_grid
     source = resolve_roi_source(root_path)
@@ -513,19 +539,22 @@ def export_rois(
         raise ValueError("ROI reconstruction requires a raw oblique 3D acquisition")
     if registration_channel >= len(acquisition.channels):
         raise ValueError("Registration channel is outside the acquired channel range")
-    if flatfield_without_fixed_gain is not None:
+    if fit_flatfield_without_fixed_gain and flatfield_without_fixed_gain is not None:
+        raise ValueError("Cannot supply a flatfield and request a new fit together")
+    if fit_flatfield_without_fixed_gain or flatfield_without_fixed_gain is not None:
         calibration = acquisition.deconvolution or {}
         if calibration.get("detector_gain_x") is not None:
             raise ValueError("Cannot override an explicitly recorded detector_gain_x")
+        acquisition = replace(
+            acquisition, deconvolution={**calibration, "detector_gain_x": None}
+        )
+    if flatfield_without_fixed_gain is not None:
         expected_shape = (1, len(acquisition.channels), *acquisition.shape[-2:])
         if read_current_flatfield(flatfield_without_fixed_gain, expected_shape) is None:
             raise ValueError(
                 "Expected a current BaSiC flatfield fitted without detector gain "
                 f"with positive finite values and shape {expected_shape} (ZCYX)"
             )
-        acquisition = replace(
-            acquisition, deconvolution={**calibration, "detector_gain_x": None}
-        )
         typer.echo(
             f"Using flatfield without fixed gain: {flatfield_without_fixed_gain}"
         )
@@ -534,16 +563,23 @@ def export_rois(
     )
     manifest_path = destination / "selections.json"
     overview_path = destination / "roi_overview.jpg"
+    if overwrite and not manifest_path.is_file():
+        raise ValueError(f"--overwrite requires saved rectangles in {manifest_path}")
+    reuse_selections = resume or overwrite
     saved_manifest = manifest_path
     if resume and output is not None and not saved_manifest.is_file():
         saved_manifest = source.parent / "roi_exports" / "selections.json"
-    if resume and saved_manifest.is_file():
+    if reuse_selections and saved_manifest.is_file():
         manifest = json.loads(saved_manifest.read_text(encoding="utf-8"))
         if not selection_paths_match(manifest, acquisition.path, source):
             raise ValueError(
                 "Saved selections belong to a different acquisition or preview; choose another --output"
             )
         selections = [destination / name for name in manifest["rois"]]
+        if overwrite and any(
+            path.resolve().parent.parent != destination for path in selections
+        ):
+            raise ValueError("Cannot overwrite ROIs outside the destination folders")
         if saved_manifest != manifest_path:
             for name, target in zip(manifest["rois"], selections, strict=True):
                 PhysicalRoi.read(saved_manifest.parent / name).write(target)
@@ -632,7 +668,7 @@ def export_rois(
             "preview_path": str(source),
             "rois": [path.relative_to(destination).as_posix() for path in selections],
         }
-    if not manifest_path.is_file() or not resume:
+    if not manifest_path.is_file() or not reuse_selections:
         destination.mkdir(parents=True, exist_ok=True)
         temporary = manifest_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -650,6 +686,28 @@ def export_rois(
         active.append((index, selection, roi))
     if not active:
         return
+
+    if fit_flatfield_without_fixed_gain:
+        datastore = open_acquisition_datastore(acquisition)
+        typer.echo(
+            f"Fitting BaSiC on CUDA device {decon_gpu_id} from the full acquisition "
+            f"({datastore.shape[1]} positions) without fixed gain."
+        )
+        flatfields = call_estimate_illuminations(
+            datastore,
+            acquisition.camera_offset,
+            acquisition.camera_conversion,
+            np.asarray(acquisition.stage_positions_zxy, dtype=float),
+            detector_gain_x=None,
+            signal_mask=None,
+            gpu_id=decon_gpu_id,
+        )
+        flatfield_without_fixed_gain = (
+            destination / f"{stem}_flatfield_no_fixed_gain.ome.tif"
+        )
+        write_flatfield(
+            flatfield_without_fixed_gain, flatfields, acquisition.pixel_size_um
+        )
 
     from opm_processing.dataio.ao_results import read_ao_layers
     from opm_processing.export_roi_ao import export_roi_ao
@@ -700,7 +758,7 @@ def export_rois(
             acquisition=acquisition,
             prepared_psfs=prepared_psfs,
             registration_channel=registration_channel,
-            resume=resume,
+            resume=resume and not overwrite,
             export_ao=False,
         )
         typer.echo(f"Created {result}")

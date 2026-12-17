@@ -31,6 +31,7 @@ when the acquisition and preview retain their names and relative layout.
 | `--ao-root PATH` | Saved AO grid directory; otherwise discover beside the raw acquisition or preview. |
 | `--ao-wavelength-nm FLOAT` | Explicit phase wavelength in nanometers when recorded AO illumination is missing or ambiguous. |
 | `--flatfield-correction` | Reuse or estimate illumination correction. |
+| `--fit-flatfield-without-fixed-gain` | Fit BaSiC on CUDA from full-camera raw samples across acquisition depths, once per channel. Enables correction and disables the automatic stage gain. Takes no input TIFF. |
 | `--flatfield-without-fixed-gain PATH` | Apply a full-camera BaSiC TIFF fitted without detector gain. Enables flatfield correction and disables the automatic stage-camera gain for this run. |
 | `--content-aware` | Use GPU DCT-entropy overlap fusion of processed ROI tiles; default disabled. |
 | `--save-float32` | Preserve fractional intensities; default uint16. |
@@ -41,6 +42,7 @@ when the acquisition and preview retain their names and relative layout.
 | `--decon-gpu-id INTEGER` | CUDA device; default 0. |
 | `--decon-verbose INTEGER` | Opt-in reconstruction diagnostics: default 0 (off); 1 reports chunk geometry and iterations. |
 | `--resume / --no-resume` | Default: reuse saved selections and compatible checkpoints. Disable to redraw and restart. |
+| `--overwrite` | Require saved rectangles in the destination, preserve their numbering, and rebuild the selected outputs in place. Overrides the resume setting. |
 | `--workers INTEGER` | TIFF compression workers; default 4. |
 
 ```bash

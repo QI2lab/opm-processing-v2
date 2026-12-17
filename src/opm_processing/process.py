@@ -3206,6 +3206,7 @@ def run_estimate_illuminations(
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
     conn: Connection,
+    gpu_id: int | None = None,
 ) -> None:
     """Run ``estimate_illuminations`` in a subprocess.
 
@@ -3227,6 +3228,8 @@ def run_estimate_illuminations(
     conn : multiprocessing.connection.Connection
         Child pipe endpoint sending either fitted fields or an exception to the
         parent.
+    gpu_id : int or None
+        Require this CUDA device for BaSiCPy. None keeps automatic selection.
 
     Returns
     -------
@@ -3245,6 +3248,17 @@ def run_estimate_illuminations(
         preload_cuda_libraries()
 
         from opm_processing.imageprocessing.flatfield import estimate_illuminations
+
+        if gpu_id is not None:
+            import torch
+
+            if (
+                not torch.cuda.is_available()
+                or not 0 <= gpu_id < torch.cuda.device_count()
+            ):
+                raise RuntimeError(f"BaSiC requires an available CUDA device {gpu_id}")
+            # BaSiCPy selects torch's current CUDA device when CUDA is available.
+            torch.cuda.set_device(gpu_id)
 
         flatfields = estimate_illuminations(
             datastore,
@@ -3269,6 +3283,8 @@ def call_estimate_illuminations(
     stage_positions_zxy: np.ndarray | None,
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
+    *,
+    gpu_id: int | None = None,
 ) -> np.ndarray:
     """Call ``estimate_illuminations`` in an isolated subprocess.
 
@@ -3287,6 +3303,8 @@ def call_estimate_illuminations(
     signal_mask : numpy.ndarray or None
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
+    gpu_id : int or None
+        Require this CUDA device in the isolated fitting process.
 
     Returns
     -------
@@ -3312,6 +3330,7 @@ def call_estimate_illuminations(
             detector_gain_x,
             signal_mask,
             child_conn,
+            gpu_id,
         ),
     )
     p.start()
