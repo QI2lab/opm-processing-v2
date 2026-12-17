@@ -473,6 +473,13 @@ def export_rois(
             help="Keep the destination's saved rectangles and rebuild all their outputs from scratch.",
         ),
     ] = False,
+    normalize_depth_intensity: Annotated[
+        bool,
+        typer.Option(
+            "--normalize-depth-intensity/--no-normalize-depth-intensity",
+            help="Histogram-match each cropped depth layer to the first acquired depth per channel before blending.",
+        ),
+    ] = True,
 ) -> None:
     """Draw multiple XY ROIs, process their raw volumes, and export each result.
 
@@ -522,6 +529,8 @@ def export_rois(
         Fit a new full-camera field on CUDA before processing any selected tiles.
     overwrite : bool
         Require saved rectangles and replace their outputs without resuming.
+    normalize_depth_intensity : bool
+        Match each channel's cropped depth histograms during fusion.
     """
     figures = figures or ao_grid
     source = resolve_roi_source(root_path)
@@ -749,6 +758,7 @@ def export_rois(
             flatfield_correction=flatfield_correction,
             illumination_path=flatfield_without_fixed_gain,
             content_aware=content_aware,
+            normalize_depth_intensity=normalize_depth_intensity,
             save_float32=save_float32,
             z_downsample_level=z_downsample_level,
             decon_crop_scan=decon_crop_scan,

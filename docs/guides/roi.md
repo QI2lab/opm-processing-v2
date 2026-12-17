@@ -104,6 +104,11 @@ insufficient. An unexpectedly missing first acquired layer raises an error.
 Matching provenance is saved in `<stem>_depth_histograms.json`. Processed
 source stacks remain unchanged.
 
+If a bright object occurs only in the reference layer, histogram matching can
+amplify background in the other layers and create bright bands at their edges.
+Use `--no-normalize-depth-intensity` to blend the processed intensities directly.
+This leaves flatfield correction, registration and geometric feathering unchanged.
+
 ## Outputs and resume
 
 The default destination is `roi_exports` beside the preview. Use `--output`

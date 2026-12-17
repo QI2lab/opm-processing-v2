@@ -21,8 +21,14 @@ pytestmark = [pytest.mark.usefixtures("cupy_gpu")]
 @pytest.mark.filterwarnings(
     "default:pkg_resources is deprecated as an API\\.:DeprecationWarning:prysm"
 )
+@pytest.mark.parametrize("normalize", [True, False])
 def test_save_and_resume_rectangles_across_tile_gap(
-    stage_coordinate_case, napari_model, monkeypatch, invoke_cli, small_cpu_kernels
+    stage_coordinate_case,
+    napari_model,
+    monkeypatch,
+    invoke_cli,
+    small_cpu_kernels,
+    normalize,
 ):
     """Keep drawn IDs across a gap and export only the clipped, covered regions."""
     import napari
@@ -46,8 +52,15 @@ def test_save_and_resume_rectangles_across_tile_gap(
     directory = case.directory / "roi_exports"
     for _ in range(2):
         result = invoke_cli(
-            "export-rois", case.directory, registration_channel=0, tiff=True
+            "export-rois",
+            case.directory,
+            registration_channel=0,
+            tiff=True,
+            normalize_depth_intensity=None if normalize else False,
         )
+        for name in ("roi_001", "roi_004"):
+            report = directory / name / "sample_depth_histograms.json"
+            assert json.loads(report.read_text())["enabled"] is normalize
         assert "Skipping roi_002" in result.output
         assert "Skipping roi_003" in result.output
         manifest = json.loads((directory / "selections.json").read_text())

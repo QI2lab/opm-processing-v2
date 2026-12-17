@@ -34,6 +34,7 @@ when the acquisition and preview retain their names and relative layout.
 | `--fit-flatfield-without-fixed-gain` | Fit BaSiC on CUDA from full-camera raw samples across acquisition depths, once per channel. Enables correction and disables the automatic stage gain. Takes no input TIFF. |
 | `--flatfield-without-fixed-gain PATH` | Apply a full-camera BaSiC TIFF fitted without detector gain. Enables flatfield correction and disables the automatic stage-camera gain for this run. |
 | `--content-aware` | Use GPU DCT-entropy overlap fusion of processed ROI tiles; default disabled. |
+| `--normalize-depth-intensity / --no-normalize-depth-intensity` | Match each channel's cropped depth layers to its first acquired depth before blending. Enabled by default. |
 | `--save-float32` | Preserve fractional intensities; default uint16. |
 | `--z-downsample-level INTEGER` | Output Z binning factor; default 1. |
 | `--registration-channel INTEGER` | Required zero-based local registration channel. Use 0 for single-channel data. |

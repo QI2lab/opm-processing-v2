@@ -147,6 +147,7 @@ def process_roi(
     acquisition: AcquisitionMetadata | None = None,
     prepared_psfs: tuple[list[np.ndarray], dict | None] | None = None,
     content_aware: bool = False,
+    normalize_depth_intensity: bool = True,
     export_ao: bool = True,
 ) -> Path:
     """Process a napari-selected world-space ROI and fuse its cropped tiles.
@@ -189,6 +190,8 @@ def process_roi(
         Channel kernels and optical settings returned by load_deconvolution_psfs.
     content_aware : bool
         Use GPU DCT-entropy weighting when fusing cropped overlaps.
+    normalize_depth_intensity : bool
+        Match each channel's cropped depth histograms during fusion.
     export_ao : bool
         Export total and accumulated Grid-AO pupils automatically. Batch exports
         prepare these together beforehand and disable this repeated work.
@@ -307,6 +310,7 @@ def process_roi(
         multiscale_factors=(),
         resolution_multiples=((1, 1, 1),),
         content_aware=content_aware,
+        normalize_depth_intensity=normalize_depth_intensity,
     )
     fusion.run()
     fused_path = output_dir / f"{stem}_fused.ome.zarr"
