@@ -1,7 +1,18 @@
-"""ADC codes and gain values for camera correction arithmetic."""
+"""Camera reference measurements and calibration inputs."""
 
 import numpy as np
 import pytest
+
+
+def expected_camera_charge(planes, camera, roi_zx, exposure_ms, mode):
+    """Replay the known Poisson and read-noise draws before ADC conversion."""
+    from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.camera import bin_photon_rate
+
+    rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
+    for plane in reversed(planes) if mode == "stage" else planes:
+        detected = rng.poisson(bin_photon_rate(plane, camera) * exposure_ms)
+        yield detected + 1.6 * rng.standard_normal(detected.shape)
 
 
 @pytest.fixture

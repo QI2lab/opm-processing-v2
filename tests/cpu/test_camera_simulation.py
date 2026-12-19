@@ -4,6 +4,7 @@ import pytest
 
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.camera import bin_photon_rate
+from tests.fixtures.camera import expected_camera_charge
 
 pytestmark = pytest.mark.unit
 
@@ -37,10 +38,9 @@ def test_camera_volume(
     assert camera_volume.shape == (len(optical_volume), 256, 1900)
     assert camera_volume.dtype == xp.uint16
     _, roi_zx = scene_roi
-    rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
-    for i, frame in enumerate(camera_volume):
-        plane = optical_volume[-1 - i if scan_mode == "stage" else i]
-        detected = rng.poisson(bin_photon_rate(plane, camera_calibration) * exposure_ms)
-        charge = detected + 1.6 * rng.standard_normal(detected.shape)
+    charges = expected_camera_charge(
+        optical_volume, camera_calibration, roi_zx, exposure_ms, scan_mode
+    )
+    for frame, charge in zip(camera_volume, charges, strict=True):
         expected = xp.clip(xp.rint(100 + charge / 0.24), 0, 65535)
         assert xp.array_equal(frame, expected)

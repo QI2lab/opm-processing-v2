@@ -27,7 +27,7 @@ NumPy and SciPy on CPU.
 ```powershell
 $env:CUDA_VISIBLE_DEVICES = "0"
 $run = Join-Path 'F:\temp' ("opm-simulation-" + [guid]::NewGuid())
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_datastore.py --basetemp $run -q
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_datastore.py tests/cpu/test_camera_correction.py --basetemp $run -q
 ```
 
 ## Test ownership
@@ -39,6 +39,7 @@ uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_opt
 | Camera binning, exposure and digitization | CPU `test_camera_simulation.py` |
 | opm-v2 frame streaming and metadata | CPU `test_saving.py` |
 | Raw datastore integrity, acquisition metadata and saved camera bytes | `test_datastore.py` |
+| Corrected photon counts at known fluorescent features | `test_camera_correction.py` |
 | Consensus, stopping criteria and KL divergence | GPU `test_rlgc_physics.py` and `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Calibrated reconstruction inputs | GPU `test_rlgc_detector_response.py` |
