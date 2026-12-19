@@ -22,16 +22,19 @@ sequential, and traversal skips Zarr contents and processed stores. With
 otherwise each acquisition uses its normal output location.
 
 Camera calibration runs before optional illumination correction and
-deconvolution. `--flatfield-correction` estimates or reuses illumination fields.
-For mirror sweeps with multiple acquisition ROIs, BaSiC fits each mirror
-position and channel separately using the matching time-zero frame from
-every eligible ROI. The file `<stem>_flatfield.ome.tif` stores the fields in
-ZCYX order, where Z is the raw mirror position. Processing replaces an older
-shared field on the first run and reuses the stack on subsequent runs.
+deconvolution. With `--flatfield-correction`, each new field runs BaSiC
+`autotune()` followed by `fit()` with the selected parameters. Processing
+replaces older fixed-smoothness calibrations and reuses matching tuned files.
 
-Stage scans and single-ROI sweeps keep one field per channel across depths.
-All timepoints use the same calibration. A fit with no selected signal uses
-unity. A fit with only one nonempty image requires more data.
+For multi-ROI mirror sweeps, each raw mirror position and channel uses the
+matching frame from every acquisition ROI at time zero. Each completed field
+is written in ZCYX order to a temporary TIFF. The pipeline publishes
+`<stem>_flatfield.ome.tif` once all fields succeed.
+
+Stage scans, projections and single-ROI sweeps share one field per channel
+across depths. A channel explicitly excluded by the signal mask keeps a unity
+field. Each selected fit requires at least two nonempty images. All timepoints
+use the same calibration.
 
 To launch processing before acquisition finishes without a precomputed
 illumination file, add `--live-wait` alongside `--flatfield-correction` and

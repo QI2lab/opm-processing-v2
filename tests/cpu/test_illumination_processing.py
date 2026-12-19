@@ -164,6 +164,11 @@ def test_mirror_fields_follow_raw_planes_and_channels(
     [
         ("opm-processing/basicpy-stage-depth-camera-contract-v10", 2),
         ("opm-processing/basicpy-stage-z-max-camera-contract-v12", 1),
+        ("opm-processing/basicpy-shared-depth-camera-contract-v13", 1),
+        (
+            "opm-processing/basicpy-shared-depth-camera-contract-v13; per_mirror_position",
+            2,
+        ),
     ],
 )
 def test_obsolete_flatfield_estimators_are_not_reused(tmp_path, software, depths):
@@ -181,6 +186,7 @@ def test_obsolete_flatfield_estimators_are_not_reused(tmp_path, software, depths
         software=software,
     )
     assert read_current_flatfield(path, (1, 1, 8, 12)) is None
+    assert read_current_flatfield(path, (depths, 1, 8, 12)) is None
 
 
 @pytest.mark.integration

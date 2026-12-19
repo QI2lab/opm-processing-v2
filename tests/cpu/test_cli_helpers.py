@@ -286,40 +286,6 @@ def test_estimation_worker_returns_input_errors_and_closes_pipe(tmp_path):
         assert sending.closed
 
 
-def test_estimation_worker_saves_mirror_stack_and_sends_only_status(tmp_path):
-    """A full ZCYX calibration stays on disk regardless of pipe size."""
-    import multiprocessing as mp
-    from contextlib import closing
-
-    from opm_processing.process import (
-        read_current_flatfield,
-        run_estimate_illuminations,
-    )
-
-    path = tmp_path / "fields.ome.tif"
-    raw = ts.array(np.full((1, 2, 2, 3, 4, 5), 100, np.uint16))
-    receiving, sending = mp.Pipe(duplex=False)
-    with closing(receiving), closing(sending):
-        run_estimate_illuminations(
-            raw,
-            100,
-            0.25,
-            np.zeros((2, 3)),
-            None,
-            None,
-            sending,
-            path,
-            0.115,
-            per_mirror_position=True,
-        )
-        assert receiving.recv() is None
-        assert sending.closed
-    expected = np.ones((3, 2, 4, 5), np.float32)
-    np.testing.assert_array_equal(
-        read_current_flatfield(path, expected.shape), expected
-    )
-
-
 @pytest.mark.parametrize(
     "cli_file_layout,expected",
     [

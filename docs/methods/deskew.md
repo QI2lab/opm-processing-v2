@@ -14,8 +14,8 @@ uses the matching calibration columns. Optional illumination correction divides
 the calibrated data by the matching illumination field. Empty-channel
 decisions occur after camera calibration and before illumination division.
 
-For multi-ROI mirror sweeps, each BaSiC fit uses a single raw mirror position
-and channel across all eligible acquisition ROIs at time zero. The pipeline
+For multi-ROI mirror sweeps, BaSiC tunes and fits each raw mirror position
+and channel across all acquisition ROIs at time zero. The pipeline
 crops the saved ZCYX stack using the same scan and detector-X bounds as the
 raw data. Other acquisitions share one field per channel fitted across sampled
 stage depths. All timepoints reuse the

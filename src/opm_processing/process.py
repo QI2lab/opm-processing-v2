@@ -89,8 +89,8 @@ if TYPE_CHECKING:
 app = typer.Typer(pretty_exceptions_enable=False)
 app.pretty_exceptions_enable = False
 
-# Reject cached fields made before depth estimates shared one maximum field.
-FLATFIELD_SOFTWARE = "opm-processing/basicpy-shared-depth-camera-contract-v13"
+# Fixed-smoothness calibrations must be refitted with BaSiC's parameter search.
+FLATFIELD_SOFTWARE = "opm-processing/basicpy-autotuned-camera-contract-v14"
 
 
 def progress_tile_groups(
@@ -845,10 +845,11 @@ def read_current_flatfield(
 
 def write_flatfield(
     path: Path,
-    flatfields: np.ndarray,
+    flatfields: np.ndarray | Iterator[np.ndarray],
     pixel_size_um: float,
     *,
     software: str = FLATFIELD_SOFTWARE,
+    shape: tuple[int, int, int, int] | None = None,
 ) -> None:
     """Write reusable channel fields in raw mirror order or with a singleton Z.
 
@@ -856,12 +857,14 @@ def write_flatfield(
     ----------
     path : pathlib.Path
         Filesystem path of the artifact to read or write.
-    flatfields : numpy.ndarray
-        Positive float32 illumination fields in ZCYX order.
+    flatfields : numpy.ndarray or iterator
+        ZCYX array or validated float32 YX fields in scan/channel order.
     pixel_size_um : float
         Camera pixel pitch in micrometers.
     software : str
         Estimator identifier, including the detector calibration when applicable.
+    shape : tuple or None
+        Full ZCYX dimensions for streaming fields. Inferred for an array.
 
     Returns
     -------
@@ -869,12 +872,14 @@ def write_flatfield(
         Fields are written with spatial metadata and the current estimator
         identifier.
     """
-    flatfields = np.asarray(flatfields, dtype=np.float32)
-    if flatfields.ndim != 4 or min(flatfields.shape) < 1:
+    if isinstance(flatfields, np.ndarray):
+        flatfields = np.asarray(flatfields, dtype=np.float32)
+        if not np.all(np.isfinite(flatfields) & (flatfields > 0)):
+            raise ValueError("Flatfields must be finite and positive")
+        shape = flatfields.shape
+    if shape is None or len(shape) != 4 or min(shape) < 1:
         raise ValueError("Flatfields must have shape (scans, channels, Y, X)")
-    if not np.all(np.isfinite(flatfields) & (flatfields > 0)):
-        raise ValueError("Flatfields must be finite and positive")
-    if flatfields.shape[0] > 1:
+    if shape[0] > 1:
         software += "; per_mirror_position"
     with TiffWriter(path, bigtiff=True) as tif:
         metadata = {
@@ -887,6 +892,8 @@ def write_flatfield(
         }
         tif.write(
             flatfields,
+            shape=shape,
+            dtype=np.float32,
             resolution=(1e4 / pixel_size_um, 1e4 / pixel_size_um),
             photometric="minisblack",
             resolutionunit="CENTIMETER",
@@ -3283,7 +3290,7 @@ def run_estimate_illuminations(
 
         preload_cuda_libraries()
 
-        from opm_processing.imageprocessing.flatfield import estimate_illuminations
+        from opm_processing.imageprocessing.flatfield import iter_illumination_fields
 
         if gpu_id is not None:
             import torch
@@ -3296,7 +3303,7 @@ def run_estimate_illuminations(
             # BaSiCPy selects torch's current CUDA device when CUDA is available.
             torch.cuda.set_device(gpu_id)
 
-        flatfields = estimate_illuminations(
+        flatfields = iter_illumination_fields(
             datastore,
             camera_offset,
             camera_conversion,
@@ -3305,10 +3312,17 @@ def run_estimate_illuminations(
             signal_mask=signal_mask,
             per_mirror_position=per_mirror_position,
         )
-        # A mirror stack can exceed the size of a single Windows pipe write.
+        # The TIFF writer consumes one completed fit before requesting the next.
+        scans = datastore.shape[-3] if per_mirror_position else 1
         temporary = output_path.with_name(f".{output_path.stem}.{uuid4().hex}.ome.tif")
         try:
-            write_flatfield(temporary, flatfields, pixel_size_um, software=software)
+            write_flatfield(
+                temporary,
+                flatfields,
+                pixel_size_um,
+                software=software,
+                shape=(scans, datastore.shape[2], *datastore.shape[-2:]),
+            )
             temporary.replace(output_path)
         finally:
             temporary.unlink(missing_ok=True)

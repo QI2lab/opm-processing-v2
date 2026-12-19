@@ -23,6 +23,8 @@ import torch.nn.functional as F
 from basicpy import BaSiC
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import tensorstore as ts
 
 
@@ -129,10 +131,10 @@ def estimate_illuminations(
     detector_gain_x : numpy.ndarray or None
         Recorded detector-X response divided out before illumination fitting.
     signal_mask : numpy.ndarray or None
-        TPC decisions: 1 selects a tile, zero excludes it and -1 is
-        unchecked and excluded. Boolean masks are also accepted.
+        For shared fields, 1 selects a tile and 0 or -1 excludes it.
+        Per-mirror fields use all acquisition ROIs.
     per_mirror_position : bool
-        Fit each scan plane using that plane from every eligible acquisition ROI.
+        Fit each scan plane using that plane from every acquisition ROI.
 
     Returns
     -------
@@ -146,6 +148,32 @@ def estimate_illuminations(
         Calibration or dimensions are invalid, fewer than two nonempty images
         constrain a selected fit, or the fitted response is unusable.
     """
+    fields = iter_illumination_fields(
+        datastore,
+        camera_offset,
+        camera_conversion,
+        stage_positions_zxy,
+        detector_gain_x=detector_gain_x,
+        signal_mask=signal_mask,
+        per_mirror_position=per_mirror_position,
+    )
+    stack = np.stack(tuple(fields))
+    if per_mirror_position or stage_positions_zxy is not None:
+        return stack.reshape(-1, datastore.shape[2], *datastore.shape[-2:])
+    return stack
+
+
+def iter_illumination_fields(
+    datastore: ts.TensorStore | np.ndarray,
+    camera_offset: float,
+    camera_conversion: float,
+    stage_positions_zxy: np.ndarray | None = None,
+    *,
+    detector_gain_x: np.ndarray | None = None,
+    signal_mask: np.ndarray | None = None,
+    per_mirror_position: bool = False,
+) -> Iterator[np.ndarray]:
+    """Yield one validated camera field at a time in TIFF scan/channel order."""
     if len(datastore.shape) != 6 or min(datastore.shape) < 1:
         raise ValueError(
             "Illumination estimation requires a nonempty TPCZYX acquisition"
@@ -176,7 +204,6 @@ def estimate_illuminations(
     working_shape = tuple(max(1, int(size) // 2) for size in camera_shape)
     n_channels = int(datastore.shape[2])
     n_fields = int(datastore.shape[-3]) if per_mirror_position else 1
-    flatfields = np.zeros((n_fields, n_channels, *camera_shape), dtype=np.float32)
     if signal_mask is not None:
         signal_mask = np.asarray(signal_mask)
         if (
@@ -190,35 +217,30 @@ def estimate_illuminations(
 
     with tqdm(
         total=n_fields * n_channels,
-        desc="illumination fitting",
+        desc="BaSiC autotune + fit",
         unit="field",
         leave=False,
     ) as progress:
         for scan_idx, chan_idx in np.ndindex(n_fields, n_channels):
-            progress.set_postfix(channel=chan_idx)
-            sample_indices = []
-            for positions in position_groups:
-                eligible_positions = (
-                    positions
-                    if signal_mask is None
-                    else tuple(
-                        position
-                        for position in positions
-                        if signal_mask[0, position, chan_idx]
+            progress.set_postfix(scan=scan_idx, channel=chan_idx)
+            if per_mirror_position:
+                sample_indices = [(p, [scan_idx]) for p in range(n_positions)]
+            else:
+                sample_indices = []
+                for positions in position_groups:
+                    eligible_positions = tuple(
+                        p
+                        for p in positions
+                        if signal_mask is None or signal_mask[0, p, chan_idx]
                     )
-                )
-                if per_mirror_position:
-                    sample_indices.extend(
-                        (position, [scan_idx]) for position in eligible_positions
-                    )
-                else:
                     sample_indices.extend(
                         _flatfield_sample_indices(
                             eligible_positions, datastore.shape[-3]
                         )
                     )
             if not sample_indices:
-                flatfields[scan_idx, chan_idx] = 1.0
+                # All tiles for this channel were excluded by the signal mask.
+                yield np.ones(camera_shape, dtype=np.float32)
                 progress.update()
                 continue
             # A lone tile must retain its scan frames as independent observations.
@@ -252,41 +274,34 @@ def estimate_illuminations(
                 else:
                     fit_images[image_index] = np.median(resized, axis=0)
 
-            fit_images = fit_images[np.any(fit_images > 0, axis=(1, 2))]
-            if not len(fit_images):
-                flatfields[scan_idx, chan_idx] = 1.0
-                progress.update()
-                continue
-            if len(fit_images) < 2:
+            nonempty = np.any(fit_images > 0, axis=(1, 2))
+            if np.count_nonzero(nonempty) < 2:
                 raise ValueError(
-                    "Flatfield estimation requires at least two nonempty sampled images"
+                    "Flatfield estimation requires at least two nonempty sampled images "
+                    f"for scan {scan_idx}, channel {chan_idx}"
                 )
+            if not per_mirror_position:
+                fit_images = fit_images[nonempty]
             basic = BaSiC(
                 get_darkfield=False,
                 working_size=list(working_shape),
-                smoothness_flatfield=2.0,
             )
             with redirect_stdout(io.StringIO()):
+                basic.autotune(fit_images)
                 basic.fit(fit_images)
             fitted = np.asarray(basic.flatfield, dtype=np.float32)
             if fitted.shape != working_shape or not np.all(
                 np.isfinite(fitted) & (fitted > 0)
             ):
                 raise ValueError("BaSiC returned an invalid illumination field")
-            flatfields[scan_idx, chan_idx] = _resize_image_stack(
-                fitted[np.newaxis, :, :], camera_shape
-            )[0]
+            field = _resize_image_stack(fitted[np.newaxis, :, :], camera_shape)[0]
+            if not np.all(np.isfinite(field) & (field > 0)):
+                raise ValueError(
+                    "Illumination could not be estimated over the complete detector"
+                )
             del basic, fitted, fit_images
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            yield field
             progress.update()
-    if not np.all(np.isfinite(flatfields) & (flatfields > 0)):
-        raise ValueError(
-            "Illumination could not be estimated over the complete detector"
-        )
-    return (
-        flatfields
-        if per_mirror_position or stage_positions_zxy is not None
-        else flatfields[0]
-    )
