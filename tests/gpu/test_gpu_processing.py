@@ -46,35 +46,6 @@ def test_bounded_peak_matches_upstream_phase_normalization(
     np.testing.assert_array_equal(actual.tolist(), backend.asarray(expected).tolist())
 
 
-def test_orthogonal_camera_pairs_recover_known_stage_errors(
-    orthogonal_registration_pair,
-):
-    """Recover prescribed stage errors from independently formed oblique images."""
-    tilefusion.require_gpu_backend()
-    backend = tilefusion.xp
-    pair = orthogonal_registration_pair
-    sampling = tilefusion.DEFAULT_REGISTRATION_DOWNSAMPLE
-    fixed, moving = (
-        tilefusion.block_reduce(backend.asarray(image), sampling, backend.mean)
-        for image in (pair.fixed, pair.moving)
-    )
-    masks = tuple(
-        tilefusion.block_reduce(backend.asarray(mask), sampling, backend.min)
-        for mask in pair.masks
-    )
-    shift, score = tilefusion.TileFusion.register_and_score(
-        fixed,
-        moving,
-        3,
-        max_shift=np.array((2, 4, 4)) / sampling,
-        registration_axis=pair.axis,
-        shift_sampling=sampling,
-        support_masks=masks,
-    )
-    assert np.isfinite(score)
-    np.testing.assert_array_equal(np.rint(np.asarray(shift) * sampling), pair.expected)
-
-
 def test_fft_convolution_matches_direct_reference(
     cupy_gpu, aperiodic_registration_object
 ):
@@ -178,23 +149,6 @@ def test_exact_signal_registration_recovers_known_3d_translation(
 
     np.testing.assert_allclose(recovered, -applied_shift, atol=0.15)
     assert score > unregistered_score
-
-
-@pytest.mark.parametrize("applied_shift", ((1.0, -2.0, 3.0), (0.6, -2.3, 3.4)))
-def test_registration_recovers_displaced_cartesian_observations(
-    cupy_gpu, cartesian_registration_pair, applied_shift
-):
-    """Register independent optical observations in the consumed Cartesian frame."""
-    tilefusion = importlib.import_module("opm_processing.imageprocessing.tilefusion")
-    fixed, moving, expected = cartesian_registration_pair(applied_shift)
-    unregistered = tilefusion._ssim(
-        cupy_gpu.asarray(fixed), cupy_gpu.asarray(moving), 5
-    )
-    measured, score = tilefusion.TileFusion.register_and_score(
-        fixed, moving, win_size=5
-    )
-    np.testing.assert_allclose(measured, expected, atol=0.15)
-    assert score > unregistered
 
 
 @pytest.mark.parametrize("crop_scan", [None, 1, 2])

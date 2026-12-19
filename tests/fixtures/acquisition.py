@@ -82,73 +82,6 @@ def opm_v2_frame_metadata(
     return frame
 
 
-@pytest.fixture
-def opm_v2_projection_zarr(
-    request,
-    optical_camera_data,
-    opm_v2_acquisition_factory,
-    simulation_parameters,
-    uniform_optical_calibration,
-):
-    """Simulate spectral/time observations and persist them with OpmDataHandler."""
-    mode, illumination_factor, *counts = getattr(request, "param", ("projection", 1.0))
-    positions = counts[0] if counts else 1
-    from tests.simulation.camera import digitize
-
-    shape = (2, positions, 2, *simulation_parameters["camera_shape_yx"])
-    raw_data = np.empty(shape, dtype=np.uint16)
-    expectation = np.empty(shape, dtype=np.float64)
-    _, microscope, source = optical_camera_data(
-        (1, *shape[-2:]),
-        kind="points",
-        large=False,
-        integration=False,
-        illumination_profile="uniform",
-        step=0.4,
-        geometry="cartesian",
-        budget=(1000, 0),
-    )
-    microscope = replace(
-        microscope, camera=replace(microscope.camera, electrons_per_adu=0.25)
-    )
-    background = uniform_optical_calibration(
-        microscope,
-        (1, *shape[-2:]),
-        geometry="cartesian",
-        photon_budget=(2000, 0),
-    )[0]
-    for time, position, channel in np.ndindex(shape[:3]):
-        exposure = (1 + time / 4 + channel / 2 + position / 8) * illumination_factor
-        # The uniform fluorescent background spans the full physical detector,
-        # independently of the compact point object's finite storage domain.
-        optical = source[0] * exposure + exposure * background
-        expectation[time, position, channel] = optical
-        raw_data[time, position, channel] = digitize(
-            optical,
-            microscope.camera,
-            seed=42 + 100 * time + 10 * position + channel,
-        )
-    assert raw_data.max() < np.iinfo(np.uint16).max
-    dataset = opm_v2_acquisition_factory(
-        raw_data[:, :, :, None],
-        name="opm_v2_projection",
-        mode=mode,
-        suffix=".zarr",
-        camera_read_noise_e=microscope.camera.read_noise_e,
-        stage_positions_zxy=tuple(
-            (
-                4.0,
-                20.0,
-                30.0 + p * (shape[-1] + 2) * microscope.pixel_size_um,
-            )
-            for p in range(positions)
-        ),
-    )
-    dataset.expectation = expectation[:, :, :, None]
-    dataset.microscope = microscope
-    return dataset
-
-
 def simulated_acquisition_metadata(
     path: Path, mode: str, shape: tuple[int, ...]
 ) -> AcquisitionMetadata:
@@ -574,17 +507,6 @@ def scan_camera_acquisition(request, acquisition_factory):
     )
 
 
-@pytest.fixture
-def processing_options():
-    """Return common settings for a full-resolution isolated volume workflow."""
-    return {
-        "flatfield_correction": False,
-        "max_projection": False,
-        "create_fused_max_projection": False,
-        "z_downsample_level": 1,
-    }
-
-
 @pytest.fixture(params=("mirror", "stage"))
 def inspection_case(
     request,
@@ -633,32 +555,3 @@ def inspection_case(
         else path
     )
     return SimpleNamespace(case=case, collection=collection, selected=selected)
-
-
-@pytest.fixture
-def calibrated_mirror_timelapse(roi_camera_scene, opm_v2_acquisition_factory):
-    """Write independently noisy exposures containing both original optical emitters."""
-    from opm_processing.imageprocessing.opmtools import deskew_shape_estimator
-
-    scene = roi_camera_scene(times=3)
-    dataset = opm_v2_acquisition_factory(
-        scene.pixels,
-        name="single_mirror",
-        camera_conversion=1.0,
-        camera_read_noise_e=scene.microscope.camera.read_noise_e,
-        stage_positions_zxy=((0.0, 0.0, 0.0),),
-        frame_exposure_ms=5.0021029411764706,
-    )
-    metadata = dataset.metadata
-    shape, *_ = deskew_shape_estimator(
-        scene.pixels.shape[-3:],
-        metadata.angle_deg,
-        metadata.scan_axis_step_um,
-        metadata.pixel_size_um,
-        crop_after_deskew=False,
-    )
-    return SimpleNamespace(
-        path=dataset.path,
-        truth=scene,
-        shape_zyx=tuple(shape),
-    )

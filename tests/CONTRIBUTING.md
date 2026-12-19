@@ -36,8 +36,9 @@ operators before relying on them for accuracy assertions.
 Every integration must execute the complete chain:
 
 1. Construct a known fluorescent object in physical coordinates.
-2. Simulate optics, excitation before emission blur, camera-pixel integration,
-   Poisson photoelectrons, calibrated read noise and unsigned ADC digitization.
+2. Apply the moving sheet before emission blur and sample Poisson photons
+   on the fine oblique grid. Keep camera integration, calibrated read noise
+   and unsigned ADC digitization in the camera stage.
 3. Write camera frames through the installed opm-v2 `OpmDataHandler` lifecycle
    and its real ome-writers TensorStore backend, using
    `opm_v2_acquisition_factory`.
@@ -88,12 +89,9 @@ with CUDA memory-pool limits, not fabricated out-of-memory exceptions.
 
 `tests/gpu/conftest.py` scopes the early hardware gate and module cleanup to CUDA tests.
 RLGC and CuPy/cuCIM pair-registration tests belong in `tests/gpu`; CPU workflows
-cover deskew, geometry, cached placement and CPU fusion. RLGC quality evaluations
-use the shared noisy line-pair and sphere scenes, with native and sparse scan sampling in whole-volume
-and tiled layouts.
+cover deskew, geometry, cached placement and CPU fusion.
 
-Large-scene units and writer-backed integrations share the same physical camera
-simulation. Require foreground across multiple observed tile borders and verify
+Require foreground across multiple observed tile borders and verify
 actual Ryomen execution, shifted final deskew crops and callback continuation
 without replay. Check dark-noise variance in known optical vacuum, excluding
 spatially varying fluorescent background. Noisy deskew samples use bounds from
@@ -101,11 +99,11 @@ the original local camera samples. Reconstruction checks use independent optical
 KL recovery and measured noise behavior, without unvalidated six-sigma photon
 totals or chi-square noise-floor gates.
 
-Physical raw-camera fixtures use `(scan, tilt row, orthogonal column)` order:
-native 0.4-µm scans have `(50, 256, 1900)` samples for whole-volume cases and
-`(200, 256, 1900)` for tiled cases. Coarser scans select the same physical
-exposures with fewer planes; preserve the original sensor coordinates and stage
-acquisition direction instead of re-centering the smaller arrays. Analytical
+Build fluorescent targets in `tests/simulation/lab_scene.py` on the 50 nm
+Cartesian grid. Render optics in `tests/simulation/optics.py` in
+`(scan, tilted row, X)` order over the physical 1900 × 256 sensor field.
+Cover the specimen and PSF at 0.4, 0.8 and 1.2 µm scan steps. Preserve the
+sensor coordinates and acquisition direction across scan steps. Analytical
 operator and probability references may use the small arrays their equations
 require. Physical accuracy apertures need PSF margins in the actual observed
 camera or ROI, with no exception to accommodate an undersized fixture.

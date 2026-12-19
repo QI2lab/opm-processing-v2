@@ -168,3 +168,42 @@ def test_camera_images_and_broadcast_illumination(shape):
     np.testing.assert_array_equal(corrected, np.full(shape, 5, np.float32))
     np.testing.assert_array_equal(raw, 110)
     np.testing.assert_array_equal(actual, 2.5)
+
+
+@pytest.mark.parametrize("mean,noise", [(0, 0.7), (2, 1.6), (30, 1.6)])
+def test_camera_adc_moments(camera_adc_case, mean, noise):
+    """Detection/read variances add before gain; unsigned ADC retains its offset."""
+    from scipy.stats import binom, norm
+
+    raw, moments = camera_adc_case.raw, camera_adc_case.moments
+    count = raw.size
+    variance_upper = moments.variance + moments.variance_error
+    variance_lower = max(0, moments.variance - moments.variance_error)
+    mean_tolerance = moments.mean_error + 5 * np.sqrt(variance_upper / count)
+    # Exact variance of the unbiased sample variance for independent observations.
+    variance_tolerance = moments.variance_error + 5 * np.sqrt(
+        (moments.fourth_moment_upper - (count - 3) / (count - 1) * variance_lower**2)
+        / count
+    )
+    assert raw.dtype == np.uint16
+    assert raw.mean() == pytest.approx(moments.mean, abs=mean_tolerance)
+    assert raw.var(ddof=1) == pytest.approx(moments.variance, abs=variance_tolerance)
+    if mean == 0:
+        below = moments.probabilities[
+            moments.codes < camera_adc_case.camera.offset_adu
+        ].sum()
+        binomial_tolerance = (
+            moments.omitted_probability
+            + moments.summation_roundoff * below
+            + 5 * np.sqrt(below * (1 - below) / count)
+        )
+        assert np.mean(raw < camera_adc_case.camera.offset_adu) == pytest.approx(
+            below, abs=binomial_tolerance
+        )
+        zero_probability_upper = (
+            moments.probabilities[0] * (1 + moments.summation_roundoff)
+            + moments.omitted_probability
+        )
+        assert np.count_nonzero(raw == 0) <= binom.ppf(
+            norm.cdf(5), count, zero_probability_upper
+        )

@@ -6,8 +6,6 @@
     "angle_deg": 30.0,
     "wavelength_um": 0.637,
     "numerical_aperture": 1.35,
-    "detection_efficiency": 0.1,
-    "quantum_efficiency": 0.8,
     "pixel_samples": 3,
     "psf_half_extent_zyx_um": [
       2.4,
@@ -20,8 +18,6 @@
       "offset_adu": 100.0,
       "bit_depth": 16
     },
-    "illumination_edge_fraction": 0.25,
-    "scan_endpoint_divisor": 12,
     "psf_parameters": [
       [
         "ni0",
@@ -33,7 +29,7 @@
       ],
       [
         "ns",
-        1.38
+        1.4
       ],
       [
         "tg0",
@@ -137,45 +133,10 @@
     "roi_count_zx": [4, 4],
     "overlap_zx": [0.2, 0.15]
   },
-  "whole_scan_planes": 50,
-  "tiled_scan_planes": 200,
-  "photon_budgets": [
-    [
-      1000,
-      30
-    ],
-    [
-      100,
-      3
-    ],
-    [
-      10,
-      0
-    ]
-  ],
-  "camera_seed": 31,
-  "pipeline_mosaic": {
-    "tile_offset_x_pixels": 48,
-    "fusion_chunk_shape_yx": [
-      32,
-      128
-    ],
-    "blend_pixels_zyx": [
-      0,
-      0,
-      8
-    ]
-  },
-  "large_scene": {
-    "line_length_um": 48.0
-  },
-  "integration_line_pairs": {
-    "whole_line_length_um": 6.0,
-    "pair_gap_um": 4.776,
-    "offset_x_um": -0.69,
-    "half_extent_x_um": 15.6
-  },
-  "pipeline": {
-    "plane_period_s": 0.02
+  "optics": {
+    "illumination_na": 0.3,
+    "edge_fraction": 0.25,
+    "dip_depth": 0.5,
+    "dip_fwhm_fraction": 0.2
   }
 }

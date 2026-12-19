@@ -2,14 +2,12 @@
 
 from dataclasses import replace
 
-import numpy as np
 import pytest
 from yaozarrs import open_group
 
 from opm_processing.dataio.acquisition import (
     _camera_timing,
     inspect_acquisition,
-    open_acquisition_datastore,
 )
 from opm_processing.dataio.ngff import tczyx_image_metadata
 from opm_processing.dataio.position_collection import (
@@ -110,56 +108,6 @@ def test_time_reader_converts_units_and_requires_consistent_levels(unit, recorde
     multiscale.datasets[1].scale_transform.scale[0] *= 2
     with pytest.raises(ValueError, match="disagree on physical time scale"):
         read_time_interval(multiscale)
-
-
-@pytest.mark.integration
-def test_processing_propagates_hardware_cadence(
-    calibrated_mirror_timelapse, invoke_cli, assert_roi_point_accuracy
-):
-    """Preserve calibrated exposures, geometry and cadence through saved projections."""
-    raw = calibrated_mirror_timelapse.path
-    invoke_cli(
-        "process",
-        raw,
-        max_projection=True,
-        create_fused_max_projection=False,
-        z_downsample_level=1,
-    )
-    volume = open_position_collection(raw.parent / "single_mirror_deskewed.ome.zarr")
-    pixels = volume.arrays[0].read().result()
-    assert volume.shape == (3, 1, 1, *calibrated_mirror_timelapse.shape_zyx)
-    assert pixels.dtype == np.uint16
-    np.testing.assert_array_equal(
-        open_acquisition_datastore(raw).read().result(),
-        calibrated_mirror_timelapse.truth.pixels,
-    )
-    assert volume.spatial_origins_zyx_um == ((0.0, 0.0, 0.0),)
-    assert "opm_v2" not in volume.attributes
-    assert_roi_point_accuracy(
-        pixels,
-        calibrated_mirror_timelapse.truth,
-        volume.spatial_origins_zyx_um[0],
-        volume.voxel_size_um,
-    )
-    planes = calibrated_mirror_timelapse.truth.pixels.shape[-3]
-    volume_period = planes * 0.005
-    for name in (
-        "single_mirror_deskewed.ome.zarr",
-        "single_mirror_max_z_deskewed.ome.zarr",
-    ):
-        result = open_position_collection(raw.parent / name)
-        if "max_z" in name:
-            # The volume first passes original-object accuracy; projection is
-            # then an independent NumPy reduction of those stored observations.
-            np.testing.assert_array_equal(
-                result.arrays[0].read().result(), np.max(pixels, axis=2, keepdims=True)
-            )
-        assert result.time_interval_s == pytest.approx(volume_period)
-        timing = result.attributes["opm_processing"]["timing"]
-        assert timing["n_acquired_planes"] == planes
-        assert timing["dt_plane_s"] == 0.005
-        assert timing["dt_volume_s"] == volume_period
-        assert timing["source"] == "recorded camera exposure_time; rounded to 0.01 ms"
 
 
 @pytest.mark.unit

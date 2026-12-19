@@ -249,8 +249,8 @@ def retry_fusion(tile_fusion):
 
 @pytest.fixture(scope="session")
 def registration_specimen(microscope_parameters):
-    """Share immutable landmark truth for analytical units and oblique cameras."""
-    from tests.simulation.scenes import prepare_scene
+    """Share immutable point densities directly with registration units."""
+    from tests.simulation.lab_scene import specimen_density
 
     @lru_cache(maxsize=8)
     def create(shape, *, seed=51):
@@ -265,14 +265,14 @@ def registration_specimen(microscope_parameters):
         centers = np.random.default_rng(seed).uniform(
             -half_extent, half_extent, (count, 3)
         )
-        return prepare_scene(
+        _, density, _ = specimen_density(
             "points",
-            microscope,
-            parameters={
-                "half_extent_zyx_um": half_extent + 0.3,
-                "features": {"centers_xyz_um": centers[:, ::-1].tolist()},
-            },
+            microscope.fine_spacing_um,
+            half_extent + 0.3,
+            {"centers_xyz_um": centers[:, ::-1]},
         )
+        density.setflags(write=False)
+        return density
 
     return create
 
@@ -283,13 +283,13 @@ def aperiodic_registration_object(registration_specimen):
 
     def create(shape, *, seed, equal_column_histograms=False):
         """Center a declared physical object domain before any camera observation."""
-        scene = registration_specimen(shape, seed=seed)
-        starts = (np.array(scene.density.shape) - np.asarray(shape)) // 2
+        density = registration_specimen(shape, seed=seed)
+        starts = (np.array(density.shape) - np.asarray(shape)) // 2
         selection = tuple(
             slice(start, start + length)
             for start, length in zip(starts, shape, strict=True)
         )
-        field = scene.density[selection]
+        field = density[selection]
         assert field.shape == shape and np.any(field > 0)
         if equal_column_histograms:
             # This exact alias operand uses permutations of the original known
@@ -309,78 +309,6 @@ def aperiodic_registration_object(registration_specimen):
             )
             field.setflags(write=False)
         return field
-
-    return create
-
-
-@pytest.fixture(scope="session")
-def registration_observation_pair(registration_specimen):
-    """Blur Cartesian processed-coordinate unit objects, then digitize independently."""
-    from tests.simulation.camera import digitize
-    from tests.simulation.forward_model import Acquisition, forward_model
-    from tests.simulation.scenes import freeze_metadata
-
-    @lru_cache(maxsize=2)
-    def create(shape, delta, *, seed=51):
-        """Crop known shifted operands without copying a camera-noise field."""
-        delta = np.asarray(delta, int)
-        union_shape = tuple(np.asarray(shape) + abs(delta))
-        specimen = registration_specimen(union_shape, seed=seed)
-        scene = SimpleNamespace(
-            expectation=forward_model(
-                specimen.density,
-                Acquisition(
-                    specimen.axes,
-                    union_shape,
-                    geometry="cartesian",
-                    camera_photon_budget=(1000, 30),
-                    output="expectation",
-                ),
-                specimen.microscope,
-            ),
-            microscope=specimen.microscope,
-        )
-        scene.expectation = freeze_metadata(scene.expectation)
-        starts = (np.maximum(0, -delta), np.maximum(0, delta))
-        volumes = []
-        for index, start in enumerate(starts):
-            selection = tuple(
-                slice(offset, offset + length)
-                for offset, length in zip(start, shape, strict=True)
-            )
-            # These are analytical Cartesian operands, not raw OPM frames.
-            expected = scene.expectation[selection]
-            volumes.append(
-                digitize(expected, scene.microscope.camera, seed=seed + index + 1)
-            )
-        return SimpleNamespace(
-            volumes=freeze_metadata(volumes),
-            starts=freeze_metadata(starts),
-            scene=scene,
-        )
-
-    return create
-
-
-@pytest.fixture
-def shifted_slab_pair(registration_observation_pair):
-    """Share known Cartesian slabs with independent detector realizations."""
-
-    def create(
-        shape, nominal_step, correction, *, seed=51, spacing=(0.23, 0.115, 0.115)
-    ):
-        """Return paired pixels, nominal placement and independent exact shifts."""
-        shift = np.asarray(correction, dtype=int)
-        delta = shift + np.array((nominal_step, 0, 0))
-        observation = registration_observation_pair(shape, tuple(delta), seed=seed)
-        return SimpleNamespace(
-            volumes=observation.volumes,
-            positions=[(0, 0, 0), (nominal_step * spacing[0], 0, 0)],
-            spacing=spacing,
-            expected=shift,
-            union_shape=observation.scene.expectation.shape,
-            starts=observation.starts,
-        )
 
     return create
 

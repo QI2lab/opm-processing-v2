@@ -1,1 +1,1 @@
-"""One physical acquisition simulator and its test specimen setup."""
+"""Cartesian specimens, fine-grid optics and independent detector references."""

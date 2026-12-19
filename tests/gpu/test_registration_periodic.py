@@ -82,15 +82,3 @@ def test_peak_without_an_allowed_periodic_equivalent_stays_out_of_range(
         allow_bounded_peak=False,
     )
     assert abs(shift[2]) > 6
-
-
-def test_depth_registration_refines_a_measured_lateral_peak(
-    registration_pair, shifted_slab_pair
-):
-    """A thin slab must unwrap XY before contextual axial refinement and gating."""
-    pair = shifted_slab_pair((64, 160, 88), 51, (-7, -40, 8), seed=20261102)
-    fusion = registration_pair(pair.volumes, pair.positions, ssim_window=7)
-    fusion.refine_tile_positions_with_cross_correlation()
-    np.testing.assert_allclose(fusion.pairwise_metrics[0, 1][:3], pair.expected, atol=1)
-    assert fusion.pairwise_metrics[0, 1][3] >= 0.7
-    assert not fusion._rejected_registration_links

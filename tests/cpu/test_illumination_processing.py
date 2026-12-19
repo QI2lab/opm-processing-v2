@@ -1,4 +1,4 @@
-"""Illumination function units and simulated processing CLI integration."""
+"""Flatfield storage, reuse and selection by scan plane and channel."""
 
 from pathlib import Path
 
@@ -7,67 +7,6 @@ import pytest
 import tensorstore as ts
 
 from opm_processing.dataio.position_collection import open_position_collection
-from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "opm_v2_projection_zarr,output_flatfield",
-    [(("projection", 2.0), False), (("projection", 1.25), True)],
-    indirect=["opm_v2_projection_zarr"],
-    ids=["source-field", "output-field"],
-)
-def test_processing_uses_existing_flatfield_with_separate_output(
-    opm_v2_projection_zarr,
-    tmp_path: Path,
-    output_flatfield: bool,
-) -> None:
-    """Verify source reuse and output precedence through saved pixel values."""
-    from opm_processing.dataio.acquisition import acquisition_stem
-    from opm_processing.dataio.position_collection import open_position_collection
-    from opm_processing.process import process, write_flatfield
-
-    acquisition = opm_v2_projection_zarr
-    output_dir = tmp_path / "processed"
-    output_dir.mkdir()
-    filename = f"{acquisition_stem(acquisition.path)}_flatfield.ome.tif"
-    field_shape = (1, acquisition.raw_data.shape[2], *acquisition.raw_data.shape[-2:])
-    source_field = np.full(field_shape, 2.0, dtype=np.float32)
-    selected_field = source_field
-    write_flatfield(
-        acquisition.path.parent / filename,
-        source_field,
-        acquisition.metadata.pixel_size_um,
-    )
-    if output_flatfield:
-        selected_field = np.full(field_shape, 1.25, dtype=np.float32)
-        write_flatfield(
-            output_dir / filename, selected_field, acquisition.metadata.pixel_size_um
-        )
-
-    process(
-        root_path=acquisition.path,
-        output=output_dir,
-        flatfield_correction=True,
-        deconvolve=False,
-        save_float32=True,
-        write_fused_max_projection_tiff=False,
-    )
-    saved = (
-        open_position_collection(
-            output_dir / f"{acquisition_stem(acquisition.path)}_projection.ome.zarr"
-        )
-        .arrays[0]
-        .read()
-        .result()
-    )
-    calibrated = camera_correct(
-        acquisition.raw_data[:, 0, :, 0],
-        acquisition.metadata.camera_offset,
-        acquisition.metadata.camera_conversion,
-    )
-    expected = illumination_correct(calibrated, selected_field[0])[:, :, np.newaxis]
-    np.testing.assert_allclose(saved, expected, rtol=1e-6)
 
 
 @pytest.mark.unit

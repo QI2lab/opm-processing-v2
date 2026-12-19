@@ -7,67 +7,6 @@ import pytest
 import tensorstore as ts
 
 
-@pytest.fixture(scope="session")
-def uniform_optical_calibration():
-    """Share immutable uniform-phantom means with excitation applied before blur."""
-    from dataclasses import replace
-    from functools import lru_cache
-
-    from opm_processing.imageprocessing.opmpsf import centered_sensor_axes
-    from tests.simulation.forward_model import Acquisition, forward_model
-    from tests.simulation.lab_scene import centered_axis
-
-    @lru_cache(maxsize=12)
-    def create(
-        microscope,
-        shape,
-        profile="uniform",
-        photon_budget=(2000, 0),
-        *,
-        geometry="oblique",
-    ):
-        """Cover the entire sensor footprint and emission-PSF support before sampling."""
-        # Uniform calibration has no sub-pixel structure; keep its established
-        # 0.1 um optical grid instead of allocating a finer full-detector volume.
-        microscope = replace(microscope, fine_spacing_um=0.1)
-        pixel = microscope.pixel_size_um
-        angle = np.deg2rad(microscope.angle_deg)
-        scan, row, column = centered_sensor_axes(
-            shape, (microscope.scan_step_um, pixel, pixel)
-        )
-        if geometry == "oblique":
-            camera_half_extent = (
-                abs(row[0] * np.sin(angle)),
-                abs(scan[0]) + abs(row[0] * np.cos(angle)),
-                abs(column[0]),
-            )
-        else:
-            assert geometry == "cartesian"
-            camera_half_extent = tuple(abs(axis[0]) for axis in (scan, row, column))
-        axes = tuple(
-            centered_axis(extent + halo + pixel, microscope.fine_spacing_um)
-            for extent, halo in zip(
-                camera_half_extent, microscope.psf_half_extent_zyx_um, strict=True
-            )
-        )
-        means = forward_model(
-            np.broadcast_to(np.float32(1), tuple(map(len, axes))),
-            Acquisition(
-                axes,
-                shape,
-                geometry=geometry,
-                illumination_profile=profile,
-                camera_photon_budget=photon_budget,
-                output="expectation",
-            ),
-            microscope,
-        )
-        means.setflags(write=False)
-        return means
-
-    return create
-
-
 @pytest.fixture
 def illumination_fit_case(monkeypatch, topology, storage):
     """Observe calibrated samples while the installed BaSiCPy performs the fit."""

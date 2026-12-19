@@ -331,8 +331,8 @@ def siemens_star(
     Siemens_rdnoise_plot.m uses r=256, cos(100*atan2(Y,X)), and a constant
     half-bright center of radius 30*sqrt(2) pixels. The pattern fills its square
     field, including the corners. Here r=256 fine samples at 0.05 um gives
-    radius_um=12.8; the center radius retains the MATLAB ratio. Optical image
-    formation and camera noise belong to the shared forward_model, not here.
+    radius_um=12.8; the center radius retains the MATLAB ratio. This function
+    returns only the fluorescent density.
 
     Parameters
     ----------

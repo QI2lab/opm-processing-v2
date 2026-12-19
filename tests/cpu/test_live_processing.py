@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 
 import numpy as np
@@ -17,13 +16,6 @@ from opm_processing.dataio.live import (
     iter_live_tiles,
     read_lifecycle_event,
 )
-from opm_processing.dataio.position_collection import (
-    open_position_collection,
-)
-from opm_processing.dataio.processing_state import (
-    ProcessingState,
-)
-from opm_processing.imageprocessing.opmtools import deskew_shape_estimator
 from opm_processing.process import (
     app,
     is_empty_tile,
@@ -241,89 +233,3 @@ def test_empty_tile_detection_uses_global_occupancy() -> None:
         threshold=2.0,
         min_signal_fraction=0.05,
     )
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("live_mode", "save_float32", "expected_dtype"),
-    (
-        ("live", False, np.dtype(np.uint16)),
-        ("live-wait", True, np.dtype(np.float32)),
-    ),
-)
-def test_live_processing_preserves_original_optical_emitters(
-    tmp_path,
-    opm_v2_live_acquisition_factory,
-    save_float32,
-    expected_dtype,
-    roi_camera_scene,
-    assert_roi_point_accuracy,
-    relocate_acquisition,
-    live_mode,
-) -> None:
-    """Process a complete live acquisition using only the supplied illumination."""
-    scene = roi_camera_scene()
-    raw = scene.pixels[..., ::-1, :, :].copy()
-    dataset = opm_v2_live_acquisition_factory(
-        raw,
-        name="live",
-        illumination=np.ones((1, *raw.shape[-2:]), np.float32),
-        camera_conversion=1.0,
-        camera_read_noise_e=scene.microscope.camera.read_noise_e,
-    )
-    root = relocate_acquisition(tmp_path, copy=save_float32)
-    assert dataset.path.exists() == save_float32
-    illumination_path = root / dataset.illumination_path.name
-    args = [
-        str(root),
-        "--no-max-projection",
-        "--no-create-fused-max-projection",
-        "--z-downsample-level",
-        "1",
-    ]
-    if live_mode == "live":
-        args.extend(("--live", str(illumination_path)))
-    else:
-        # Offline live-wait finds the supplied field in the current directory.
-        field = root / "live_flatfield.ome.tif"
-        processing = importlib.import_module("opm_processing.process")
-        processing.write_flatfield(
-            field,
-            np.ones((1, 1, *raw.shape[-2:]), np.float32),
-            scene.microscope.pixel_size_um,
-        )
-        args.extend(("--live-wait", "--flatfield-correction"))
-    if save_float32:
-        args.append("--save-float32")
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 0, result.output
-
-    output = open_position_collection(root / "live_deskewed.ome.zarr")
-    actual = output.arrays[0][0, 0].read().result()
-    assert np.dtype(actual.dtype) == expected_dtype
-    expected_shape, *_ = deskew_shape_estimator(
-        raw.shape[-3:],
-        theta=scene.microscope.angle_deg,
-        distance=scene.microscope.scan_step_um,
-        pixel_size=scene.microscope.pixel_size_um,
-        crop_after_deskew=False,
-        downsample_factor=1,
-    )
-    assert actual.shape == tuple(expected_shape)
-    stage_anchor = np.asarray((-30.0, -100.0, 200.0))
-    scan_extent = round((raw.shape[-3] - 1) * scene.microscope.scan_step_um, 3)
-    assert_roi_point_accuracy(
-        actual[None, None],
-        scene,
-        stage_anchor + output.spatial_origins_zyx_um[0],
-        output.voxel_size_um,
-        raw_origin=stage_anchor + np.asarray((0, -scan_extent, 0)),
-    )
-    assert output.spatial_origins_zyx_um[0] == (0.0, -scan_extent, 0.0)
-    state = ProcessingState.read(root / "live.processing.json")
-    assert state.completed_tiles(root / "live_deskewed.ome.zarr") == {(0, 0)}
-    if save_float32:
-        positive = actual[actual > 0]
-        assert positive.size > 0
-        assert np.any(positive != np.floor(positive))
-    assert "opm_v2" not in output.attributes

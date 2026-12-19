@@ -112,10 +112,22 @@ def test_line_pairs(simulation_parameters):
     profile = scene.density.sum(axis=(0, 1), dtype=float)
     occupied = x[profile > 0]
     pairs = scene.centers_xyz_um[:, 0].reshape(-1, 2)
-    np.testing.assert_allclose(pairs[:, 1] - pairs[:, 0], features["gaps_um"])
+    np.testing.assert_allclose(
+        pairs[:, 1] - pairs[:, 0],
+        [0.15, 0.23, 0.35, 0.53, 0.8, 1.2],
+        rtol=0,
+        atol=2e-15,
+    )
+    np.testing.assert_allclose(pairs[1:, 0] - pairs[:-1, 1], 1.8, atol=2e-15)
     for center in pairs.ravel():
         assert min(abs(occupied - center)) <= 0.05 / 2
     voxel_volume = np.prod([axis[1] - axis[0] for axis in (z, y, x)])
+    boundaries = (pairs[:-1, 1] + pairs[1:, 0]) / 2
+    masses = [
+        part.sum() * voxel_volume
+        for part in np.split(profile, np.searchsorted(x, boundaries))
+    ]
+    np.testing.assert_allclose(masses, 2 * features["length_um"], rtol=1e-6)
     np.testing.assert_allclose(
         profile.sum() * voxel_volume,
         pairs.size * features["length_um"],

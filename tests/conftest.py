@@ -18,7 +18,6 @@ pytest_plugins = (
     "tests.fixtures.state",
     "tests.fixtures.camera",
     "tests.fixtures.illumination",
-    "tests.fixtures.pipeline",
     "tests.fixtures.cli",
 )
 

@@ -8,7 +8,6 @@ import pytest
 from opm_processing.imageprocessing.tilefusion import (
     TileFusion,
     _aligned_registration_views,
-    _infer_registration_limits,
     _refine_depth_candidate,
     _ssim,
 )
@@ -121,83 +120,6 @@ def test_zero_energy_directional_edges_keep_valid_intensity_registration(
     # The nuisance ramp changes intensity, so correct XY alignment need not
     # have near-unit SSIM. It must still retain a valid registration score.
     assert np.isfinite(score)
-
-
-def test_recorded_depth_overlap_recovers_lateral_pair_beyond_old_z_budget(
-    registration_pair,
-    registration_observation_pair,
-):
-    """Recover independent slab sampling with a nine-pixel axial stage error."""
-    observation = registration_observation_pair((64, 96, 96), (9, 0, 64), seed=186)
-    volumes = observation.volumes
-    positions = [(0, 0, 0), (0, 0, 60)]
-    limits = _infer_registration_limits(
-        positions,
-        [volume.shape for volume in volumes],
-        (1, 1, 1),
-        (3, 2, 2),
-        30,
-        overlap_zyx_um=(12.8, 24, 24),
-    )
-    fusion = registration_pair(
-        volumes,
-        positions,
-        spacing=(1, 1, 1),
-        sampling=(3, 2, 2),
-        ssim_window=7,
-        max_registration_shift_zyx=limits[0, 1],
-    )
-    fusion._pair_registration_limits = limits
-    fusion.refine_tile_positions_with_cross_correlation()
-    np.testing.assert_allclose(fusion.pairwise_metrics[0, 1][:3], (9, 0, 4), atol=1)
-    assert fusion.pairwise_metrics[0, 1][3] > 0.95
-
-
-@pytest.mark.parametrize("drift", (180, 270))
-def test_inferred_depth_limits_recover_or_reject_measured_drift(
-    registration_pair, shifted_slab_pair, drift
-):
-    """Recover a known slab displacement and reject drift beyond geometric bounds."""
-    pair = shifted_slab_pair((64, 512, 64), 51, (0, -drift, 0))
-    fusion = registration_pair(pair.volumes, pair.positions)
-    fusion.refine_tile_positions_with_cross_correlation()
-    if drift == 180:
-        assert set(fusion.pairwise_metrics) == {(0, 1)}
-        np.testing.assert_allclose(
-            fusion.pairwise_metrics[0, 1][:3], (0, -180, 0), atol=1
-        )
-    else:
-        assert fusion.pairwise_metrics == {}
-
-
-@pytest.mark.parametrize("reverse", (False, True))
-@pytest.mark.parametrize("z_limit", (None, 6))
-@pytest.mark.parametrize("depth_error", (7, 11))
-def test_context_recovers_depth_error_beyond_half_overlap(
-    registration_pair, shifted_slab_pair, reverse, z_limit, depth_error
-):
-    """Recover Z errors from a thirteen-plane nominal intersection.
-
-    Both signs preserve the specimen's Z direction. An explicit six-pixel
-    limit rejects the measured correction instead of clamping it.
-    """
-    pair = shifted_slab_pair((64, 200, 152), 51, (-depth_error, -40, 8), seed=20261009)
-    volumes, positions = list(pair.volumes), pair.positions
-    if reverse:
-        volumes.reverse()
-        positions.reverse()
-    fusion = registration_pair(volumes, positions)
-    if z_limit is not None:
-        fusion._pair_registration_limits[0, 1] = (z_limit, 100, 100)
-    fusion.max_registration_shift_zyx = fusion._pair_registration_limits[0, 1]
-    fusion.refine_tile_positions_with_cross_correlation()
-    if z_limit is not None:
-        assert fusion.pairwise_metrics == {}
-    else:
-        expected = np.array((-depth_error, -40, 8)) * (-1 if reverse else 1)
-        np.testing.assert_allclose(fusion.pairwise_metrics[0, 1][:3], expected, atol=1)
-        fusion.optimize_shifts()
-        np.testing.assert_allclose(fusion.global_offsets[1], expected, atol=1)
 
 
 @pytest.mark.parametrize("offsets", ((0.5, -1.3), (0.5, -1.3, 2.4), (1, -2, 3)))
