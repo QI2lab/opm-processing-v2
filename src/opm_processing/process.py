@@ -12,15 +12,15 @@ import multiprocessing as mp
 import sys
 import time
 import traceback
-from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from multiprocessing.connection import wait as wait_for_worker
 from pathlib import Path
-from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
+import psutil
 import typer
 from ryomen import Slicer
 from tifffile import TiffFile, TiffWriter, imread
@@ -57,6 +57,7 @@ from opm_processing.dataio.position_collection import (
 )
 from opm_processing.dataio.processing_state import (
     ProcessingState,
+    image_processing_state_path,
     processing_state_path,
 )
 from opm_processing.dataio.roi import (
@@ -75,11 +76,11 @@ from opm_processing.imageprocessing.coordinates import (
 from opm_processing.imageprocessing.maxtilefusion import MaxTileFusion
 from opm_processing.imageprocessing.opmtools import (
     deskew_shape_estimator,
-    orthogonal_deskew,
+    interpolate_rows,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from multiprocessing.connection import Connection
 
     import tensorstore as ts
@@ -88,8 +89,7 @@ app = typer.Typer(pretty_exceptions_enable=False)
 app.pretty_exceptions_enable = False
 
 # Reject cached fields made before depth estimates shared one maximum field.
-FLATFIELD_SOFTWARE = "opm-processing/basicpy-stage-z-max-camera-contract-v12"
-PROCESSING_TILE_SHAPE = (16, 256, 256)
+FLATFIELD_SOFTWARE = "opm-processing/basicpy-shared-depth-camera-contract-v13"
 
 
 def progress_tile_groups(
@@ -341,87 +341,34 @@ def format_processed_output(data: np.ndarray, save_float32: bool) -> np.ndarray:
     """
     if save_float32:
         return data
-    return np.clip(data, 0, np.iinfo(np.uint16).max).astype(np.uint16)
+    output = np.empty(data.shape, dtype=np.uint16)
+    np.clip(data, 0, np.iinfo(np.uint16).max, out=output, casting="unsafe")
+    return output
 
 
 def write_processed_channel(target: Any, value: np.ndarray | np.generic) -> bool:
-    """Convert and write one channel in bounded tiles sized from storage chunks.
+    """Convert a completed channel in RAM and finish its TensorStore write.
 
     Parameters
     ----------
     target : Any
         Writable ZYX TensorStore selection for one output channel.
     value : numpy.ndarray or numpy.generic
-        Float32 image or scalar fill. A memory-mapped image remains disk-backed.
+        Float32 image or scalar fill.
 
     Returns
     -------
     bool
-        Whether any persisted output sample is nonzero. At most two converted
-        tiles are queued, and all writes finish before the source is released.
+        Whether any persisted output sample is nonzero. The write finishes
+        before the source is released.
     """
     if np.ndim(value) == 0:
         target.write(value).result()
         return bool(value)
-    tile_shape = tuple(
-        min(int(chunk), limit)
-        for chunk, limit in zip(
-            target.chunk_layout.write_chunk.shape, PROCESSING_TILE_SHAPE, strict=True
-        )
-    )
     save_float32 = np.dtype(target.dtype.numpy_dtype) == np.dtype(np.float32)
-    pending = deque()
-    has_signal = False
-    try:
-        for tile, source, destination in Slicer(
-            value, crop_size=tile_shape, overlap=(0, 0, 0), pad=False
-        ):
-            formatted = format_processed_output(tile[source], save_float32)
-            has_signal |= bool(np.any(formatted))
-            pending.append(target[destination].write(formatted))
-            if len(pending) >= 2:
-                pending.popleft().result()
-    finally:
-        for future in pending:
-            future.result()
-    return has_signal
-
-
-def write_checkpointed_roi_channel(
-    target: Any,
-    value: np.ndarray | np.generic,
-    state: ProcessingState,
-    output_path: Path,
-    channel_key: tuple[int, int, int],
-    *,
-    is_zero: bool,
-) -> bool:
-    """Finish a cropped channel write before recording it as resumable.
-
-    Parameters
-    ----------
-    target : Any
-        Writable TensorStore selection for one cropped output channel.
-    value : numpy.ndarray or np.generic
-        Channel image or scalar fill value to write before checkpointing.
-    state : ProcessingState
-        Durable processing journal receiving the completed-channel checkpoint.
-    output_path : pathlib.Path
-        Processed store identified by this checkpoint or processing run.
-    channel_key : tuple[int, int, int]
-        Source time, position, and channel indices, in that order.
-    is_zero : bool
-        Record that this channel contains no signal.
-
-    Returns
-    -------
-    bool
-        Whether the channel contains nonzero persisted values. Its checkpoint
-        is recorded only after every bounded output write finishes successfully.
-    """
-    has_signal = write_processed_channel(target, value)
-    state.complete_channel(output_path, *channel_key, is_zero=is_zero or not has_signal)
-    return has_signal
+    formatted = format_processed_output(value, save_float32)
+    target.write(formatted).result()
+    return bool(np.any(formatted))
 
 
 def queue_position_pyramid_writes(
@@ -452,69 +399,173 @@ def queue_position_pyramid_writes(
         Write futures that the caller must finish before checkpointing the tile.
     """
     writes = []
-    pending = deque()
-    try:
-        for factor, level_arrays in zip(
-            collection.multiscale_factors_yx, collection.multiscale_arrays, strict=False
-        ):
-            target = level_arrays[position][timepoint, channel]
-            if np.ndim(level_zero) == 0:
-                future = target.write(level_zero)
-                pending.append(future)
-            else:
-                save_float32 = np.dtype(target.dtype.numpy_dtype) == np.dtype(
-                    np.float32
+    save_float32 = np.dtype(collection.arrays[position].dtype.numpy_dtype) == np.dtype(
+        np.float32
+    )
+    base = (
+        level_zero
+        if np.ndim(level_zero) == 0
+        else format_processed_output(level_zero, save_float32)
+    )
+    for factor, level_arrays in zip(
+        collection.multiscale_factors_yx, collection.multiscale_arrays, strict=True
+    ):
+        value = (
+            base
+            if factor == 1 or np.ndim(base) == 0
+            else downsample_yx(base, factor, collection.multiscale_downsample)
+        )
+        writes.append(level_arrays[position][timepoint, channel].write(value))
+    return writes
+
+
+def deskew_channel_writer(
+    input_shape: tuple[int, int, int],
+    target: Any,
+    theta: float,
+    distance: float,
+    pixel_size: float,
+    downsample_factor: int,
+    crop_yx: tuple[int, int, int, int] | None = None,
+    max_projection: bool = False,
+) -> tuple[Callable[[np.ndarray, int, int], bool], np.ndarray | None]:
+    """Consume ordered, finalized scan cores using the global deskew geometry.
+
+    Parameters
+    ----------
+    input_shape : tuple[int, int, int]
+        Complete reconstructed scan-YX shape before deskewing.
+    target : Any
+        One output channel's ZYX TensorStore selection.
+    theta, distance, pixel_size : float
+        Acquisition angle, reconstructed scan spacing and detector pixel size.
+    downsample_factor : int
+        Laboratory-Z averaging factor.
+    crop_yx : tuple[int, int, int, int] or None
+        Final global deskew crop; None retains the complete output.
+    max_projection : bool
+        Accumulate the corresponding maximum-Z image in RAM.
+
+    Returns
+    -------
+    tuple
+        Synchronous core consumer and optional projection. The consumer returns
+        cumulative nonzero status after each durable write. Source context is
+        retained only until its final interpolation stencil has been written.
+    """
+    save_float32 = np.dtype(target.dtype.numpy_dtype) == np.dtype(np.float32)
+    full_shape, full_pad_y, _, _ = deskew_shape_estimator(
+        input_shape,
+        theta=theta,
+        distance=distance,
+        pixel_size=pixel_size,
+        crop_after_deskew=False,
+        downsample_factor=downsample_factor,
+    )
+    y0, y1, x0, x1 = 0, full_shape[1], 0, full_shape[2]
+    if crop_yx is not None:
+        y0, y1, x0, x1 = crop_yx
+    projection = (
+        np.zeros((1, *target.shape[1:]), np.float32) if max_projection else None
+    )
+    step_pixels = distance / pixel_size
+    final_nz = int(np.ceil(input_shape[1] * np.sin(np.deg2rad(theta))))
+    z_shear = (final_nz - 1) / np.tan(np.deg2rad(theta))
+    row_bytes = full_shape[0] * (x1 - x0) * (4 if save_float32 else 6)
+    tail = None
+    tail_start = next_y = 0
+    has_signal = False
+
+    def consume_reconstruction(core: np.ndarray, start: int, end: int) -> bool:
+        # Completed cores are immutable. Retain only source planes
+        # needed across the next deskew boundary, never RLGC halos.
+        nonlocal tail, tail_start, next_y, has_signal
+        if next_y >= y1:
+            return has_signal
+        source = core if tail is None else np.concatenate((tail, core))
+        source_start = start if tail is None else tail_start
+        tail = None
+        end_y = (
+            full_shape[1]
+            if end == input_shape[0]
+            else min(full_shape[1], math.floor((end - 1) * step_pixels))
+        )
+        first, last = max(next_y, y0), min(end_y, y1)
+        available = psutil.virtual_memory().available
+        if first < last:
+            stops = (last,)
+            if (last - first) * row_bytes > available:
+                # Ryomen traverses acquired scan only. The final
+                # interval also owns the camera-footprint tail.
+                extra_rows = max(
+                    0,
+                    full_shape[1] - math.ceil(input_shape[0] * step_pixels),
                 )
-                # Strides remain views. Block means must retain the original
-                # base-dtype rounding while bounding their fine-grid input.
-                reduction = (
-                    factor if collection.multiscale_downsample == "block_mean" else 1
+                crop_scan = math.floor(
+                    (available // row_bytes - extra_rows - 2) / step_pixels
                 )
-                tile_shape = tuple(
-                    max(1, min(int(chunk), limit // scale))
-                    for chunk, limit, scale in zip(
-                        target.chunk_layout.write_chunk.shape,
-                        PROCESSING_TILE_SHAPE,
-                        (1, reduction, reduction),
-                        strict=True,
+                if crop_scan < 1:
+                    raise MemoryError(
+                        "Deskew requires RAM for one scan interval and its interpolation support"
                     )
-                )
-                layout = level_zero[
-                    ...,
-                    : target.shape[-2] * factor : factor,
-                    : target.shape[-1] * factor : factor,
-                ]
-                for _tile, _source, destination in Slicer(
-                    layout, crop_size=tile_shape, overlap=(0, 0, 0), pad=False
-                ):
-                    selection = (
-                        *destination[:-2],
-                        *(
-                            slice(axis.start * factor, axis.stop * factor)
-                            for axis in destination[-2:]
+                stops = [
+                    last
+                    if destination[-3].stop == source.shape[0]
+                    else min(
+                        last,
+                        math.ceil(
+                            (source_start + destination[-3].stop - 1) * step_pixels
                         ),
                     )
-                    value = np.asarray(level_zero[selection])
-                    if collection.multiscale_downsample == "block_mean":
-                        value = format_processed_output(value, save_float32)
-                    value = downsample_yx(
-                        value, factor, collection.multiscale_downsample
+                    for _, _, destination in Slicer(
+                        source,
+                        crop_size=(crop_scan, *source.shape[1:]),
+                        overlap=(0, 0, 0),
+                        pad=False,
                     )
-                    future = target[destination].write(
-                        format_processed_output(value, save_float32)
+                ]
+            for stop_y in stops:
+                if stop_y <= first:
+                    continue
+                deskewed = np.zeros(
+                    (full_shape[0], stop_y - first, x1 - x0), np.float32
+                )
+                interpolate_rows(
+                    source,
+                    deskewed,
+                    full_shape[1] - full_pad_y,
+                    final_nz,
+                    theta,
+                    distance,
+                    pixel_size,
+                    downsample_factor,
+                    True,
+                    (0, first, x0),
+                    source_scan_origin=source_start,
+                    source_scan_count=input_shape[0],
+                )
+                selection = slice(first - y0, stop_y - y0)
+                has_signal |= write_processed_channel(target[:, selection], deskewed)
+                if projection is not None:
+                    np.max(
+                        deskewed,
+                        axis=0,
+                        keepdims=True,
+                        out=projection[:, selection],
                     )
-                    pending.append(future)
-                    if len(pending) >= 2:
-                        pending.popleft().result()
-            writes.append(future)
-            if len(pending) >= 2:
-                pending.popleft().result()
-    finally:
-        # Source views can borrow a mapped MIP. Finish their copies before
-        # returning to the caller's ExitStack, retaining two concurrent writes.
-        for future in pending:
-            future.result()
-    return writes
+                first = stop_y
+                del deskewed
+        next_y = end_y
+        if end < input_shape[0] and end_y < y1:
+            tail_start = max(
+                source_start,
+                min(end, math.floor((end_y - z_shear) / step_pixels) - 1),
+            )
+            tail = source[tail_start - source_start :].copy()
+
+        return has_signal
+
+    return consume_reconstruction, projection
 
 
 def validate_empty_tile_options(
@@ -590,8 +641,9 @@ def build_illumination_signal_decisions(
     min_signal_fraction: float,
     *,
     detector_gain_x: np.ndarray | None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray | None:
-    """Find nonempty illumination candidates without pre-scanning every tile.
+    """Find nonempty illumination candidates at time zero.
 
     Parameters
     ----------
@@ -610,6 +662,8 @@ def build_illumination_signal_decisions(
         Required fraction of volume pixels at or above the signal threshold.
     detector_gain_x : numpy.ndarray or None
         Apply the recorded detector-X response during camera calibration.
+    per_mirror_position : bool
+        Check every acquisition ROI for mirror-plane fits.
 
     Returns
     -------
@@ -629,17 +683,23 @@ def build_illumination_signal_decisions(
         tuple(int(value) for value in np.flatnonzero(stage_z_indices == stage_level))
         for stage_level in range(int(stage_z_indices.max()) + 1)
     )
+    limit = decisions.shape[1] if per_mirror_position else 32
     target_total = sum(
-        min(32, len(positions)) * decisions.shape[2] for positions in position_groups
+        min(limit, len(positions)) * decisions.shape[2] for positions in position_groups
     )
     progress = tqdm(
         total=target_total,
         desc="Finding illumination tiles",
         unit="nonzero tile",
     )
+    scan_count = int(datastore.shape[-3])
+    first_stop = min(
+        scan_count, max(1, int(datastore.chunk_layout.read_chunk.shape[-3] or 1))
+    )
+    tile_pixels = math.prod(datastore.shape[-3:])
     try:
         for _stage_level, positions in enumerate(position_groups):
-            target_count = min(32, len(positions))
+            target_count = min(limit, len(positions))
             candidates = positions
             if len(positions) > target_count:
                 # Try evenly spaced tiles first, then replace empty candidates.
@@ -654,18 +714,26 @@ def build_illumination_signal_decisions(
             for channel in range(decisions.shape[2]):
                 nonempty_count = 0
                 for position in candidates:
-                    raw = np.squeeze(datastore[0, position, channel, :].read().result())
-                    calibrated = camera_correct(
-                        raw,
-                        camera_offset,
-                        camera_conversion,
-                        detector_gain_x=detector_gain_x,
-                    )
-                    is_empty = is_empty_tile(
-                        calibrated,
-                        threshold,
-                        min_signal_fraction,
-                    )
+                    signal_pixels = 0
+                    for first, last in ((0, first_stop), (first_stop, scan_count)):
+                        if first == last:
+                            continue
+                        raw = (
+                            datastore[0, position, channel, first:last].read().result()
+                        )
+                        calibrated = camera_correct(
+                            raw,
+                            camera_offset,
+                            camera_conversion,
+                            detector_gain_x=detector_gain_x,
+                        )
+                        signal_pixels += np.count_nonzero(calibrated >= threshold)
+                        del raw, calibrated
+                        # Prove the same full-volume criterion before reading the
+                        # remainder. Empty candidates still require all pixels.
+                        is_empty = signal_pixels / tile_pixels < min_signal_fraction
+                        if not is_empty:
+                            break
                     decisions[0, position, channel] = 0 if is_empty else 1
                     if not is_empty:
                         nonempty_count += 1
@@ -721,9 +789,18 @@ def tile_is_empty(
     return is_empty
 
 
+def flatfield_shape(acquisition: AcquisitionMetadata) -> tuple[int, int, int, int]:
+    """Return raw ZCYX field dimensions, sharing a field for non-mirror or single-ROI scans."""
+    per_mirror = "mirror" in acquisition.mode.casefold() and acquisition.tile_count > 1
+    scans = acquisition.scan_position_count if per_mirror else 1
+    return (scans, len(acquisition.channels), *acquisition.shape[-2:])
+
+
 def read_current_flatfield(
     path: Path,
     expected_shape: tuple[int, int, int, int],
+    *,
+    software: str = FLATFIELD_SOFTWARE,
 ) -> np.ndarray | None:
     """Read a flatfield only when it was made by the current estimator.
 
@@ -732,21 +809,30 @@ def read_current_flatfield(
     path : pathlib.Path
         Filesystem path of the artifact to read or write.
     expected_shape : tuple[int, int, int, int]
-        Required singleton depth, channel, Y, X dimensions.
+        Required raw mirror position (one for shared fields), channel, Y, X dimensions.
+    software : str
+        Estimator identifier, including the detector calibration when applicable.
 
     Returns
     -------
     numpy.ndarray or None
-        Shared 1CYX fields, or None when the estimator version or acquisition
+        ZCYX fields, or None when the estimator version or acquisition
         dimensions differ from this run.
     """
+    if expected_shape[0] > 1:
+        software += "; per_mirror_position"
     with TiffFile(path) as tif:
         tag = tif.pages[0].tags.get("Software")
-        if tag is None or tag.value != FLATFIELD_SOFTWARE:
+        if tag is None or tag.value != software:
             return None
-        flatfields = tif.asarray().astype(np.float32)
+        flatfields = tif.asarray().astype(np.float32, copy=False)
     if expected_shape[0] == 1 and flatfields.shape == expected_shape[1:]:
         flatfields = flatfields[np.newaxis, ...]
+    elif expected_shape[1] == 1 and flatfields.shape == (
+        expected_shape[0],
+        *expected_shape[2:],
+    ):
+        flatfields = flatfields[:, np.newaxis]
     elif expected_shape[:2] == (1, 1) and flatfields.shape == expected_shape[2:]:
         flatfields = flatfields[np.newaxis, np.newaxis, ...]
     if flatfields.shape != expected_shape or not np.all(
@@ -760,17 +846,21 @@ def write_flatfield(
     path: Path,
     flatfields: np.ndarray,
     pixel_size_um: float,
+    *,
+    software: str = FLATFIELD_SOFTWARE,
 ) -> None:
-    """Write one reusable illumination field per channel, shared across depth.
+    """Write reusable channel fields in raw mirror order or with a singleton Z.
 
     Parameters
     ----------
     path : pathlib.Path
         Filesystem path of the artifact to read or write.
     flatfields : numpy.ndarray
-        Positive float32 illumination fields in singleton-depth, channel, Y, X order.
+        Positive float32 illumination fields in ZCYX order.
     pixel_size_um : float
         Camera pixel pitch in micrometers.
+    software : str
+        Estimator identifier, including the detector calibration when applicable.
 
     Returns
     -------
@@ -779,10 +869,12 @@ def write_flatfield(
         identifier.
     """
     flatfields = np.asarray(flatfields, dtype=np.float32)
-    if flatfields.ndim != 4 or flatfields.shape[0] != 1 or min(flatfields.shape) < 1:
-        raise ValueError("Shared flatfields must have shape (1, channels, Y, X)")
+    if flatfields.ndim != 4 or min(flatfields.shape) < 1:
+        raise ValueError("Flatfields must have shape (scans, channels, Y, X)")
     if not np.all(np.isfinite(flatfields) & (flatfields > 0)):
-        raise ValueError("Shared flatfields must be finite and positive")
+        raise ValueError("Flatfields must be finite and positive")
+    if flatfields.shape[0] > 1:
+        software += "; per_mirror_position"
     with TiffWriter(path, bigtiff=True) as tif:
         metadata = {
             "axes": "ZCYX",
@@ -797,7 +889,7 @@ def write_flatfield(
             resolution=(1e4 / pixel_size_um, 1e4 / pixel_size_um),
             photometric="minisblack",
             resolutionunit="CENTIMETER",
-            software=FLATFIELD_SOFTWARE,
+            software=software,
             metadata=metadata,
         )
 
@@ -814,6 +906,7 @@ def load_or_estimate_flatfield(
     signal_threshold: float | None,
     minimum_signal_fraction: float,
     signal_mask: np.ndarray | None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray:
     """Reuse a current flatfield or replace an obsolete estimator artifact.
 
@@ -841,28 +934,39 @@ def load_or_estimate_flatfield(
     signal_mask : numpy.ndarray or None
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
+    per_mirror_position : bool
+        Require a field per raw mirror position and channel.
 
     Returns
     -------
     numpy.ndarray
-        Shared 1CYX illumination fields reused from disk or estimated and saved.
+        ZCYX illumination fields reused from disk or estimated and saved.
     """
     stage_z_indices = stage_z_level_indices(stage_positions_zxy)
     expected_shape = (
-        1,
+        datastore.shape[-3] if per_mirror_position else 1,
         datastore.shape[2],
         datastore.shape[-2],
         datastore.shape[-1],
     )
+    software = FLATFIELD_SOFTWARE
+    if detector_gain_x is not None:
+        digest = hashlib.sha256(
+            np.ascontiguousarray(detector_gain_x, dtype=np.float32).tobytes()
+        ).hexdigest()
+        software += f"; detector_gain_sha256={digest}"
     if path.exists():
         calibration = read_current_flatfield(
             path,
             expected_shape,
+            software=software,
         )
         if calibration is not None:
             print(f"Using existing flatfield: {path}")
             return calibration
-        print("Existing flatfield uses an obsolete estimator; re-estimating it.")
+        print(
+            "Existing flatfield estimator or detector calibration differs; re-estimating it."
+        )
 
     if signal_threshold is not None and signal_mask is None:
         signal_mask = build_illumination_signal_decisions(
@@ -873,6 +977,7 @@ def load_or_estimate_flatfield(
             signal_threshold,
             minimum_signal_fraction,
             detector_gain_x=detector_gain_x,
+            per_mirror_position=per_mirror_position,
         )
 
     flatfields = call_estimate_illuminations(
@@ -882,11 +987,13 @@ def load_or_estimate_flatfield(
         np.asarray(stage_positions_zxy, dtype=float),
         detector_gain_x,
         None if signal_mask is None else signal_mask == 1,
+        per_mirror_position=per_mirror_position,
     )
     write_flatfield(
         path,
         flatfields,
         pixel_size_um,
+        software=software,
     )
     return flatfields
 
@@ -1376,7 +1483,8 @@ def process(
             "--live",
             help=(
                 "Process complete tiles while acquisition is running, using this "
-                "CYX illumination OME-TIFF. Illumination is never estimated."
+                "illumination OME-TIFF (ZCYX for multi-ROI mirror sweeps, CYX otherwise). "
+                "Illumination is never estimated."
             ),
         ),
     ] = None,
@@ -1398,13 +1506,23 @@ def process(
             help="Confirmed hardware plane period in milliseconds for legacy acquisitions.",
         ),
     ] = None,
+    batch: Annotated[
+        bool,
+        typer.Option(
+            "--batch",
+            help="Recursively process raw acquisitions beneath ROOT_PATH with these options.",
+        ),
+    ] = False,
 ) -> None:
     """Process an OPM acquisition using its recorded scan and camera calibration.
 
     Parameters
     ----------
     root_path : pathlib.Path
-        Raw acquisition store, or its containing directory for live processing.
+        Raw acquisition store, its containing directory, or a batch parent directory.
+    batch : bool
+        Recursively process acquisition stores in sorted folder order. Output
+        paths preserve the source directory tree beneath --output when supplied.
     plane_period_ms : float or None
         Confirmed hardware trigger period for missing legacy timing metadata.
         Recorded periods cannot be overridden. Exposure is not used as a period.
@@ -1437,8 +1555,8 @@ def process(
     eager_mode : bool
         Legacy compatibility option; reference KL stopping requires both halves.
     decon_crop_scan : int or None
-        Retained scan-plane chunk size for 3D deconvolution; None calibrates it
-        automatically.
+        Retained scan-plane chunk size for 3D deconvolution; None attempts the
+        full scan, reducing it only after an actual GPU allocation failure.
     decon_gpu_id : int
         Zero-based CUDA device index used by the deconvolution solver.
     decon_verbose : int
@@ -1455,7 +1573,7 @@ def process(
     output : Path or None
         Output directory to create; None uses the acquisition directory.
     live : Path or None
-        Supplied CYX illumination TIFF enabling live processing; None processes
+        Supplied illumination TIFF enabling live processing; None processes
         offline.
     live_wait : bool
         Wait for successful live acquisition completion and all expected raw
@@ -1468,6 +1586,43 @@ def process(
         Processed images and durable checkpoints are written to the output
         directory.
     """
+    if batch:
+        options = locals().copy()
+        options["batch"] = False
+        parent = root_path.expanduser().resolve()
+        if not parent.is_dir() or parent.name.endswith(".zarr"):
+            raise typer.BadParameter(
+                "--batch requires a parent directory of acquisitions"
+            )
+        acquisitions = []
+        for directory, folders, _files in parent.walk():
+            stores = sorted(
+                directory / name for name in folders if name.endswith(".zarr")
+            )
+            # Never traverse pixel chunks or internal position groups.
+            folders[:] = sorted(name for name in folders if not name.endswith(".zarr"))
+            for store in stores:
+                if not (
+                    (store / "zarr.json").is_file() or (store / ".zattrs").is_file()
+                ):
+                    continue
+                if (store / ".zarray").is_file() and not (store / ".zgroup").is_file():
+                    continue
+                if "opm_v2" in open_group(store).attrs:
+                    acquisitions.append(store)
+        if not acquisitions:
+            raise typer.BadParameter(f"No raw OPM acquisitions found beneath {parent}")
+        for index, store in enumerate(acquisitions, 1):
+            typer.echo(f"Batch acquisition {index}/{len(acquisitions)}: {store}")
+            options["root_path"] = store
+            options["output"] = (
+                output / store.parent.relative_to(parent)
+                if output is not None
+                else None
+            )
+            process(**options)
+        return
+
     skip_empty_below, skip_empty_min_signal_fraction = validate_empty_tile_options(
         skip_empty_below,
         skip_empty_min_signal_fraction,
@@ -1617,6 +1772,7 @@ def process_skewed(
     live_log_path: Path | None = None,
     roi_selection: PhysicalRoi | None = None,
     resume: bool = False,
+    prepared_psfs: tuple[list[np.ndarray], dict | None] | None = None,
 ) -> None:
     """Calibrate, optionally deconvolve, and deskew mirror or stage scan tiles.
 
@@ -1653,8 +1809,8 @@ def process_skewed(
         Start-inclusive, stop-exclusive position selection; None processes all
         positions.
     decon_crop_scan : int or None
-        Retained scan-plane chunk size for 3D deconvolution; None calibrates it
-        automatically.
+        Retained scan-plane chunk size for 3D deconvolution; None attempts the
+        full scan, reducing it only after an actual GPU allocation failure.
     decon_gpu_id : int
         Zero-based CUDA device index used by the deconvolution solver.
     decon_verbose : int
@@ -1668,7 +1824,7 @@ def process_skewed(
     output_dir : Path or None
         Directory for processed images and state; None uses the source directory.
     illumination_path : Path or None
-        Supplied CYX illumination TIFF; None uses the offline flatfield setting.
+        Supplied illumination TIFF; None uses the offline flatfield setting.
     live_manifest : LiveManifest or None
         Acquisition plan enabling live tile discovery; None processes offline.
     live_log_path : Path or None
@@ -1678,7 +1834,8 @@ def process_skewed(
         full tiles.
     resume : bool
         Reuse compatible output checkpoints; False overwrites this output run.
-
+    prepared_psfs : tuple or None
+        Existing channel kernels and parameters reused across an ROI batch.
 
     Returns
     -------
@@ -1703,8 +1860,6 @@ def process_skewed(
             RlgcChunkState,
             rlgc,
         )
-
-        decon_chunk_state = RlgcChunkState(decon_crop_scan)
 
     max_z_factors_yx = (2, 4, 8, 16, 32)
     output_dir = (
@@ -1743,8 +1898,14 @@ def process_skewed(
     output_dtype = np.dtype(np.float32 if save_float32 else np.uint16)
     psfs: list[np.ndarray] | None = None
     if deconvolve:
-        psfs, psf_parameters = load_deconvolution_psfs(
-            acquisition, decon_psf_paths, reconstruction_step_um=reconstruction_step_um
+        psfs, psf_parameters = (
+            prepared_psfs
+            if prepared_psfs is not None
+            else load_deconvolution_psfs(
+                acquisition,
+                decon_psf_paths,
+                reconstruction_step_um=reconstruction_step_um,
+            )
         )
     stage_positions = apply_stage_axis_flips(stage_positions_raw, stage_axis_flips)
     stage_z_indices = stage_z_level_indices(stage_positions_raw)
@@ -1849,12 +2010,20 @@ def process_skewed(
     else:
         flatfield_path = output_dir / f"{acquisition_stem(root_path)}_flatfield.ome.tif"
         source_flatfield = root_path.parent / flatfield_path.name
-        if not flatfield_path.exists() and source_flatfield.exists():
+        if roi_selection is not None:
+            source_state = image_processing_state_path(
+                roi_selection.source_path, acquisition_stem(root_path)
+            )
+            flatfield_root = (
+                source_state.parent if source_state.is_file() else root_path.parent
+            )
+            flatfield_path = flatfield_root / flatfield_path.name
+        elif not flatfield_path.exists() and source_flatfield.exists():
             flatfield_path = source_flatfield
+    field_shape = flatfield_shape(acquisition)
+    per_mirror_position = field_shape[0] > 1
     provided_flatfields = (
-        np.asarray(imread(flatfield_path), dtype=np.float32).reshape(
-            datastore.shape[2], datastore.shape[-2], datastore.shape[-1]
-        )
+        np.asarray(imread(flatfield_path), dtype=np.float32).reshape(field_shape)
         if illumination_path is not None
         else None
     )
@@ -1874,6 +2043,7 @@ def process_skewed(
             skip_empty_below,
             skip_empty_min_signal_fraction,
             detector_gain_x=detector_gain_x,
+            per_mirror_position=per_mirror_position,
         )
     )
     output_kind = "deconvolved_deskewed" if deconvolve else "deskewed"
@@ -2101,7 +2271,7 @@ def process_skewed(
 
     if flatfield_correction:
         if provided_flatfields is not None:
-            flatfields = provided_flatfields[np.newaxis, ...]
+            flatfields = provided_flatfields
         else:
             flatfields = load_or_estimate_flatfield(
                 flatfield_path,
@@ -2114,6 +2284,7 @@ def process_skewed(
                 signal_threshold=skip_empty_below,
                 minimum_signal_fraction=skip_empty_min_signal_fraction,
                 signal_mask=signal_mask,
+                per_mirror_position=per_mirror_position,
             )
     else:
         flatfields = np.ones(
@@ -2256,6 +2427,10 @@ def process_skewed(
                     f"{len(tile_completed_channels)} of {datastore.shape[2]} "
                     "channels complete."
                 )
+            if deconvolve:
+                # Start with the full scan for each tile; reuse successful
+                # allocation fallback across its channels.
+                decon_chunk_state = RlgcChunkState(decon_crop_scan)
             for chan_idx in tqdm(
                 (
                     channel
@@ -2279,13 +2454,11 @@ def process_skewed(
                             ts_store[pos_idx][t_idx, chan_idx].write(zero_value)
                         )
                     else:
-                        write_checkpointed_roi_channel(
-                            ts_store[roi_series_index][0, chan_idx],
-                            zero_value,
-                            processing_state,
-                            output_path,
-                            channel_key,
-                            is_zero=True,
+                        ts_store[roi_series_index][0, chan_idx].write(
+                            zero_value
+                        ).result()
+                        processing_state.complete_channel(
+                            output_path, *channel_key, is_zero=True
                         )
                     if max_projection:
                         ts_max_writes.extend(
@@ -2299,8 +2472,7 @@ def process_skewed(
                         )
                     continue
                 if skewed_roi is None:
-                    raw_selection = datastore[t_idx, pos_idx, chan_idx, :]
-                    illumination = flatfields[0, chan_idx, :]
+                    scan_slice = x_slice = slice(None)
                     detector_x_offset = 0
                 else:
                     useful_start = int(skewed_roi.scan_start)
@@ -2315,21 +2487,17 @@ def process_skewed(
                     else:
                         raw_start = excess_scan_positions + useful_start
                         raw_stop = excess_scan_positions + useful_stop
-                    raw_selection = datastore[
-                        t_idx,
-                        pos_idx,
-                        chan_idx,
-                        raw_start:raw_stop,
-                        :,
-                        skewed_roi.x_start : skewed_roi.x_stop,
-                    ]
-                    illumination = flatfields[
-                        0,
-                        chan_idx,
-                        :,
-                        skewed_roi.x_start : skewed_roi.x_stop,
-                    ]
+                    scan_slice = slice(raw_start, raw_stop)
+                    x_slice = slice(skewed_roi.x_start, skewed_roi.x_stop)
                     detector_x_offset = int(skewed_roi.x_start)
+                raw_selection = datastore[
+                    t_idx, pos_idx, chan_idx, scan_slice, :, x_slice
+                ]
+                illumination = (
+                    flatfields[0, chan_idx, :, x_slice]
+                    if flatfields.shape[0] == 1
+                    else flatfields[scan_slice, chan_idx, :, x_slice]
+                )
                 raw_data = np.asarray(raw_selection.read().result())
                 if skewed_roi is not None:
                     raw_data = raw_data.reshape(
@@ -2346,8 +2514,6 @@ def process_skewed(
                     detector_x_offset=detector_x_offset,
                     detector_gain_x=None if deconvolve else detector_gain_x,
                 )
-                if skewed_roi is not None and scan_axis_reversed:
-                    camera_calibrated_data = np.flip(camera_calibrated_data, axis=0)
                 if tile_is_empty(
                     signal_mask,
                     t_idx,
@@ -2364,13 +2530,11 @@ def process_skewed(
                             ts_store[pos_idx][t_idx, chan_idx].write(zero_value)
                         )
                     else:
-                        write_checkpointed_roi_channel(
-                            ts_store[roi_series_index][0, chan_idx],
-                            zero_value,
-                            processing_state,
-                            output_path,
-                            channel_key,
-                            is_zero=True,
+                        ts_store[roi_series_index][0, chan_idx].write(
+                            zero_value
+                        ).result()
+                        processing_state.complete_channel(
+                            output_path, *channel_key, is_zero=True
                         )
                     if max_projection:
                         ts_max_writes.extend(
@@ -2396,178 +2560,108 @@ def process_skewed(
                         camera_calibrated_data,
                         illumination,
                     )
-                if skewed_roi is None and scan_axis_reversed:
+                if scan_axis_reversed:
                     camera_corrected_data = np.flip(camera_corrected_data, axis=0)
+                    if deconvolve and decon_response.ndim == 3:
+                        decon_response = decon_response[::-1]
 
-                if deconvolve:
-                    if skewed_roi is not None:
-                        decon_input = camera_corrected_data
-                    elif flyback_crop is not None:
-                        decon_input = camera_corrected_data[
-                            excess_scan_positions:-flyback_crop, :, :
-                        ]
-                    else:
-                        decon_input = camera_corrected_data[
-                            excess_scan_positions:, :, :
-                        ]
-                    factor = decon_scan_upsample
-                    fine_shape = (
-                        (decon_input.shape[0] - 1) * factor + 1,
-                        *decon_input.shape[1:],
-                    )
-                    effective_crop_scan = decon_chunk_state.determine_once(
-                        fine_shape,
-                        [tuple(int(size) for size in psf.shape) for psf in psfs],
-                        gpu_id=decon_gpu_id,
-                    )
-                    deconvolved_data = rlgc(
-                        decon_input,
-                        np.asarray(psfs[chan_idx]),
-                        crop_scan=effective_crop_scan,
-                        gpu_id=decon_gpu_id,
-                        verbose=decon_verbose,
-                        fallback_step_scan=decon_fallback_step_scan,
-                        on_successful_crop_scan=partial(
-                            setattr, decon_chunk_state, "crop_scan"
-                        ),
-                        detector_response=decon_response,
-                        read_noise=decon_read_noise,
-                        scan_upsample_factor=factor,
-                        boundary="reflect" if decon_scan_upsample == 1 else "zero",
-                    )
-                    deskew_input = deconvolved_data
-                elif skewed_roi is not None:
-                    deskew_input = camera_corrected_data
-                else:
-                    stop = -flyback_crop if flyback_crop is not None else None
-                    deskew_input = camera_corrected_data[excess_scan_positions:stop]
+                stop = -flyback_crop if flyback_crop is not None else None
+                deskew_input = (
+                    camera_corrected_data
+                    if skewed_roi is not None
+                    else camera_corrected_data[excess_scan_positions:stop]
+                )
+                if skewed_roi is None and deconvolve and decon_response.ndim == 3:
+                    decon_response = decon_response[excess_scan_positions:stop]
+                factor = decon_scan_upsample if deconvolve else 1
+                fine_shape = (
+                    (deskew_input.shape[0] - 1) * factor + 1,
+                    *deskew_input.shape[1:],
+                )
                 target = (
                     ts_store[pos_idx][t_idx, chan_idx]
                     if roi_series_index is None
                     else ts_store[roi_series_index][0, chan_idx]
                 )
-                tile_shape = tuple(
-                    min(int(chunk), limit)
-                    for chunk, limit in zip(
-                        target.chunk_layout.write_chunk.shape,
-                        PROCESSING_TILE_SHAPE,
-                        strict=True,
+                crop_yx = None
+                if roi_plan is not None:
+                    crop_yx = tuple(map(int, roi_plan["deskew_crop_yx"]))
+                elif crop_after_deskew:
+                    crop_yx = (
+                        crop_y,
+                        crop_y + deskewed_shape[1] - _pad_y,
+                        0,
+                        target.shape[2],
                     )
+                consume_reconstruction, projection = deskew_channel_writer(
+                    fine_shape,
+                    target,
+                    opm_tilt_deg,
+                    reconstruction_step_um,
+                    pixel_size_um,
+                    z_downsample_level,
+                    crop_yx,
+                    max_projection,
                 )
-                full_shape, *_ = deskew_shape_estimator(
-                    deskew_input.shape,
-                    theta=opm_tilt_deg,
-                    distance=reconstruction_step_um,
-                    pixel_size=pixel_size_um,
-                    crop_after_deskew=False,
-                    downsample_factor=z_downsample_level,
-                )
-                with ExitStack() as output_buffers:
-                    deskew_buffer = None
-                    if (
-                        math.prod(full_shape) * np.dtype(np.float32).itemsize
-                        > 128 * 1024**2
-                    ):
-                        backing = output_buffers.enter_context(
-                            TemporaryFile(dir=output_dir)
-                        )
-                        deskew_buffer = np.memmap(
-                            backing,
-                            mode="w+",
-                            dtype=np.float32,
-                            shape=tuple(full_shape),
-                        )
-                        output_buffers.callback(deskew_buffer._mmap.close)
-                    deskewed = orthogonal_deskew(
-                        deskew_input,
-                        theta=opm_tilt_deg,
-                        distance=reconstruction_step_um,
-                        pixel_size=pixel_size_um,
-                        downsample_factor=z_downsample_level,
-                        tile_shape=tile_shape,
-                        out=deskew_buffer,
-                    )
-
-                    if roi_plan is not None:
-                        crop_y0, crop_y1, crop_x0, crop_x1 = (
-                            int(value) for value in roi_plan["deskew_crop_yx"]
-                        )
-                        deskewed = deskewed[
-                            :,
-                            crop_y0:crop_y1,
-                            crop_x0:crop_x1,
-                        ]
-                    elif crop_after_deskew:
-                        cropped_ny = deskewed_shape[1] - _pad_y
-                        deskewed = deskewed[:, crop_y : crop_y + cropped_ny, :]
-
-                    if max_projection:
-                        projection_shape = (
-                            1,
-                            deskewed.shape[1]
-                            + (_pad_y if roi_plan is None and crop_after_deskew else 0),
-                            deskewed.shape[2],
-                        )
-                        if (
-                            math.prod(projection_shape) * np.dtype(np.float32).itemsize
-                            > 128 * 1024**2
-                        ):
-                            projection_file = output_buffers.enter_context(
-                                TemporaryFile(dir=output_dir)
-                            )
-                            max_z_deskewed = np.memmap(
-                                projection_file,
-                                mode="w+",
-                                dtype=np.float32,
-                                shape=projection_shape,
-                            )
-                            output_buffers.callback(max_z_deskewed._mmap.close)
-                        else:
-                            max_z_deskewed = np.empty(projection_shape, np.float32)
-                        np.max(
-                            deskewed,
-                            axis=0,
-                            keepdims=True,
-                            out=max_z_deskewed[:, : deskewed.shape[1]],
-                        )
-                        max_z_deskewed[:, deskewed.shape[1] :] = 0
-                        ts_max_writes.extend(
-                            queue_position_pyramid_writes(
-                                max_z_collection,
-                                pos_idx,
-                                t_idx,
-                                chan_idx,
-                                max_z_deskewed,
-                            )
-                        )
-
-                    if roi_series_index is None:
-                        has_signal = write_processed_channel(
-                            target[:, : deskewed.shape[1], :], deskewed
-                        )
-                        if deskewed.shape[1] < target.shape[1]:
-                            target[:, deskewed.shape[1] :, :].write(
-                                output_dtype.type(0)
-                            ).result()
-                    else:
-                        has_signal = write_checkpointed_roi_channel(
-                            target,
-                            deskewed,
-                            processing_state,
-                            output_path,
-                            channel_key,
-                            is_zero=channel_key in zero_channels,
-                        )
-                    if not has_signal:
-                        zero_channels.add(channel_key)
-
-                # Output writes are durable before releasing a mapped buffer or
-                # retaining another channel's calibration and reconstruction.
+                # Raw/calibration arrays no longer used independently can be
+                # released before allocating deskew output or parked RLGC state.
                 del raw_data, camera_calibrated_data, camera_corrected_data
-                del deskew_input, deskew_buffer
-                deskewed = None
                 if deconvolve:
-                    del decon_input, deconvolved_data
+                    # One pending CPU chunk overlaps the next GPU continuation.
+                    # Waiting before submission bounds retained source buffers.
+                    with ThreadPoolExecutor(max_workers=1) as deskew_worker:
+                        pending = None
+
+                        def submit_reconstruction(
+                            core: np.ndarray,
+                            start: int,
+                            end: int,
+                            worker: ThreadPoolExecutor = deskew_worker,
+                            consume: Callable[
+                                [np.ndarray, int, int], bool
+                            ] = consume_reconstruction,
+                        ) -> None:
+                            nonlocal pending
+                            if pending is not None:
+                                pending.result()
+                            pending = worker.submit(consume, core, start, end)
+
+                        rlgc(
+                            deskew_input,
+                            np.asarray(psfs[chan_idx]),
+                            crop_scan=decon_chunk_state.crop_scan,
+                            gpu_id=decon_gpu_id,
+                            verbose=decon_verbose,
+                            fallback_step_scan=decon_fallback_step_scan,
+                            on_successful_crop_scan=partial(
+                                setattr, decon_chunk_state, "crop_scan"
+                            ),
+                            detector_response=decon_response,
+                            read_noise=decon_read_noise,
+                            scan_upsample_factor=factor,
+                            boundary="reflect" if decon_scan_upsample == 1 else "zero",
+                            on_reconstructed_chunk=submit_reconstruction,
+                        )
+                        has_signal = pending.result() if pending is not None else False
+                    del submit_reconstruction, pending, decon_response
+                else:
+                    has_signal = consume_reconstruction(deskew_input, 0, fine_shape[0])
+                if crop_yx is not None and crop_yx[1] - crop_yx[0] < target.shape[1]:
+                    target[:, crop_yx[1] - crop_yx[0] :, :].write(
+                        output_dtype.type(0)
+                    ).result()
+                if projection is not None:
+                    for future in queue_position_pyramid_writes(
+                        max_z_collection, pos_idx, t_idx, chan_idx, projection
+                    ):
+                        future.result()
+                if roi_series_index is not None:
+                    processing_state.complete_channel(
+                        output_path, *channel_key, is_zero=not has_signal
+                    )
+                if not has_signal:
+                    zero_channels.add(channel_key)
+                del deskew_input, consume_reconstruction, projection
             for ts_write in ts_writes:
                 ts_write.result()
             if max_projection:
@@ -2585,7 +2679,9 @@ def process_skewed(
                 zero_channels=tile_zero_channels,
             )
             if max_projection:
-                processing_state.complete_tile(max_z_output_path, t_idx, pos_idx)
+                processing_state.complete_tile(
+                    max_z_output_path, t_idx, pos_idx, zero_channels=tile_zero_channels
+                )
 
     del ts_store
     if create_fused_max_projection:
@@ -2633,6 +2729,7 @@ def process_skewed(
                 None if pos_range is None else range(pos_range[0], pos_range[1])
             ),
             source_collection=max_z_output_path,
+            zero_channels=zero_channels,
             time_interval_s=max_z_collection.time_interval_s,
             reverse_stage_z=not stage_z_flipped,
             opm_angle_deg=opm_tilt_deg,
@@ -3064,6 +3161,7 @@ def process_projection(
             if pos_range is None
             else range(pos_range[0], pos_range[1]),
             source_collection=output_path,
+            zero_channels=zero_channels,
             spatial_offsets_zyx_um=np.zeros((len(tile_positions), 3)),
             output_path=fused_output_path,
             pixel_size=np.asarray((pixel_size_um, pixel_size_um), dtype=np.float32),
@@ -3133,6 +3231,8 @@ def run_estimate_illuminations(
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
     conn: Connection,
+    gpu_id: int | None = None,
+    per_mirror_position: bool = False,
 ) -> None:
     """Run ``estimate_illuminations`` in a subprocess.
 
@@ -3154,6 +3254,10 @@ def run_estimate_illuminations(
     conn : multiprocessing.connection.Connection
         Child pipe endpoint sending either fitted fields or an exception to the
         parent.
+    gpu_id : int or None
+        Require this CUDA device for BaSiCPy. None keeps automatic selection.
+    per_mirror_position : bool
+        Fit each raw mirror position separately across acquisition ROIs.
 
     Returns
     -------
@@ -3173,6 +3277,17 @@ def run_estimate_illuminations(
 
         from opm_processing.imageprocessing.flatfield import estimate_illuminations
 
+        if gpu_id is not None:
+            import torch
+
+            if (
+                not torch.cuda.is_available()
+                or not 0 <= gpu_id < torch.cuda.device_count()
+            ):
+                raise RuntimeError(f"BaSiC requires an available CUDA device {gpu_id}")
+            # BaSiCPy selects torch's current CUDA device when CUDA is available.
+            torch.cuda.set_device(gpu_id)
+
         flatfields = estimate_illuminations(
             datastore,
             camera_offset,
@@ -3180,6 +3295,7 @@ def run_estimate_illuminations(
             stage_positions_zxy,
             detector_gain_x=detector_gain_x,
             signal_mask=signal_mask,
+            per_mirror_position=per_mirror_position,
         )
         conn.send(flatfields)
     except Exception as e:
@@ -3196,6 +3312,9 @@ def call_estimate_illuminations(
     stage_positions_zxy: np.ndarray | None,
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
+    *,
+    gpu_id: int | None = None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray:
     """Call ``estimate_illuminations`` in an isolated subprocess.
 
@@ -3214,11 +3333,15 @@ def call_estimate_illuminations(
     signal_mask : numpy.ndarray or None
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
+    gpu_id : int or None
+        Require this CUDA device in the isolated fitting process.
+    per_mirror_position : bool
+        Fit each raw mirror position separately across acquisition ROIs.
 
     Returns
     -------
     numpy.ndarray
-        Shared per-channel fields after the isolated worker exits successfully.
+        Per-channel fields after the isolated worker exits successfully.
 
     Notes
     -----
@@ -3239,6 +3362,8 @@ def call_estimate_illuminations(
             detector_gain_x,
             signal_mask,
             child_conn,
+            gpu_id,
+            per_mirror_position,
         ),
     )
     p.start()

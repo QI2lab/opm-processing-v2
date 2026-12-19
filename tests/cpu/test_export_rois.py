@@ -9,6 +9,58 @@ from opm_processing import export_rois
 
 
 @pytest.mark.unit
+def test_missing_preview_explains_creation(tmp_path):
+    """Missing previews fail before GUI creation with the actual recovery command."""
+    with pytest.raises(ValueError, match=r"uv run process .*--no-deconvolve"):
+        export_rois.resolve_roi_source(tmp_path)
+
+
+@pytest.mark.unit
+def test_overwrite_requires_selections_and_cuda_fit_precedes_output(
+    stage_coordinate_case, invoke_cli, monkeypatch, small_cpu_kernels
+):
+    """Fail before overwriting if the requested GPU cannot fit the raw acquisition."""
+    from opm_processing.process import process_skewed
+
+    case = stage_coordinate_case
+    process_skewed(case.dataset.path, case.dataset.metadata, z_downsample_level=1)
+    directory = case.directory / "roi_exports"
+    monkeypatch.setattr(
+        export_rois, "select_rois", lambda *args: pytest.fail("Unexpected redraw")
+    )
+    with pytest.raises(ValueError, match="requires saved rectangles"):
+        invoke_cli(
+            "export-rois", case.directory, registration_channel=0, overwrite=True
+        )
+    assert not directory.exists()
+
+    with monkeypatch.context() as gui:
+        gui.setattr(export_rois, "select_rois", lambda *args: [(0, 8, 0, 4)])
+        with pytest.raises(RuntimeError, match="CUDA device 999"):
+            invoke_cli(
+                "export-rois",
+                case.directory,
+                registration_channel=0,
+                fit_flatfield_without_fixed_gain=True,
+                decon_gpu_id=999,
+            )
+    manifest = directory / "selections.json"
+    selection = directory / "roi_001" / "roi.json"
+    saved = manifest.read_bytes(), selection.read_bytes()
+    with pytest.raises(RuntimeError, match="CUDA device 999"):
+        invoke_cli(
+            "export-rois",
+            case.directory,
+            registration_channel=0,
+            overwrite=True,
+            fit_flatfield_without_fixed_gain=True,
+            decon_gpu_id=999,
+        )
+    assert (manifest.read_bytes(), selection.read_bytes()) == saved
+    assert list(selection.parent.iterdir()) == [selection]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("windows_paths", [False, True])
 @pytest.mark.parametrize(
     ("raw_name", "preview_name", "matches"),

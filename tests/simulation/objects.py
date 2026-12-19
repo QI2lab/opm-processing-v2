@@ -192,3 +192,57 @@ def siemens_star(
         np.hypot(y, x) <= radius_um * center_radius_fraction, 0.5, pattern
     )
     return (pattern * (np.abs(z) < thickness_um / 2)).astype(np.float32)
+
+
+def fluorescent_specimen(shape, scan_step):
+    """Integrate beads and a finite filament on the requested oblique grid.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Scan, detector-row, and detector-column dimensions.
+    scan_step : float
+        Scan displacement per plane in micrometers.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, list[tuple[float, float, float]]]
+        Float32 fluorescence sampled with 27 subvoxel quadrature points and
+        bead centers in laboratory XYZ micrometers. Beads have 380 nm diameter
+        and 10,000 fluorescence units; the 220 nm filament has 5,000 units.
+    """
+    from opm_processing.imageprocessing.opmpsf import get_skewed_coords
+
+    coordinates = get_skewed_coords(shape, 0.115, scan_step, np.deg2rad(30))
+    x, y, z = (coordinate - coordinate.mean() for coordinate in coordinates)
+    truth = np.zeros(shape, dtype=np.float64)
+    # (X,Y,Z) centers in um; different Y phases include missing scan planes.
+    beads = [(-1.25, -3.1, -0.55), (1.0, 2.7, 0.65), (0.6, -0.65, -0.65)]
+    start = np.array([-0.9, -1.6, 0.45])
+    end = np.array([0.65, 1.7, -0.15])
+    direction = end - start
+    offsets = (-1 / 3, 0.0, 1 / 3)
+    for ds in offsets:
+        for dy in offsets:
+            for dx in offsets:
+                xyz = (
+                    x + dx * 0.115,
+                    y + ds * scan_step + dy * 0.115 * np.cos(np.deg2rad(30)),
+                    z + dy * 0.115 * np.sin(np.deg2rad(30)),
+                )
+                for center in beads:
+                    distance2 = sum(
+                        (coord - c) ** 2 for coord, c in zip(xyz, center, strict=False)
+                    )
+                    truth += 10000 * (distance2 <= 0.19**2) / 27
+                projection = sum(
+                    (coord - s) * d
+                    for coord, s, d in zip(xyz, start, direction, strict=False)
+                )
+                projection = np.clip(projection / np.dot(direction, direction), 0, 1)
+                distance2 = sum(
+                    (coord - (s + projection * d)) ** 2
+                    for coord, s, d in zip(xyz, start, direction, strict=False)
+                )
+                truth += 5000 * (distance2 <= 0.11**2) / 27
+    return truth.astype(np.float32), beads

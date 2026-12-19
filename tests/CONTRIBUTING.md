@@ -3,9 +3,10 @@
 Only unit and integration tests are permitted. Classify every test with exactly
 one of those markers and put it in `tests/cpu` or `tests/gpu`; collection supplies
 the hardware marker. Do not add smoke, API, regression, snapshot, benchmark or
-argument-forwarding tests. Cover core numerical processing, scientific accuracy
-and the acquisition/storage lifecycle. Figure generation, display/video rendering,
-coordinate-repair utilities, legacy adapters and PTV are outside this suite.
+argument-forwarding tests. Cover core numerical processing, scientific accuracy,
+the acquisition/storage lifecycle, numerical projections, video encoding and ROI
+AO geometry. Check actual pixels, physical scales and output fidelity.
+Coordinate-repair utilities, legacy adapters and PTV are outside this suite.
 
 Use shared fixtures in `tests/fixtures` for data, acquisition settings, optical
 models, storage and cleanup. Reuse those fixtures and parameterize settings rather
@@ -68,6 +69,8 @@ from reconstructed intensities, substitute production output for truth, or relax
 accuracy to match a failure. Use independent camera realizations, fixed physical
 source/background apertures and camera-space recovery/noise measurements.
 Simulator-truth likelihood evaluates accuracy and never selects production stopping.
+Deconvolution also checks the known object, source fluorescence and localization,
+including missing scan planes. Reblurred predictions do not replace those checks.
 RLGC retains its held-out acquired-prediction KL stopping rule. Resolution uses
 directional PSF first minima (Rayleigh); tolerances follow precision, sampling or stated error
 bounds. Do not use raw camera-count variance as an acceptance distribution for

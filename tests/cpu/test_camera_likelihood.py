@@ -7,6 +7,7 @@ import pytest
 from scipy.stats import norm, poisson
 
 from tests.simulation.camera_likelihood import camera_log_likelihood
+from tests.simulation.metrics import poisson_log_ratio_moments
 
 pytestmark = pytest.mark.unit
 
@@ -48,3 +49,49 @@ def test_integer_camera_likelihood_matches_poisson_probability(camera_calibratio
         rtol=3e-13,
         atol=3e-13,
     )
+
+
+def test_registration_likelihood_preserves_dark_support():
+    """Retain exact deterministic dark support and impossible-event limits."""
+    assert poisson_log_ratio_moments([0, 2], [0, 2]) == (0, 0)
+    assert poisson_log_ratio_moments([0, 0], [0, 3]) == (3, 0)
+    assert poisson_log_ratio_moments([0, 2], [3, 0]) == (np.inf, np.inf)
+
+
+@pytest.mark.parametrize("exposure", [0.01, 1, 100])
+def test_registration_likelihood_moments_predict_independent_photon_draws(exposure):
+    """Match analytic log-likelihood moments to independent photon realizations."""
+    truth = exposure * np.array([0.2, 2, 20])
+    prediction = exposure * np.array([0.1, 3, 16])
+    loss, variance = poisson_log_ratio_moments(truth, prediction)
+    base_loss, base_variance = poisson_log_ratio_moments(
+        truth / exposure, prediction / exposure
+    )
+    # KL and variance scale with exposure; distinguishability scales as sqrt(T).
+    np.testing.assert_allclose(
+        [loss, variance], exposure * np.array([base_loss, base_variance]), rtol=1e-13
+    )
+    counts = np.random.default_rng(31).poisson(truth, size=(50000, 3))
+    measured = (poisson.logpmf(counts, truth) - poisson.logpmf(counts, prediction)).sum(
+        axis=1
+    )
+    n = measured.size
+    assert abs(measured.mean() - loss) <= 5 * np.sqrt(variance / n)
+    # Fourth cumulant of a weighted Poisson sum is sum(lambda*weight^4).
+    fourth = 3 * variance**2 + np.sum(truth * np.log(truth / prediction) ** 4)
+    variance_se = np.sqrt((fourth - (n - 3) / (n - 1) * variance**2) / n)
+    assert abs(measured.var(ddof=1) - variance) <= 5 * variance_se
+
+
+@pytest.mark.parametrize("rate", [0.2, 2, 100], scope="module")
+@pytest.mark.parametrize("rate_factor", [0.5, 2])
+def test_held_out_camera_likelihood_favors_true_rate_without_brightness_fit(
+    rate, rate_factor, camera_calibration, camera_likelihood_sample
+):
+    """Prefer the true photon rate over fixed alternative rates on independent data."""
+    raw, truth_score = camera_likelihood_sample
+    difference = truth_score - camera_log_likelihood(
+        raw, rate * rate_factor, camera_calibration
+    )
+    # Five standard errors test the likelihood ordering on independent observations.
+    assert difference.mean() > 5 * difference.std(ddof=1) / np.sqrt(raw.size)

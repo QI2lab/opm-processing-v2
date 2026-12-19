@@ -46,13 +46,23 @@ Optional overrides belong under the root's `opm_processing.deconvolution` object
 | `read_noise` | Optional object with `rms` and `units`. Units are `ADU`, `electrons`, or `calibrated-detector-counts`. Missing calibration selects zero read noise. |
 | `emission_wavelengths_nm` | One positive emission wavelength per channel, in storage order; overrides the channel wavelength approximation. |
 | `psf_parameters` | Complete optical and numerical PSF settings described below; overrides the processing defaults. |
-| `detector_gain_x` | Optional measured positive response, one value per detector column. Applied only when recorded, independently of image width or acquisition mode. |
+| `detector_gain_x` | Optional measured positive response, one value per recorded detector column; overrides the qi2lab stage-camera calibration. An explicit `null` disables it. |
 
 Frame `Camera.read_noise_e` or `Camera.read_noise_adu` is also read when the root
 has no read-noise calibration. Noise specified in ADU is multiplied by the recorded
 camera intensity conversion. Offset subtraction does not change noise RMS.
 Noise already in calibrated units is used directly, without applying the gain again.
 No camera model or scan mode is inferred when calibration is missing.
+
+Stage acquisitions recorded with the qi2lab OrcaFusionBT camera use the stored
+58-column gain measurement at sensor columns `1297:1355`. The recorded camera ROI
+origin places it within the raw image: an origin of 201 gives raw columns
+`1096:1154`. Subsequent software ROI crops retain those detector coordinates.
+Other cameras require an explicit response. Ordinary processing divides out the
+gain; deconvolution includes it once in the existing detector-response operator.
+Flatfields are reusable only with the same detector gain, so enabling or changing
+the correction requires a new BaSiC fit. Previously completed channels retain
+their recorded calibration and must be reprocessed to acquire the correction.
 
 `psf_parameters.lens` contains `NA`, `ni0`, `ni`, `ns`, `ng0`, `ng`, `tg0`, `tg`,
 and `ti0`: numerical aperture, design/actual immersion and specimen refractive
@@ -95,10 +105,10 @@ Here `acquisition` is returned by `inspect_acquisition`; `calibrated_data` and
 | `image` | Nonnegative calibrated floating-point YX or scan-YX data, after subtracting the recorded camera offset and multiplying by its recorded conversion. Exclude T, position and C axes; process each volume separately. |
 | `psf` | Nonnegative finite YX or scan-YX kernel, centered and sampled on the reconstruction grid. Normalized to unit sum by default. A planar image uses the central plane of a 3D kernel. |
 | `read_noise` | RMS in the same units as `image`; default `0` selects no read noise. |
-| `detector_response` | Optional positive YX illumination/sensitivity response, broadcast over scan planes. Pass the image before dividing by this response; default `None`. |
+| `detector_response` | Optional positive YX response shared across planes or a scan-YX response in acquired plane order. Pass the image before dividing by this response. Defaults to `None`. |
 | `gpu_id` | CUDA device index; default `0`. |
-| `crop_scan` | Retained scan-chunk length in reconstruction planes; default `None` estimates it from free GPU memory. KL-enabled tiling parks chunks in RAM and continues them to one shared iteration budget. |
-| `fallback_step_scan` | Tile reduction after allocation failure; default reduces the length by one quarter. Shared-KL runs allow fallback only before any completed update. |
+| `crop_scan` | Retained scan-chunk length in reconstruction planes; default `None` attempts the full scan and reduces it only after an actual allocation failure. Successful sizes are reused across a tile's channels. KL-enabled tiling parks chunks in RAM and continues them to one shared iteration budget. |
+| `fallback_step_scan` | Tile reduction after allocation failure; default reduces the length by one quarter. Failed attempts release their state and retry until a size succeeds or the minimum is exhausted. Once finalized chunks have been delivered to the output consumer, failures are reported without replaying writes. |
 | `rng_seed` | Seed for fresh half-image splits; default `42`. |
 | `verbose` | Progress bars show chunk visits. Diagnostics are off by default (`0`); set `1` for chunk geometry, iterations and stopping reasons. |
 | `limit`, `max_delta` | Updated-fraction and relative-change thresholds for RLGC with KL disabled; both default `0.001`. Ordinary RL uses only `max_delta`. |
@@ -197,16 +207,22 @@ This is distinct from a pooled whole-volume KL
 divergence. Haloed reconstruction checkpoints, owned rollback cores and the actual
 random-generator state are parked in system RAM. Each chunk is visited at most
 twice, continuing only missing updates without replaying completed iterations.
+Acquisition processing consumes finalized cores in scan order, deskewing and
+writing each core while the GPU continues the next one. It does not assemble a
+second full reconstruction. The array API still returns the complete volume
+unless `on_reconstructed_chunk` is supplied.
 GPU working memory remains bounded by the active chunk; RAM checkpoint storage
 grows with the number and extent of overlapping chunks. Initialization and random
 halves remain per chunk, so tiled and whole-volume reconstructions need not match.
 
 Before allocating checkpoints, the solver checks available RAM for their total
 storage, output and workspace. Insufficient RAM raises an error. Device allocations
-are limited to 80 percent of available physical GPU memory, respecting tighter
-caller limits. In shared-KL runs, startup allocation failure can reduce the scan
-chunk, but an allocation failure after a completed update is reported without
-restarting the reconstruction. FFT plans and device allocations are reused between chunks and
+are limited to available physical GPU memory, respecting tighter caller limits.
+An allocation failure releases the failed attempt and retries with a smaller
+scan chunk, including failures after provisional reconstruction updates. Once
+finalized chunks have been delivered to the output consumer, failures are reported
+without replaying writes. Successful shared-KL continuation still advances parked
+chunks without repeating completed iterations. FFT plans and device allocations are reused between chunks and
 released after the volume. NumPy and CuPy random generators need not produce
 identical random halves. Processing records the solver revision in its configuration;
 outputs from earlier revisions are incompatible with `--resume`.

@@ -424,6 +424,14 @@ def opm_v2_acquisition_factory(tmp_path):
                             "offset": metadata.camera_offset,
                             "e_to_ADU": metadata.camera_conversion,
                             **(
+                                {
+                                    "camera_id": metadata.camera_name,
+                                    "camera_center_x": metadata.camera_roi_x_start,
+                                }
+                                if metadata.camera_name is not None
+                                else {}
+                            ),
+                            **(
                                 {"read_noise_e": camera_read_noise_e}
                                 if camera_read_noise_e is not None
                                 else {}

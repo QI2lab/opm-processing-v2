@@ -1,4 +1,4 @@
-"""Export level-zero fused volumes and fused max-Z images to lossless OME-BigTIFF.
+"""Export fused or single-position processed image pairs to lossless OME-BigTIFF.
 
 Image tiles are streamed from TensorStore into zlib-compressed TIFFs. OME-XML
 records calibrated TCZYX pixels and plane positions; structured annotations retain
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated
 from uuid import uuid4
 
 import numpy as np
+import psutil
 import tifffile
 import typer
 from ome_types import from_xml
@@ -92,7 +93,7 @@ def resolve_export_image(source: Path) -> Path:
         series = root["OME"].ome_metadata().series
         if len(series) != 1:
             raise ValueError(
-                f"ROI export requires a single-position collection; {source} has "
+                f"OME-TIFF export requires a single-position collection; {source} has "
                 f"{len(series)} positions. Fuse multi-position data first."
             )
         image_path = source / series[0]
@@ -111,7 +112,7 @@ def resolve_export_image(source: Path) -> Path:
 def image_tiles(
     array: ts.TensorStore, tile_shape: tuple[int, int]
 ) -> Iterator[np.ndarray]:
-    """Read bounded YX tiles in TIFF page order, with Z varying fastest.
+    """Read source Z slabs once and yield YX tiles in TIFF page order.
 
     Parameters
     ----------
@@ -126,13 +127,19 @@ def image_tiles(
         One YX tile in TCZ page order, then raster YX tile order. Edge tiles
         retain their actual shape and are zero-padded by tifffile. Separate
         progress bars report timepoints, channels, and Z planes per channel.
+        Buffer source Z chunks when RAM permits; otherwise retain tile reads.
     """
     nt, nc, nz, ny, nx = array.shape
     ty, tx = tile_shape
+    z_step = min(nz, max(1, int(array.chunk_layout.read_chunk.shape[2] or 1)))
+    slab_bytes = z_step * ny * nx * np.dtype(array.dtype.numpy_dtype).itemsize
     for t in tqdm(range(nt), desc="export time", unit="timepoint", position=0):
         for c in tqdm(
             range(nc), desc="export channels", unit="channel", position=1, leave=False
         ):
+            # Compression workers may still retain views of the preceding slab.
+            buffered = 2 * slab_bytes <= psutil.virtual_memory().available
+            slab = None
             for z in tqdm(
                 range(nz),
                 desc=f"export planes (channel {c + 1}/{nc})",
@@ -140,13 +147,21 @@ def image_tiles(
                 position=2,
                 leave=False,
             ):
+                if buffered and z % z_step == 0:
+                    slab = None
+                    slab = array[t, c, z : min(z + z_step, nz)].read().result()
                 for y in range(0, ny, ty):
                     for x in range(0, nx, tx):
                         yield (
-                            array[t, c, z, y : min(y + ty, ny), x : min(x + tx, nx)]
+                            slab[z % z_step, y : min(y + ty, ny), x : min(x + tx, nx)]
+                            if buffered
+                            else array[
+                                t, c, z, y : min(y + ty, ny), x : min(x + tx, nx)
+                            ]
                             .read()
                             .result()
                         )
+            del slab
 
 
 def export_image(
@@ -349,18 +364,18 @@ def export_image(
 
 
 @app.command(
-    help="Export level-zero fused volume and maximum-Z OME-Zarr to compressed OME-BigTIFF."
+    help="Export a fused or single-position deskewed volume and maximum-Z image to compressed OME-BigTIFF."
 )
 def export_fused(
     root_path: Annotated[
         Path,
         typer.Argument(
-            help="Acquisition/output directory or full fused OME-Zarr store."
+            help="Acquisition/output directory, fused store, or single-position deskewed store."
         ),
     ],
     output: Annotated[
         Path | None,
-        typer.Option(help="Output directory; defaults to beside the fused stores."),
+        typer.Option(help="Output directory; defaults to beside the source stores."),
     ] = None,
     workers: Annotated[int, typer.Option(min=1, help="TIFF compression workers.")] = 4,
     overwrite: Annotated[
@@ -373,13 +388,14 @@ def export_fused(
         ),
     ] = False,
 ) -> None:
-    """Export the full-resolution fused volume and its fused maximum-Z image.
+    """Export a full-resolution processed volume and its maximum-Z image.
 
     Parameters
     ----------
     root_path : Path
-        Acquisition/output directory containing one fused pair, or the full
-        fused store itself. No reduced pyramid levels are exported.
+        Acquisition/output directory or explicit full-volume store. Directory
+        selection prefers fused, then deconvolved deskewed, then deskewed data.
+        Unfused stores require a single position. No reduced levels are exported.
     output : Path or None
         Destination directory, or None to write beside the source stores.
     workers : int
@@ -394,32 +410,44 @@ def export_fused(
     Raises
     ------
     ValueError
-        If the directory does not identify one full fused store.
+        If the source does not identify one supported full-volume store, or an
+        unfused collection has multiple positions.
     FileNotFoundError
-        If either fused store is missing, or metadata-only repair is requested
+        If either source store is missing, or metadata-only repair is requested
         without both existing TIFF exports.
     FileExistsError
         If an export exists and overwrite is disabled.
     """
     root_path = root_path.expanduser().resolve()
-    if root_path.name.endswith("_fused.ome.zarr") and not root_path.name.endswith(
-        "_max_z_fused.ome.zarr"
-    ):
-        fused = root_path
-    else:
+    volume = None
+    for kind in ("fused", "decon_deskewed", "deskewed"):
+        suffix = f"_{kind}.ome.zarr"
+        projection_suffix = f"_max_z_{kind}.ome.zarr"
+        if root_path.name.endswith(suffix) and not root_path.name.endswith(
+            projection_suffix
+        ):
+            volume = root_path
+            break
         stores = [
             path
-            for path in root_path.glob("*_fused.ome.zarr")
-            if not path.name.endswith("_max_z_fused.ome.zarr")
+            for path in root_path.glob(f"*{suffix}")
+            if not path.name.endswith(projection_suffix)
         ]
-        if len(stores) != 1:
+        if not stores:
+            continue
+        if len(stores) > 1:
             raise ValueError(
-                f"Expected one full fused OME-Zarr in {root_path}; found {len(stores)}."
+                f"Expected one {kind} OME-Zarr in {root_path}; found {len(stores)}."
             )
-        fused = stores[0]
-    stem = fused.name.removesuffix("_fused.ome.zarr")
-    sources = [fused, fused.with_name(f"{stem}_max_z_fused.ome.zarr")]
-    destination = output.expanduser().resolve() if output is not None else fused.parent
+        volume = stores[0]
+        break
+    if volume is None:
+        raise ValueError(
+            f"Expected a full fused or single-position deskewed OME-Zarr in {root_path}."
+        )
+    stem = volume.name.removesuffix(suffix)
+    sources = [volume, volume.with_name(f"{stem}{projection_suffix}")]
+    destination = output.expanduser().resolve() if output is not None else volume.parent
     targets = [
         destination / (source.name.removesuffix(".ome.zarr") + ".ome.tif")
         for source in sources
@@ -441,7 +469,10 @@ def export_fused(
             typer.echo(f"Repaired OME metadata: {target}")
         return
 
-    template, provenance = load_export_metadata(fused)
+    if kind != "fused":
+        for source in sources:
+            resolve_export_image(source)
+    template, provenance = load_export_metadata(volume)
     for source, target in zip(sources, targets, strict=False):
         export_image(
             source,
@@ -568,7 +599,7 @@ def load_export_metadata(image_store: Path) -> tuple[OME, dict[str, str]]:
 
 
 def main() -> None:
-    """Run the fused OME-BigTIFF exporter CLI."""
+    """Run the processed OME-BigTIFF exporter CLI."""
     app()
 
 

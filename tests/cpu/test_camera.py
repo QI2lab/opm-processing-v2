@@ -97,8 +97,9 @@ def test_camera_transfer_dark_saturation_and_rounding(
 
 @pytest.mark.parametrize("stage_gain", (False, True))
 @pytest.mark.parametrize("strided", (False, True))
+@pytest.mark.parametrize("detector_x_offset", (0, 965, 1040, 1096, 1120, 1827))
 def test_detector_response_and_camera_transfer(
-    detector_response_sample, stage_gain, strided
+    detector_response_sample, stage_gain, strided, detector_x_offset
 ):
     """Invert known detector response and gain within the ADC rounding interval."""
     case = detector_response_sample

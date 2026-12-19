@@ -20,7 +20,7 @@ def camera_codes():
 
 @pytest.fixture
 def detector_response_sample(
-    stage_gain, strided, camera_gain_profile, linear_camera_field
+    stage_gain, strided, detector_x_offset, camera_gain_profile, linear_camera_field
 ):
     """Apply detector sensitivity and ADC conversion to prescribed detected counts."""
     coordinates = tuple(
@@ -33,7 +33,11 @@ def detector_response_sample(
     y = np.linspace(-1, 1, 65, dtype=np.float32)[:, None]
     x = np.linspace(-1, 1, 73, dtype=np.float32)[None, :]
     illumination = np.asarray(0.5 + 0.5 * np.exp(-x * x - y * y), dtype=np.float32)
-    gain = camera_gain_profile[1040:1113] if stage_gain else np.ones(73, np.float32)
+    gain = (
+        camera_gain_profile[detector_x_offset : detector_x_offset + 73]
+        if stage_gain
+        else np.ones(73, np.float32)
+    )
     measured = np.rint(photons * illumination * gain)
     offset, conversion = 100.0, 0.24 / 0.9
     raw = np.rint(measured / conversion + offset).astype(np.uint16)
@@ -41,7 +45,7 @@ def detector_response_sample(
         raw, illumination = raw[::2, ::2, :], illumination[::2, :]
         measured = measured[::2, ::2, :]
     options = {
-        "detector_x_offset": 1040,
+        "detector_x_offset": detector_x_offset,
         "detector_gain_x": camera_gain_profile if stage_gain else None,
     }
     return SimpleNamespace(
@@ -53,3 +57,13 @@ def detector_response_sample(
         conversion=conversion,
         options=options,
     )
+
+
+@pytest.fixture(scope="module")
+def camera_likelihood_sample(camera_calibration, rate):
+    """Share independent camera data and its true-rate score across hypotheses."""
+    from tests.simulation.camera import digitize
+    from tests.simulation.camera_likelihood import camera_log_likelihood
+
+    raw = digitize(np.full(20000, rate), camera_calibration, seed=31)
+    return raw, camera_log_likelihood(raw, rate, camera_calibration)

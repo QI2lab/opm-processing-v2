@@ -30,8 +30,20 @@ def roi_preview(
     from opm_processing.imageprocessing.tilefusion import TileFusion
     from opm_processing.process import process_skewed
 
-    mode, positions, registered = request.param
-    scene = roi_camera_scene(times=2, positions=positions, channels=2)
+    mode, positions, registered, *camera_roi = request.param
+    gain = None
+    if camera_roi:
+        from opm_processing.imageprocessing.camera import QI2LAB_STAGE_SCAN_GAIN_VALUES
+
+        gain = np.ones(simulation_parameters["camera_shape_yx"][-1], np.float32)
+        start = 1297 - camera_roi[0]
+        gain[start : start + 58] = QI2LAB_STAGE_SCAN_GAIN_VALUES
+    scene = roi_camera_scene(
+        times=2,
+        positions=positions,
+        channels=2,
+        detector_gain_x=None if gain is None else tuple(gain),
+    )
     pixels = scene.pixels
     if mode == "stage":
         pixels = pixels[:, :, :, ::-1].copy()
@@ -43,6 +55,8 @@ def roi_preview(
         stage_positions_zxy=((2.3, -4.6, 1.15),) * positions,
         acquired_plane_count=pixels.shape[-3],
         plane_period_s=simulation_parameters["pipeline"]["plane_period_s"],
+        camera_name="OrcaFusionBT" if camera_roi else None,
+        camera_roi_x_start=camera_roi[0] if camera_roi else None,
     )
     process_skewed(
         dataset.path,
@@ -80,6 +94,7 @@ def roi_preview(
         origin=footprints[0]["origin_zyx_um"],
         truth=scene,
         raw_origin_zyx_um=tuple(raw_origin),
+        detector_gain_x=gain,
     )
 
 
@@ -185,7 +200,15 @@ def roi_camera_scene(simulated_camera, simulation_parameters):
     from opm_processing.imageprocessing.opmpsf import camera_grid_center
 
     @lru_cache(maxsize=2)
-    def create(*, times=1, positions=1, channels=1, vary_positions=False, shape=None):
+    def create(
+        *,
+        times=1,
+        positions=1,
+        channels=1,
+        vary_positions=False,
+        shape=None,
+        detector_gain_x=None,
+    ):
         """Render the existing physical point object without a new image simulator."""
         if shape is None:
             shape = (
@@ -204,6 +227,7 @@ def roi_camera_scene(simulated_camera, simulation_parameters):
                 seed=42 + 100 * time + 10 * position + channel,
                 exposure=exposure,
                 budget=(3000, 4000),
+                detector_gain_x=detector_gain_x,
             )
             pixels[time, position, channel] = observation.raw
             exposures[time, position, channel] = exposure

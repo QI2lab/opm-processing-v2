@@ -1,5 +1,7 @@
 """Illumination correction units against known detector response."""
 
+import hashlib
+
 import numpy as np
 import pytest
 import tensorstore as ts
@@ -10,9 +12,43 @@ from opm_processing.imageprocessing.camera import (
 )
 from opm_processing.imageprocessing.flatfield import (
     _flatfield_sample_indices,
-    _separable_residual_calibration,
     estimate_illuminations,
 )
+
+
+@pytest.mark.unit
+def test_flatfield_reuse_requires_matching_detector_gain(tmp_path):
+    """Reuse durable calibrated fields only under the same detector response."""
+    from opm_processing import process
+
+    gain = np.linspace(0.7, 1.3, 8, dtype=np.float32)
+    software = (
+        process.FLATFIELD_SOFTWARE
+        + "; detector_gain_sha256="
+        + hashlib.sha256(gain.tobytes()).hexdigest()
+    )
+    field = np.ones((1, 1, 4, 8), np.float32)
+    path = tmp_path / "illumination.ome.tif"
+    process.write_flatfield(path, field, 0.115, software=software)
+    raw = ts.array(np.full((1, 1, 1, 3, 4, 8), 110, np.uint16))
+    actual = process.load_or_estimate_flatfield(
+        path,
+        raw,
+        100,
+        0.24,
+        0.115,
+        np.zeros((1, 3)),
+        detector_gain_x=gain,
+        signal_threshold=None,
+        minimum_signal_fraction=0.01,
+        signal_mask=None,
+    )
+    np.testing.assert_array_equal(actual, field)
+    assert process.read_current_flatfield(path, field.shape) is None
+    assert (
+        process.read_current_flatfield(path, field.shape, software=software + "changed")
+        is None
+    )
 
 
 @pytest.mark.unit
@@ -112,6 +148,41 @@ def test_illumination_signal_check_stops_after_32_nonempty_candidates():
     )
     assert decisions[0, unchecked_position, 0] == 1
 
+    mirror_decisions = process_module.build_illumination_signal_decisions(
+        ts.array(raw),
+        np.zeros(40, dtype=np.int64),
+        100,
+        1,
+        20,
+        0.01,
+        detector_gain_x=None,
+        per_mirror_position=True,
+    )
+    np.testing.assert_array_equal(mirror_decisions, np.ones(raw.shape[:3], np.int8))
+
+
+@pytest.mark.unit
+def test_disabled_empty_check_does_not_prescan_tiles():
+    """Observe actual TensorStore reads and require none when filtering is disabled."""
+    from opm_processing.process import build_illumination_signal_decisions
+
+    source = ts.array(np.full((1, 2, 3, 4, 5, 6), 100, np.uint16))
+    reads = []
+
+    def observe_read(domain, array, _parameters):
+        """Serve real source pixels while recording upstream storage requests."""
+        reads.append(domain)
+        array[...] = source[domain].read().result()
+
+    datastore = ts.virtual_chunked(observe_read, dtype=source.dtype, shape=source.shape)
+    assert (
+        build_illumination_signal_decisions(
+            datastore, np.zeros(2, np.int64), 100, 1, None, 0.01, detector_gain_x=None
+        )
+        is None
+    )
+    assert reads == []
+
 
 @pytest.mark.unit
 def test_processing_contract_uses_uint16_raw_float32_intermediates_and_final_cast(
@@ -178,13 +249,3 @@ def test_invalid_illumination_calibration_is_rejected(option, value):
     options = {"camera_offset": 100, "camera_conversion": 1, option: value}
     with pytest.raises(ValueError):
         estimate_illuminations(np.full((1, 1, 1, 3, 5, 7), 120, np.uint16), **options)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("level", (0, -1, np.nan))
-def test_nonpositive_or_nonfinite_fits_are_rejected(level):
-    """Prevent unusable fitted fields from entering residual calibration."""
-    with pytest.raises(ValueError, match="invalid illumination field"):
-        _separable_residual_calibration(
-            np.full((5, 7), level, np.float32), np.ones((3, 5, 7), np.float32)
-        )

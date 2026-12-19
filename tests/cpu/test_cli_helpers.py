@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import tensorstore as ts
 
-from opm_processing import export_ome_tiff
+from opm_processing import encode_projections, export_ome_tiff, export_projections
 from opm_processing.process import apply_stage_axis_flips, validate_empty_tile_options
 
 pytestmark = pytest.mark.unit
@@ -67,9 +67,14 @@ def test_empty_channel_options_preserve_physical_thresholds(threshold, fraction,
 
 @pytest.mark.parametrize("tile_shape", [(16, 16), (32, 32)])
 @pytest.mark.parametrize("dtype", [np.uint16, np.float32])
-def test_tiff_tiles_preserve_page_order_partial_edges_and_counts(tile_shape, dtype):
+def test_tiff_tiles_preserve_page_order_partial_edges_and_counts(
+    tile_shape, dtype, monkeypatch
+):
     """Read genuine TensorStore tiles without dropping padded-edge photon values."""
     source = np.arange(2 * 2 * 3 * 17 * 19, dtype=dtype).reshape(2, 2, 3, 17, 19)
+    if tile_shape == (16, 16):
+        memory = export_ome_tiff.psutil.virtual_memory()._replace(available=0)
+        monkeypatch.setattr(export_ome_tiff.psutil, "virtual_memory", lambda: memory)
     tiles = list(export_ome_tiff.image_tiles(ts.array(source), tile_shape))
     spatial = int(np.prod(np.ceil(np.asarray(source.shape[-2:]) / tile_shape)))
     assert len(tiles) == np.prod(source.shape[:3]) * spatial
@@ -199,45 +204,6 @@ def test_resume_readers_require_matching_shape_dtype_and_pyramid(
         np.testing.assert_array_equal(output.arrays[0].read().result(), case.pixels)
 
 
-@pytest.mark.parametrize("is_zero", [False, True])
-@pytest.mark.parametrize("fail_write", [False, True])
-def test_channel_checkpoint_requires_a_successful_write(
-    processing_state, tmp_path, is_zero, fail_write
-):
-    """Retain channel pixels and record completion only after the write succeeds."""
-    from opm_processing.process import write_checkpointed_roi_channel
-
-    path = tmp_path / "output.ome.zarr"
-    processing_state.initialize_run(path, configuration={}, overwrite=True)
-    target = ts.array(np.zeros((2, 3, 4), np.uint16))
-    if fail_write:
-        readonly = ts.open(target.spec(), read=True, write=False).result()
-        with pytest.raises(ValueError, match="does not support writing"):
-            write_checkpointed_roi_channel(
-                readonly,
-                0 if is_zero else 17,
-                processing_state,
-                path,
-                (0, 0, 0),
-                is_zero=is_zero,
-            )
-        assert processing_state.completed_channels(path) == set()
-    else:
-        write_checkpointed_roi_channel(
-            target,
-            0 if is_zero else 17,
-            processing_state,
-            path,
-            (0, 0, 0),
-            is_zero=is_zero,
-        )
-        np.testing.assert_array_equal(target.read().result(), 0 if is_zero else 17)
-        assert processing_state.completed_channels(path) == {(0, 0, 0)}
-        assert processing_state.zero_channels(path) == (
-            {(0, 0, 0)} if is_zero else set()
-        )
-
-
 @pytest.mark.parametrize("zero", [False, True])
 @pytest.mark.parametrize("method", ["stride", "block_mean"])
 @pytest.mark.parametrize("dtype", [np.uint16, np.float32])
@@ -306,4 +272,147 @@ def test_estimation_worker_returns_input_errors_and_closes_pipe():
         run_estimate_illuminations(invalid, 100, 0.25, None, None, None, sending)
         error = receiving.recv()
         assert isinstance(error, ValueError)
+        assert any("Flatfield worker traceback" in note for note in error.__notes__)
         assert sending.closed
+
+
+@pytest.mark.parametrize(
+    "cli_file_layout,expected",
+    [
+        (("sample_deskewed.ome.zarr",), "sample_deskewed.ome.zarr"),
+        (
+            ("sample_max_z_tissue_deskewed.ome.zarr",),
+            "sample_max_z_tissue_deskewed.ome.zarr",
+        ),
+        (("sample_decon_deskewed.ome.zarr",), "sample_decon_deskewed.ome.zarr"),
+        (
+            (
+                "sample_deskewed.ome.zarr",
+                "sample_decon_deskewed.ome.zarr",
+                "sample_max_z_decon_deskewed.ome.zarr",
+            ),
+            "sample_decon_deskewed.ome.zarr",
+        ),
+        ((), None),
+        (("sample_max_z_decon_deskewed.ome.zarr",), None),
+        (("first_decon_deskewed.ome.zarr", "second_deskewed.ome.zarr"), None),
+    ],
+    indirect=["cli_file_layout"],
+)
+def test_projection_discovery_selects_full_processed_data(cli_file_layout, expected):
+    """Choose one full store without confusing previews or distinct acquisitions."""
+    if expected is None:
+        with pytest.raises(ValueError):
+            export_projections.find_datasets(cli_file_layout)
+    else:
+        assert export_projections.find_datasets(cli_file_layout) == [
+            cli_file_layout / expected
+        ]
+        with pytest.raises(ValueError, match="acquisition root"):
+            export_projections.find_datasets(cli_file_layout / expected)
+
+
+@pytest.mark.parametrize(
+    "cli_file_layout,indices",
+    [
+        (("p0/c0/sample_t9.tiff", "p0/c0/sample_t10.tiff", "notes.txt"), (9, 10)),
+        (("sample_t1.tiff", "sample_t3.tiff"), None),
+        (("sample_t1.tiff", "sample_t01.tif"), None),
+        (("notes.txt",), None),
+    ],
+    indirect=["cli_file_layout"],
+)
+def test_video_sequences_require_unique_contiguous_timepoints(cli_file_layout, indices):
+    """Sort acquired indices numerically and reject missing or duplicate frames."""
+    if indices is None:
+        with pytest.raises(ValueError):
+            encode_projections.find_sequences(cli_file_layout)
+    else:
+        sequences = encode_projections.find_sequences(cli_file_layout)
+        assert len(sequences) == 1
+        assert [int(p.stem.rsplit("t", 1)[1]) for p in sequences[0]] == list(indices)
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        ([0, 1, 2, np.nan], (0.00002, 1.99998)),
+        ([7, 7, np.inf], (7, 8)),
+        ([np.nan, np.inf], None),
+    ],
+)
+def test_projection_contrast_uses_finite_first_exposure(values, expected):
+    """Keep fixed intensity scaling with explicit constant and invalid-input cases."""
+    if expected is None:
+        with pytest.raises(ValueError, match="no finite"):
+            export_projections.contrast_limits(np.asarray(values))
+    else:
+        np.testing.assert_allclose(
+            export_projections.contrast_limits(np.asarray(values)), expected
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"fps": 0},
+        {"fps": 121},
+        {"bitrate": 0},
+        {"gpu": -1},
+        {"codec": "invalid"},
+        {"rate_control": "invalid"},
+    ],
+)
+def test_encoder_rejects_invalid_options_before_gpu_allocation(
+    encoder_frames, tmp_path, options
+):
+    """Reject invalid playback and encoder settings without loading CUDA."""
+    with pytest.raises(ValueError):
+        encode_projections.encode_sequence(
+            encoder_frames, tmp_path / "movie.mp4", **options
+        )
+    assert not (tmp_path / "movie.mp4").exists()
+
+
+@pytest.mark.parametrize("order", [("t", "p"), ("p", "t"), ("c", "z")])
+def test_progress_groups_preserve_every_pending_volume(order):
+    """Yield each pending tile once while accounting for completed group members."""
+    from opm_processing.process import progress_tile_groups
+
+    requested = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    pending = [(0, 1), (1, 0), (1, 1)]
+    actual = list(progress_tile_groups(pending, requested, {(0, 0)}, order))
+    assert actual == [(0, (1,)), (1, (0,)), (1, (1,))]
+
+
+@pytest.mark.parametrize("export_image_input", ["collection"], indirect=True)
+@pytest.mark.parametrize(
+    "acquisition_link",
+    [
+        "override",
+        "journal",
+        "relative",
+        "moved",
+        "copied",
+        "windows-moved",
+        "external",
+        "relative-external",
+        "missing",
+        "ambiguous",
+    ],
+    indirect=True,
+)
+def test_projection_metadata_requires_an_unambiguous_source(acquisition_link):
+    """Read recorded acquisition calibration from explicit or journal-linked paths."""
+    link = acquisition_link
+    if link.kind in ("missing", "ambiguous"):
+        with pytest.raises(ValueError, match="one processing sidecar"):
+            export_projections.acquisition_for(link.processed)
+    else:
+        metadata = export_projections.acquisition_for(
+            link.processed, link.source if link.kind == "override" else None
+        )
+        assert metadata.path == link.source.resolve()
+        assert metadata.shape == (1, 1, 1, 3, 4, 5)
+        assert metadata.camera_offset == 100
+        assert metadata.camera_conversion == 0.25

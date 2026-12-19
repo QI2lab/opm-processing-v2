@@ -1,0 +1,227 @@
+removed_in,date,file,helper,line,current_same_name_candidates,original_checks,old_source
+b1b266926a509fa7bff5dbc4c047b84a0c36fb07,2026-09-09,tests/tes_ds.py,create_fused_tensorstore,6,,,https://github.com/QI2lab/opm-processing-v2/blob/a913aa66c7ac37881463dd0a7c831fb88333cf9a/tests/tes_ds.py#L6
+b1b266926a509fa7bff5dbc4c047b84a0c36fb07,2026-09-09,tests/tes_ds.py,downsample_shards,52,,,https://github.com/QI2lab/opm-processing-v2/blob/a913aa66c7ac37881463dd0a7c831fb88333cf9a/tests/tes_ds.py#L52
+b1b266926a509fa7bff5dbc4c047b84a0c36fb07,2026-09-09,tests/test_darksection.py,main,7,,,https://github.com/QI2lab/opm-processing-v2/blob/a913aa66c7ac37881463dd0a7c831fb88333cf9a/tests/test_darksection.py#L7
+0cf28bcb13a17cece56ba52e843923bf1b93ade8,2026-09-12,tests/test_opm_v2_tiled_reconstruction.py,_tile_overlap_mask,220,,,https://github.com/QI2lab/opm-processing-v2/blob/b1b266926a509fa7bff5dbc4c047b84a0c36fb07/tests/test_opm_v2_tiled_reconstruction.py#L220
+0cf28bcb13a17cece56ba52e843923bf1b93ade8,2026-09-12,tests/testing_utils.py,scale_invariant_rmse,54,,,https://github.com/QI2lab/opm-processing-v2/blob/b1b266926a509fa7bff5dbc4c047b84a0c36fb07/tests/testing_utils.py#L54
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,cupy_gpu,31,tests/gpu/conftest.py:7,"np.testing.assert_array_equal(
+            cp.asnumpy(probe),
+            np.arange(32, dtype=np.float32) ** 2 + 3,
+        )",https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L31
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,_tiled_acquisition_config,154,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L154
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,_opm_v2_frame_metadata,207,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L207
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,_write_opm_v2_zarr,283,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L283
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,opm_v2_projection_zarr,370,tests/fixtures/acquisition.py:86,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L370
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,opm_v2_skewed_zarr,461,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L461
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,_create_opm_v2_tiled_ground_truth_zarr,569,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L569
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,opm_v2_tiled_ground_truth_zarr,814,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L814
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,opm_v2_spatial_tiling_ground_truth_zarr,857,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L857
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/conftest.py,roi_run,883,tests/fixtures/roi.py:105,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/conftest.py#L883
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_acquisition_metadata.py,current_opm_v2_stage_scan,83,tests/fixtures/acquisition.py:273,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_acquisition_metadata.py#L83
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_acquisition_metadata.py,current_single_position_mirror_timelapse,169,tests/fixtures/acquisition.py:320,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_acquisition_metadata.py#L169
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opm_simulation.py,physical_sphere,61,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opm_simulation.py#L61
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_psf_sampling_experiment.py,fine_optical_images,40,tests/fixtures/optics.py:515,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_psf_sampling_experiment.py#L40
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_roi.py,_record_registration,30,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_roi.py#L30
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ImmediateFuture.result,29,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L29
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ArrayView.__init__,36,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L36
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ArrayView.write,40,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L40
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ArrayStore.__init__,49,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L49
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ArrayStore.__getitem__,52,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L52
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadResult.__init__,59,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L59
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadResult.result,62,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L62
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadView.__init__,70,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L70
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadView.read,73,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L73
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadArray.__init__,81,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L81
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_tilefusion.py,_ReadArray.__getitem__,86,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_tilefusion.py#L86
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opm_v2_tiled_reconstruction.py,ReconstructionTestConfig.processing_options,43,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opm_v2_tiled_reconstruction.py#L43
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opm_v2_tiled_reconstruction.py,ReconstructionTestConfig.fusion_options,63,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opm_v2_tiled_reconstruction.py#L63
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opm_v2_tiled_reconstruction.py,reconstruction_config,89,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opm_v2_tiled_reconstruction.py#L89
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_rlgc_undersampled.py,_physical_coordinates,30,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_rlgc_undersampled.py#L30
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_rlgc_undersampled.py,optical_psf,46,tests/fixtures/optics.py:336,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_rlgc_undersampled.py#L46
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_rlgc_undersampled.py,_optical_psf,52,,assert cropped.sum() >= 0.9985,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_rlgc_undersampled.py#L52
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_rlgc_undersampled.py,specimen,81,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_rlgc_undersampled.py#L81
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_rlgc_undersampled.py,_make_specimen,86,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_rlgc_undersampled.py#L86
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/physics_point_sources.py,optical_field,11,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/physics_point_sources.py#L11
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/physics_point_sources.py,sample_point_source,35,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/physics_point_sources.py#L35
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/physics_point_sources.py,point_moments,76,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/physics_point_sources.py#L76
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_gpu_processing.py,_direct_circular_convolution,23,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_gpu_processing.py#L23
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_gpu_processing.py,_ssim_nearest_reference,49,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_gpu_processing.py#L49
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_live_processing.py,_manifest_document,44,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_live_processing.py#L44
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_live_processing.py,_write_manifest,86,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_live_processing.py#L86
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opmtools.py,chunked_deskew_config,44,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opmtools.py#L44
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opmtools.py,chunked_deskew_sample,61,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opmtools.py#L61
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_opmtools.py,_chunked_deskew,129,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_opmtools.py#L129
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/test_process_roi_input.py,_processed_directory,14,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/test_process_roi_input.py#L14
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/undersampled_test_support.py,mock_acquisition,14,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/undersampled_test_support.py#L14
+049c19c5eb14e13a5d416de08f89e598b42b9918,2026-10-09,tests/undersampled_test_support.py,mock_processing_store,42,,,https://github.com/QI2lab/opm-processing-v2/blob/b999cfdc7ea3d781c8f4e6eae45c4c8695baf0cd/tests/undersampled_test_support.py#L42
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/cpu/test_process_roi_input.py,_processed_directory,14,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/cpu/test_process_roi_input.py#L14
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/camera.py,camera_optical_sample,19,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/camera.py#L19
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/hardware.py,experiment,51,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/hardware.py#L51
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/illumination.py,depth_illumination,10,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/illumination.py#L10
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/illumination.py,tiled_illumination,33,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/illumination.py#L33
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,planar_camera_acquisition,44,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L44
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,sparse_optical_volume,91,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L91
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,physical_volume,111,,assert cropped.sum() >= 0.9985,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L111
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,optical_psf,146,tests/fixtures/optics.py:336,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L146
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,compact_optical_psf,152,,assert cropped.sum() >= 0.9985,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L152
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,specimen,195,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L195
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/optics.py,physical_sphere,201,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/optics.py#L201
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/storage.py,memory_store,12,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/storage.py#L12
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tensorstore.py,completed_operation,13,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tensorstore.py#L13
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tensorstore.py,tensorstore_dataset,35,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tensorstore.py#L35
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tensorstore.py,mock_tensorstore_datasets,119,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tensorstore.py#L119
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,tiled_acquisition_config,95,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L95
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,create_opm_v2_tiled_ground_truth_zarr,146,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L146
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,opm_v2_tiled_ground_truth_zarr,390,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L390
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,opm_v2_spatial_tiling_ground_truth_zarr,433,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L433
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,ReconstructionTestConfig.fusion_options,500,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L500
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/fixtures/tiling.py,reconstruction_config,521,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/fixtures/tiling.py#L521
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_gpu_processing.py,_direct_circular_convolution,20,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_gpu_processing.py#L20
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_measure_correlation,26,,assert measurement.sample_count > config.minimum_correlation_samples,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L26
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_measure_shell_width,43,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L43
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_align_fused_to_ground_truth,58,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L58
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_tile_observation_mask,111,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L111
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_tile_observation_coverage,130,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L130
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_assert_fused_overlap_matches_ground_truth,147,,"assert fusion.offset_um is not None
+assert overlap_correlation > config.minimum_overlap_correlation, {
+        ""overlap_correlation"": overlap_correlation,
+        ""pairwise_metrics"": fusion.pairwise_metrics,
+        ""global_offsets"": fusion.global_offsets,
+    }",https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L147
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_opm_v2_tiled_reconstruction.py,_assert_tiled_reconstruction,185,,"assert deskewed_collection.shape[:3] == (
+        1,
+        len(fixture.tile_offsets_zyx_px),
+        1,
+    )
+assert deconvolved_collection.shape == deskewed_collection.shape
+assert min(deconvolved_scores) > config.minimum_tile_correlation
+assert min(deskewed_scores) > config.minimum_deskewed_correlation
+assert len(truth_line_widths) >= config.minimum_line_width_samples
+assert deconvolved_width < deskewed_width
+assert abs(deconvolved_width - truth_width) < abs(deskewed_width - truth_width)
+assert connected == set(range(len(fixture.tile_offsets_zyx_px))), {
+        ""connected_tiles"": connected,
+        ""pairwise_metrics"": fusion.pairwise_metrics,
+    }
+assert fused_correlation > config.minimum_fused_correlation, {
+        ""fused_correlation"": fused_correlation,
+        ""deskewed_correlations"": deskewed_scores,
+        ""deconvolved_correlations"": deconvolved_scores,
+        ""pairwise_metrics"": fusion.pairwise_metrics,
+        ""global_offsets"": fusion.global_offsets,
+        ""offset_um"": fusion.offset_um,
+        ""overlap_correlation"": overlap_correlation,
+    }
+assert len(fused_line_widths) >= config.minimum_line_width_samples
+assert abs(fused_width - deconvolved_width) <= 1.0
+np.testing.assert_allclose(
+        deconvolved_collection.stage_positions_zxy,
+        fixture.recorded_stage_positions_zxy,
+    )
+_assert_fused_overlap_matches_ground_truth(
+        fixture,
+        config,
+        fusion,
+    )
+np.testing.assert_allclose(
+            np.asarray(fusion.global_offsets)[:, 2],
+            expected_x_corrections,
+            atol=0.5,
+        )",https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_opm_v2_tiled_reconstruction.py#L185
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_rlgc_undersampled.py,_blur,36,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_rlgc_undersampled.py#L36
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_rlgc_undersampled.py,_interpolate_scan,41,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_rlgc_undersampled.py#L41
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/gpu/test_rlgc_undersampled.py,_nrmse,50,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/gpu/test_rlgc_undersampled.py#L50
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/deskew.py,constant_deskew,6,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/deskew.py#L6
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/metrics.py,masked_correlation,18,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/metrics.py#L18
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/metrics.py,shell_line_width_x,40,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/metrics.py#L40
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,optical_field,13,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L13
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,sample_point_source,37,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L37
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,point_moments,78,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L78
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,skewed_coordinates,112,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L112
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,fluorescent_specimen,143,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L143
+3c60e82f2edce3b1750674dee5a345220f441000,2026-10-22,tests/reference/point_sources.py,two_point_profile,191,,,https://github.com/QI2lab/opm-processing-v2/blob/29608b449f5999f7ef69aec8e12e33bcf1e3f54e/tests/reference/point_sources.py#L191
+f03d219ece63d6ae9514761584642c7a1236c32d,2026-10-29,tests/fixtures/acquisition.py,write_opm_v2_zarr,109,,,https://github.com/QI2lab/opm-processing-v2/blob/428124cde4e57dc48df226667a7662a35652828d/tests/fixtures/acquisition.py#L109
+f03d219ece63d6ae9514761584642c7a1236c32d,2026-10-29,tests/fixtures/roi.py,roi_psf,106,,,https://github.com/QI2lab/opm-processing-v2/blob/428124cde4e57dc48df226667a7662a35652828d/tests/fixtures/roi.py#L106
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/conftest.py,pytest_runtest_makereport,26,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/conftest.py#L26
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/cpu/conftest.py,cpu_registration_backend,16,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/cpu/conftest.py#L16
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,laboratory,47,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L47
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,project,71,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L71
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,generate_case,79,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L79
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,simulate,197,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L197
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,load,282,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L282
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,condition,288,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L288
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,line_figure,295,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L295
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,image_panel,406,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L406
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,physical_extent,492,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L492
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,sphere_figure,500,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L500
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,star_figure,564,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L564
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,save,628,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L628
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,points_figure,637,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L637
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/deconvolution_figures.py,main,698,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/deconvolution_figures.py#L698
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/acquisition.py,write_synthetic_acquisition_zarr,109,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/acquisition.py#L109
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/acquisition.py,acquisition_psf_cache,612,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/acquisition.py#L612
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/camera.py,camera_exposure,16,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/camera.py#L16
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/camera.py,photon_splitter,48,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/camera.py#L48
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/camera.py,camera_likelihood_sample,95,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/camera.py#L95
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/cli.py,cli_file_layout,13,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/cli.py#L13
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/cli.py,encoder_frames,33,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/cli.py#L33
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/cli.py,acquisition_link,79,,"assert source.resolve().is_relative_to(tmp_path.resolve())
+assert historical.is_relative_to(tmp_path.resolve())",https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/cli.py#L79
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/cli.py,cli_export_options,175,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/cli.py#L175
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/fusion.py,fusion_operator,16,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/fusion.py#L16
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/fusion.py,registration_cache,133,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/fusion.py#L133
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/hardware.py,cupy_gpu,12,tests/gpu/conftest.py:7,"np.testing.assert_array_equal(
+            cp.asnumpy(probe),
+            np.arange(32, dtype=np.float32) ** 2 + 3,
+        )",https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/hardware.py#L12
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/hardware.py,reconstruct,54,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/hardware.py#L54
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/hardware.py,nvenc_gpu,83,,"assert capabilities[""width_min""] > 0 and capabilities[""height_min""] > 0",https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/hardware.py#L83
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/optics.py,optical_setup,132,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/optics.py#L132
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/optics.py,rayleigh_pair,150,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/optics.py#L150
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/optics.py,planar_point_model,220,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/optics.py#L220
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/optics.py,point_profile_case,432,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/optics.py#L432
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/optics.py,production_psf_grid,477,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/optics.py#L477
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/pipeline.py,integration_pipeline_records,21,,"assert sources, ""Integration never finalized a real opm-v2 acquisition""
+assert locations & processed_sources, (
+            f""Integration bypassed actual processing for {source}""
+        )
+assert completed, f""Integration never completed a final datastore from {source}""
+assert locations & generated_optics_sources, (
+                            ""Integration bypassed production PSF generation""
+                        )
+assert pixels.size and np.isfinite(pixels).all()",https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/pipeline.py#L21
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/state.py,stored_file_bytes,54,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/state.py#L54
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/storage.py,ptv_manifest,127,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/storage.py#L127
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/storage.py,ptv_collection,149,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/storage.py#L149
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/fixtures/storage.py,registered_projection_case,193,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/fixtures/storage.py#L193
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/pipeline.py,assert_fused_ngff,211,tests/gpu/test_processing_pipeline.py:153,"assert reopened.metadata.zarr_format == 3
+assert reopened.attrs[""ome""][""version""] == ""0.5""
+assert isinstance(image, v05.Image)
+assert [axis.name for axis in multiscale.axes] == list(""tczyx"")
+assert [axis.unit for axis in multiscale.axes[-3:]] == [""micrometer""] * 3
+assert [dataset.path for dataset in multiscale.datasets] == [
+        str(i) for i in range(len(factors))
+    ]
+assert isinstance(store, ts.TensorStore)
+assert specification[""driver""] == ""zarr3""
+assert specification[""kvstore""][""driver""] == ""file""
+assert base.shape[:2] == (case.collection.shape[0], case.collection.shape[2])
+assert base.dtype == np.float32
+assert np.isfinite(base).all() and base.max() > 0
+np.testing.assert_allclose(
+            dataset.scale_transform.scale[-3:],
+            factor * np.asarray(case.collection.voxel_size_um),
+        )
+np.testing.assert_allclose(
+            dataset.translation_transform.translation[-3:], fusion.offset_um
+        )
+np.testing.assert_array_equal(
+            reopened[dataset.path].to_tensorstore().read().result(),
+            base[:, :, ::factor, ::factor, ::factor],
+        )",https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/pipeline.py#L211
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/forward_model.py,sensor_integral,210,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/forward_model.py#L210
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/metrics.py,camera_score_difference,47,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/metrics.py#L47
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/metrics.py,predictive_deviance,84,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/metrics.py#L84
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/metrics.py,first_minimum,132,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/metrics.py#L132
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/metrics.py,airy_rayleigh,166,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/metrics.py#L166
+43493e44f3b1fddbcbf78caf3f9ac2578dc68b48,2026-11-11,tests/simulation/metrics.py,two_point_profile,188,,,https://github.com/QI2lab/opm-processing-v2/blob/7e4c119dcfb3f34d9d208058b5020b596c8bd920/tests/simulation/metrics.py#L188

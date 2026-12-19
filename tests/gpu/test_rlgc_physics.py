@@ -10,6 +10,7 @@ from itertools import pairwise
 
 import numpy as np
 import pytest
+from scipy.interpolate import interp1d
 from scipy.signal import fftconvolve
 from scipy.special import kl_div
 
@@ -17,32 +18,6 @@ from opm_processing.imageprocessing.camera import camera_correct
 from tests.simulation.camera import digitize
 
 pytestmark = pytest.mark.unit
-
-
-def test_scan_chunk_planner_accounts_for_all_channels_and_reuses_crop(
-    cupy_gpu, monkeypatch
-):
-    """Plan from all optical supports once, without allocating a camera volume."""
-    solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
-    shape = (10000, 256, 1900)
-    psfs = ((3, 15, 9), (45, 3, 21))
-    padding = solver._axis_linear_fft_padding
-    calls = []
-
-    def observe_padding(length, support, **kwargs):
-        """Record optical support while executing the actual padding calculation."""
-        calls.append((length, support))
-        return padding(length, support, **kwargs)
-
-    monkeypatch.setattr(solver, "_axis_linear_fft_padding", observe_padding)
-    state = solver.RlgcChunkState()
-    first = state.determine_once(shape, psfs)
-    assert 1 <= first < shape[0]
-    assert calls[:2] == [(256, 15), (1900, 21)]
-    assert {support for _, support in calls[2:]} == {45}
-    count = len(calls)
-    assert state.determine_once(shape, psfs) == first
-    assert len(calls) == count
 
 
 @pytest.mark.parametrize(
@@ -406,6 +381,221 @@ def test_optical_forward_adjoint_matches_scipy(
     )
 
 
+@pytest.mark.parametrize("factor", [1, 3, 4])
+@pytest.mark.parametrize("nonuniform", [False])
+def test_sparse_rl_matches_independent_cpu_updates(
+    cupy_gpu, discrete_optical_case, factor, nonuniform
+):
+    """Retain the original three-update CPU parity bound with explicit initialization."""
+    from opm_processing.imageprocessing.rlgc import rlgc
+
+    measured, psf = discrete_optical_case.measured, discrete_optical_case.psf
+    shape = ((measured.shape[0] - 1) * factor + 1, *measured.shape[1:])
+    mask = np.zeros(shape)
+    mask[::factor] = 1
+    adjoint_psf = psf[::-1, ::-1, ::-1]
+    sensitivity = fftconvolve(mask, adjoint_psf, mode="same")
+    scattered = np.zeros(shape)
+    scattered[::factor] = measured
+    initial = fftconvolve(scattered, adjoint_psf, mode="same") / sensitivity
+    expected = initial.copy()
+    for _ in range(3):
+        ratio = np.zeros(shape)
+        ratio[::factor] = measured / fftconvolve(expected, psf, mode="same")[::factor]
+        expected *= fftconvolve(ratio, adjoint_psf, mode="same") / sensitivity
+    actual = rlgc(
+        measured,
+        psf,
+        scan_upsample_factor=factor,
+        boundary="zero",
+        gradient_consensus=False,
+        max_iterations=3,
+        max_delta=0,
+        initial_estimate=initial.astype(np.float32),
+    )
+    np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
+
+
+@pytest.mark.parametrize("factor", [1, 3], ids=["native", "sparse3"])
+def test_physical_specimens_reconstruct_independent_camera_data(
+    cupy_gpu,
+    physical_camera_sample,
+    factor,
+):
+    """Reconstruct every historical specimen/dose/profile using its proper camera model."""
+    from opm_processing.imageprocessing.rlgc import rlgc
+    from tests.simulation.camera_likelihood import camera_log_likelihood
+    from tests.simulation.forward_model import camera_psf
+
+    case = physical_camera_sample
+    observation = case.observation
+    camera = observation.microscope.camera
+    expected = observation.expectation
+    kernel, _ = camera_psf(observation.microscope)
+    measured = camera_correct(
+        observation.raw[::factor], camera.offset_adu, camera.electrons_per_adu
+    )
+    np.maximum(measured, 0, out=measured)
+    recovered = rlgc(
+        measured,
+        kernel,
+        read_noise=camera.read_noise_e,
+        scan_upsample_factor=factor,
+        boundary="zero",
+    )
+    assert recovered.shape == expected.shape
+    assert np.isfinite(recovered).all() and recovered.min() >= 0
+    positions = np.arange(measured.shape[0]) * factor
+    baseline = interp1d(positions, measured, axis=0)(np.arange(expected.shape[0]))
+    predicted, blurred = (
+        np.maximum(fftconvolve(volume, kernel, mode="same"), 0)
+        for volume in (recovered, baseline)
+    )
+    source_error = kl_div(expected[case.source], predicted[case.source]).sum()
+    baseline_error = kl_div(expected[case.source], blurred[case.source]).sum()
+    assert np.isfinite([source_error, baseline_error]).all()
+    assert source_error < baseline_error
+    # Fixed truth-defined source apertures, bounded independently of reconstruction.
+    source = np.flatnonzero(case.source)
+    indices = source[
+        np.linspace(0, source.size - 1, min(source.size, 20000), dtype=int)
+    ]
+    held_out = digitize(expected.ravel()[indices], camera, seed=case.seed + 1)
+    score = camera_log_likelihood(
+        held_out, predicted.ravel()[indices], camera
+    ) - camera_log_likelihood(held_out, blurred.ravel()[indices], camera)
+    assert score.sum() > 0
+
+
+def test_generated_psf_camera_reconstruction(
+    cupy_gpu,
+    production_point_acquisition,
+    camera_calibration,
+):
+    """Restore acquired and independent held-out camera likelihood comparisons."""
+    from opm_processing.imageprocessing.camera import camera_correct
+    from opm_processing.imageprocessing.rlgc import rlgc
+    from tests.simulation.camera import digitize
+    from tests.simulation.camera_likelihood import camera_log_likelihood
+
+    case = production_point_acquisition
+    expected, kernel = case.expectations[-1], case.kernels[3]
+    raw = digitize(expected, camera_calibration, seed=42)
+    calibrated = camera_correct(
+        raw, camera_calibration.offset_adu, camera_calibration.electrons_per_adu
+    )
+    recovered = rlgc(
+        calibrated,
+        kernel,
+        read_noise=camera_calibration.read_noise_e,
+        boundary="zero",
+        rng_seed=42,
+    )
+    assert np.isfinite(recovered).all() and recovered.min() >= 0
+    prediction, baseline = (
+        np.maximum(fftconvolve(volume, kernel, mode="same"), 0)
+        for volume in (recovered, calibrated)
+    )
+    assert kl_div(expected, prediction).sum() < kl_div(expected, baseline).sum()
+    held_out = digitize(expected, camera_calibration, seed=43)
+    difference = camera_log_likelihood(
+        held_out, prediction, camera_calibration
+    ) - camera_log_likelihood(held_out, baseline, camera_calibration)
+    assert difference.sum() > 0
+
+
+@pytest.mark.parametrize("factor", [1, 3, 4], ids=["native", "sparse3", "sparse4"])
+@pytest.mark.parametrize(
+    "camera_mode", [False, True], ids=["photon_counts", "camera_adc"]
+)
+def test_native_gc_directional_rayleigh_pair(
+    cupy_gpu,
+    rayleigh_pair,
+    camera_calibration,
+    factor,
+    camera_mode,
+):
+    """Retain first-minimum source spacing and native physical peak-position bounds."""
+    from scipy.ndimage import map_coordinates
+    from scipy.signal import find_peaks
+
+    from opm_processing.imageprocessing.camera import camera_correct
+    from opm_processing.imageprocessing.rlgc import rlgc
+    from tests.simulation.camera import digitize
+
+    case = rayleigh_pair
+    expectation = case.expectation
+    if camera_mode:
+        expectation = expectation * (3000 / expectation.max())
+        raw = digitize(expectation, camera_calibration, seed=31)
+        calibrated = camera_correct(
+            raw, camera_calibration.offset_adu, camera_calibration.electrons_per_adu
+        )
+    else:
+        calibrated = np.random.default_rng(31).poisson(expectation).astype(np.float32)
+    acquired = calibrated[::factor]
+    recovered = rlgc(
+        acquired,
+        case.psf,
+        scan_upsample_factor=factor,
+        boundary="zero",
+        read_noise=camera_calibration.read_noise_e if camera_mode else 0,
+    )
+    assert recovered.shape == expectation.shape
+    assert np.isfinite(recovered).all() and recovered.min() >= 0
+    positions = np.arange(acquired.shape[0]) * factor
+    baseline = interp1d(positions, acquired, axis=0)(np.arange(positions[-1] + 1))
+    predicted, blurred = (
+        np.maximum(fftconvolve(volume, case.psf, mode="same"), 0)
+        for volume in (recovered, baseline)
+    )
+    assert kl_div(expectation, predicted).sum() < kl_div(expectation, blurred).sum()
+    if factor == 1:
+        positions = np.linspace(-2, 2, int(np.ceil(16 * max(abs(case.offset)))) + 1)
+        distance = positions * case.separation / 2
+        center = (np.array(expectation.shape) - 1) / 2
+        coordinates = center[:, None] + case.offset[:, None] * positions
+        profile = map_coordinates(
+            recovered, coordinates, order=1, mode="constant", cval=0
+        )
+        peaks, _ = find_peaks(profile)
+        for expected in (-case.separation / 2, case.separation / 2):
+            candidates = peaks[abs(distance[peaks] - expected) < case.separation / 4]
+            assert candidates.size, (case.axis, camera_mode)
+            actual = distance[candidates[np.argmax(profile[candidates])]]
+            np.testing.assert_allclose(
+                actual,
+                expected,
+                rtol=0,
+                atol=case.separation / (2 * max(abs(case.offset))),
+            )
+
+
+@pytest.mark.parametrize("factor", [None, 3], ids=["native", "sparse3"])
+@pytest.mark.parametrize("nonuniform", [True])
+def test_fft_tiling_preserves_rlgc_updates(
+    cupy_gpu, discrete_optical_case, factor, nonuniform
+):
+    """Retain the old full/tiled bound when only convolution layout changes."""
+    from opm_processing.imageprocessing.rlgc import _rlgc_once
+
+    case = discrete_optical_case
+    options = {
+        "storage": "host",
+        "detector_response": case.response,
+        "scan_upsample_factor": factor or 1,
+        "boundary": "reflect" if factor is None else "zero",
+        "max_iterations": 3,
+        "use_kl": False,
+        "limit": 0,
+        "max_delta": 0,
+        "rng_seed": 42,
+    }
+    full = _rlgc_once(case.measured, case.psf, crop_scan=None, **options)
+    tiled = _rlgc_once(case.measured, case.psf, crop_scan=5, **options)
+    np.testing.assert_allclose(tiled, full, rtol=2e-4, atol=2e-3)
+
+
 @pytest.mark.parametrize("factor", (1, 3), ids=("native", "sparse3"))
 @pytest.mark.parametrize(
     "noisy_extended_scene,crop_scan",
@@ -504,9 +694,12 @@ def test_tiled_gc_recovers_noisy_extended_objects_without_rl_noise(
     boundaries = {stop for _, stop in retained if stop < source.shape[0]}
     if crop_scan is not None:
         ((crop, overlap, count),) = slicers
+        assert iterations == max(record["first_kl_stop"] for record in chunks)
         assert count >= 3 and 3 <= len(chunks) <= count
         assert crop[0] < observed.shape[0]
-        assert crop[1:] == observed.shape[1:] and overlap[0] > 0
+        # Ryomen plans scan coordinates on a 1x1 proxy; the solver still
+        # receives full camera YX, checked against its actual observations below.
+        assert crop[1:] == (1, 1) and overlap[0] > 0
         assert retained[0][0] == 0 and retained[-1][1] == source.shape[0]
         assert all(left[1] == right[0] for left, right in pairwise(retained))
         assert sum(source[b - 1].any() and source[b].any() for b in boundaries) >= 2
@@ -528,8 +721,13 @@ def test_tiled_gc_recovers_noisy_extended_objects_without_rl_noise(
                     (crop[0], *observed.shape[1:]), psf.shape
                 )
                 assert object_scan <= crop[0] + sum(pads[0])
+                assert record["observed_shape"][1:] == tuple(
+                    size + sum(pad)
+                    for size, pad in zip(observed.shape[1:], pads[1:], strict=True)
+                )
             else:
                 assert record["observed_shape"][0] <= crop[0] + 1
+                assert record["observed_shape"][1:] == observed.shape[1:]
                 assert object_scan <= crop[0] * factor + 1
             assert record["object_shape"][1:] == record["observed_shape"][1:]
     # Nearest acquired samples on either side, including every refined-grid

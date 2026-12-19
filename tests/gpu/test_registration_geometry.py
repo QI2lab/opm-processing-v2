@@ -16,6 +16,53 @@ from opm_processing.imageprocessing.tilefusion import (
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cupy_gpu")]
 
 
+@pytest.mark.parametrize("overlap", [6, 14])
+def test_roi_depth_pair_uses_actual_z_sampling_for_neighbor_filter(
+    tile_fusion, aperiodic_registration_object, overlap
+):
+    """A closer cropped origin must not hide a full-window depth overlap."""
+    starts = (0, 2, 32 - overlap)
+    field = aperiodic_registration_object((64, 64, 64), seed=841).astype(np.float32)
+    fusion = tile_fusion(
+        [field[None, start : start + 32] for start in starts],
+        [(start, 0, 0) for start in starts],
+        downsample_factors=(3, 2, 2),
+        ssim_window=7,
+        max_registration_shift_zyx=(4, 8, 8),
+    )
+    fusion.refine_tile_positions_with_cross_correlation()
+    if overlap < fusion.ssim_window:
+        assert (0, 2) not in fusion._registration_pair_sampling
+    else:
+        assert fusion._registration_pair_sampling[0, 2] == (1, 2, 2)
+        assert fusion.pairwise_metrics[0, 2][:3] == (0, 0, 0)
+        assert fusion.pairwise_metrics[0, 2][3] >= fusion.threshold
+
+
+def test_registration_fits_bounded_gpu_workspace(
+    cupy_gpu, aperiodic_registration_object
+):
+    """Retain the 512-MiB limit through the public upstream registration path."""
+    field = aperiodic_registration_object((24, 384, 128), seed=822).astype(np.float32)
+    pool = cupy_gpu.get_default_memory_pool()
+    plans = cupy_gpu.fft.config.get_plan_cache()
+    plans.clear()
+    pool.free_all_blocks()
+    previous_limit = pool.get_limit()
+    pool.set_limit(size=min(previous_limit or 512 * 2**20, 512 * 2**20))
+    try:
+        measured, score = TileFusion.register_and_score(
+            field, field.copy(), win_size=7, max_shift=(3, 9, 7)
+        )
+        np.testing.assert_allclose(measured, (0, 0, 0), atol=1e-6, rtol=0)
+        assert score == pytest.approx(1, abs=1e-6)
+        assert pool.total_bytes() <= 512 * 2**20
+    finally:
+        plans.clear()
+        pool.free_all_blocks()
+        pool.set_limit(size=previous_limit)
+
+
 @pytest.mark.parametrize("shape", [(17, 19), (7, 17, 19)])
 @pytest.mark.parametrize(
     ("blank_side", "level"),

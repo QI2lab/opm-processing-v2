@@ -73,7 +73,9 @@ def independent_photon_scene_factory(microscope_parameters, simulation_parameter
     from tests.simulation.scenes import prepare_scene
 
     @lru_cache(maxsize=2)
-    def build(kind="points", *, large=False, integration_scan_planes=None):
+    def build(
+        kind="points", *, large=False, integration_scan_planes=None, spacing=None
+    ):
         """Reuse physical scenes on the shared calibrated fine grid."""
         specimen = simulation_parameters["specimens"][kind]
         if large and kind == "line-pairs":
@@ -112,7 +114,9 @@ def independent_photon_scene_factory(microscope_parameters, simulation_parameter
             }
         return prepare_scene(
             kind,
-            microscope_parameters,
+            microscope_parameters
+            if spacing is None
+            else replace(microscope_parameters, fine_spacing_um=spacing),
             parameters=specimen,
         )
 
@@ -185,6 +189,7 @@ def simulated_camera(simulation_parameters, optical_camera_data):
         exposure=1.0,
         seed=42,
         budget=None,
+        detector_gain_x=None,
     ):
         """Digitize the shared optical means with the requested detector seed."""
         if not np.isfinite(exposure) or exposure < 0:
@@ -213,6 +218,7 @@ def simulated_camera(simulation_parameters, optical_camera_data):
                 exposure=exposure,
                 seed=seed,
                 budget=budget,
+                detector_gain_x=detector_gain_x,
             )
             return CameraObservation(
                 ground_truth=native.ground_truth,
@@ -236,6 +242,8 @@ def simulated_camera(simulation_parameters, optical_camera_data):
         )
         if exposure != 1:
             expectation = freeze_metadata(expectation * exposure)
+        if detector_gain_x is not None:
+            expectation = freeze_metadata(expectation * np.asarray(detector_gain_x))
         raw = digitize(expectation, microscope.camera, seed=seed)
         return CameraObservation(
             ground_truth=scene,
@@ -690,12 +698,12 @@ def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
     )
 
     @lru_cache(maxsize=2)
-    def create(kind, shape, integration):
+    def create(kind, shape, integration, *, large=True):
         """Sample the original object and its finite optical support once."""
         microscope = microscope_parameters
         scene = independent_photon_scene_factory(
             kind,
-            large=True,
+            large=large,
             integration_scan_planes=shape[0] if integration else None,
         )
         sensor_axes = centered_sensor_axes(
@@ -753,6 +761,50 @@ def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
     return create
 
 
+@pytest.fixture(
+    scope="session",
+    params=[
+        pytest.param((kind, profile, budget), id=f"{kind}-{profile}-dose{budget}")
+        for kind in ("points", "line-pairs", "sphere", "siemens-star")
+        for profile in ("uniform", "edge-taper")
+        for budget in range(3)
+    ],
+)
+def physical_camera_sample(
+    request,
+    simulation_parameters,
+    independent_photon_scene_factory,
+    simulated_camera,
+    noisy_scene_masks,
+):
+    """Share the historical four-specimen, illumination and photon-dose matrix."""
+    from tests.simulation.scenes import acquisition_shape
+
+    kind, profile, budget_index = request.param
+    scene = independent_photon_scene_factory(kind)
+    shape = acquisition_shape(scene, include_psf=True)
+    budget = tuple(simulation_parameters["photon_budgets"][budget_index])
+    seed = simulation_parameters["camera_seed"]
+    observation = simulated_camera(
+        shape,
+        kind=kind,
+        illumination_profile=profile,
+        conversion=scene.microscope.camera.electrons_per_adu,
+        budget=budget,
+        seed=seed,
+    )
+    source, dark = noisy_scene_masks(kind, shape, False, large=False)
+    assert source.any() and dark.any()
+    return SimpleNamespace(
+        observation=observation,
+        source=source,
+        dark=dark,
+        profile=profile,
+        budget=budget,
+        seed=seed,
+    )
+
+
 @pytest.fixture(scope="session")
 def noisy_extended_scene(
     request,
@@ -789,3 +841,284 @@ def noisy_extended_scene(
     for array in (expectation, raw):
         array.setflags(write=False)
     return microscope, expectation, raw, source, dark
+
+
+@pytest.fixture(scope="session")
+def planar_point_model():
+    """Return two known emitters and the normalized central YX PSF used to blur them.
+
+    Returns
+    -------
+    tuple
+        Float32 YX truth, normalized YX PSF and asymmetric SYX PSF whose central
+        plane defines native 2D reconstruction. Other planes must not contribute.
+    """
+    y, x = np.mgrid[-3:4, -3:4]
+    central = np.exp(-(y**2 + x**2) / 8).astype(np.float32)
+    central /= central.sum()
+    psf = np.stack((np.ones_like(central), central * 7, np.ones_like(central) * 100))
+    truth = np.zeros((41, 43), np.float32)
+    truth[12, 13] = 2000
+    truth[28, 30] = 3000
+    return truth, central, psf
+
+
+@pytest.fixture(scope="session")
+def reconstruction_psf(acquisition_metadata):
+    """Cache production optical kernels with the original bounded tail crop."""
+    from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
+    from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
+
+    parameters = psf_parameters_from_metadata(acquisition_metadata)
+
+    @lru_cache(maxsize=3)
+    def generate(wavelength, scan_step):
+        """Retain at least 99.85 percent of the full production kernel energy."""
+        psf = generate_skewed_psf(
+            em_wvl=wavelength,
+            pixel_size_um=0.115,
+            scan_axis_step_um=scan_step,
+            theta_deg=30,
+            parameters=parameters,
+        ).copy()
+        psf /= psf.sum()
+        slices = []
+        for axis, size in enumerate(psf.shape):
+            marginal = psf.sum(axis=tuple(i for i in range(3) if i != axis))
+            center = size // 2
+            radius = next(
+                r
+                for r in range(center + 1)
+                if marginal[center - r : center + r + 1].sum() >= 0.9995
+            )
+            slices.append(slice(center - radius, center + radius + 1))
+        cropped = psf[tuple(slices)]
+        assert cropped.sum() >= 0.9985
+        return (cropped / cropped.sum()).astype(np.float32)
+
+    return generate
+
+
+@pytest.fixture(scope="session")
+def specimen():
+    """Restore the original voxel-integrated bead and filament regression object."""
+    from tests.simulation.objects import fluorescent_specimen
+
+    return fluorescent_specimen((73, 65, 49), 0.2)
+
+
+@pytest.fixture(scope="session")
+def hollow_shell_deskew():
+    """Restore the original analytical shell with complete optical context."""
+    from scipy.ndimage import convolve, map_coordinates
+
+    from opm_processing.imageprocessing.opmtools import deskew_shape_estimator
+
+    geometry = {"theta": 30, "distance": 0.4, "pixel_size": 0.115}
+    shape = (20, 40, 40)
+    lab_shape, _, _, _ = deskew_shape_estimator(
+        shape, **geometry, crop_after_deskew=False, downsample_factor=1
+    )
+    z, y, x = np.indices(lab_shape, dtype=np.float32)
+    # Translate the original shell away from all camera/scan boundaries.
+    center, radii = (9.5, 51.0, 20.0), (3.5, 13.0, 6.5)
+    radius = np.sqrt(
+        sum(
+            ((coordinate - c) / r) ** 2
+            for coordinate, c, r in zip((z, y, x), center, radii, strict=True)
+        )
+    )
+    truth = (7000 * np.exp(-0.5 * ((radius - 1) / 0.13) ** 2)).astype(np.float32)
+    scan, row, column = np.indices(shape, dtype=np.float32)
+    sharp = map_coordinates(
+        truth,
+        (row * np.sin(np.pi / 6), scan * 0.4 / 0.115 + row * np.cos(np.pi / 6), column),
+        order=1,
+        mode="constant",
+        cval=0,
+        prefilter=False,
+    ).astype(np.uint16)
+    pz, py, px = np.mgrid[-2:3, -3:4, -3:4]
+    psf = np.exp(-0.5 * (pz**2 + (py**2 + px**2) / 1.5**2)).astype(np.float32)
+    psf /= psf.sum()
+    observed = (
+        np.random.default_rng(91)
+        .poisson(convolve(sharp.astype(np.float32), psf, mode="constant"))
+        .astype(np.float32)
+    )
+    return SimpleNamespace(
+        truth=truth,
+        observed=observed,
+        psf=psf,
+        geometry=geometry,
+        center=center,
+        radii=radii,
+    )
+
+
+@pytest.fixture(scope="session", params=("x", "y", "z"))
+def rayleigh_pair(request, optical_psf, microscope_parameters):
+    """Restore physical first-minimum pairs using the existing optical simulator."""
+    from scipy.interpolate import RegularGridInterpolator
+    from scipy.signal import find_peaks
+
+    from tests.simulation.objects import centered_axis
+
+    microscope = replace(
+        microscope_parameters,
+        fine_spacing_um=0.04,
+        psf_half_extent_zyx_um=(3.0, 2.0, 2.0),
+    )
+    psf_axes, intensity = emission_psf(microscope, microscope.fine_spacing_um)
+    field = RegularGridInterpolator(psf_axes, intensity, bounds_error=True)
+    direction = np.eye(3)["xyz".index(request.param)]
+    radius = np.arange(0, 1.8001, 0.005)
+    profile = field(radius[:, None] * direction[::-1])
+    minima, _ = find_peaks(-profile)
+    assert minima.size, "Optical support must contain a directional first minimum"
+    separation = radius[minima[0]]
+    xyz = direction * separation / 2
+    theta = np.deg2rad(microscope.angle_deg)
+    offset = np.array(
+        (
+            (xyz[1] - xyz[2] / np.tan(theta)) / microscope.scan_step_um,
+            xyz[2] / (microscope.pixel_size_um * np.sin(theta)),
+            xyz[0] / microscope.pixel_size_um,
+        )
+    )
+    shape = (
+        2 * np.ceil((np.array(optical_psf.shape) - 1) / 2 + abs(offset)).astype(int) + 1
+    )
+    shape[0] = ((shape[0] - 1 + 11) // 12) * 12 + 1
+    axes = tuple(centered_axis(e, microscope.fine_spacing_um) for e in (4.0, 3.0, 3.0))
+    density = np.zeros(tuple(map(len, axes)), np.float32)
+    for sign in (-1, 1):
+        deposit_point(density, axes, direction * sign * separation / 2, 100000)
+    expectation = forward_model(
+        density, Acquisition(axes, tuple(shape), output="expectation"), microscope
+    )
+    return SimpleNamespace(
+        psf=optical_psf,
+        expectation=expectation,
+        offset=offset,
+        separation=separation,
+        axis=request.param,
+    )
+
+
+@pytest.fixture(scope="session")
+def sparse_optical_volume(reconstruction_psf):
+    """Share the original 0.8-um acquisition and 0.4-um object truth."""
+    from scipy.signal import fftconvolve
+
+    from tests.simulation.objects import fluorescent_specimen
+
+    truth, beads = fluorescent_specimen((49, 65, 49), 0.4)
+    psf = reconstruction_psf(0.637, 0.4)
+    expectation = np.maximum(fftconvolve(truth.astype(np.float64), psf, mode="same"), 0)
+    photons = np.random.default_rng(637).poisson(expectation)[::2]
+    return truth, beads, psf, expectation, photons
+
+
+@pytest.fixture(scope="session")
+def complete_sparse_optical_volume(
+    sparse_optical_volume, simulation_parameters, acquisition_metadata
+):
+    """Embed the original object in the full camera field with complete PSF margins."""
+    from scipy.signal import fftconvolve
+
+    from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
+    from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
+
+    original, beads, _, _, _ = sparse_optical_volume
+    target_yx = simulation_parameters["camera_shape_yx"]
+    padding = [(0, 0)]
+    for size, target in zip(original.shape[1:], target_yx, strict=True):
+        assert target >= size
+        extra = target - size
+        padding.append((extra // 2, extra - extra // 2))
+    truth = np.pad(original, padding)
+    psf = generate_skewed_psf(
+        0.637,
+        0.115,
+        0.4,
+        30,
+        parameters=psf_parameters_from_metadata(acquisition_metadata),
+    ).copy()
+    psf /= psf.sum()
+    for coordinates, size, support in zip(
+        np.nonzero(truth), truth.shape, psf.shape, strict=True
+    ):
+        assert coordinates.min() >= support // 2
+        assert coordinates.max() < size - support // 2
+    expectation = np.maximum(fftconvolve(truth.astype(np.float64), psf, mode="same"), 0)
+    return truth, beads, psf, expectation
+
+
+@pytest.fixture
+def planar_camera_acquisition(
+    request,
+    planar_point_model,
+    acquisition_metadata,
+    camera_calibration,
+    simulation_parameters,
+    opm_v2_acquisition_factory,
+):
+    """Persist known planar sources with actual production optics and camera readout."""
+    from scipy.ndimage import convolve
+
+    from opm_processing.dataio.acquisition import ChannelMetadata
+    from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
+    from opm_processing.imageprocessing.camera import camera_correct
+    from opm_processing.imageprocessing.opmpsf import generate_proj_psf
+    from tests.simulation.camera import digitize
+
+    mode = request.param
+    original, _, _ = planar_point_model
+    padding = []
+    for size, target in zip(
+        original.shape, simulation_parameters["camera_shape_yx"], strict=True
+    ):
+        extra = target - size
+        assert extra >= 0
+        padding.append((extra // 2, extra - extra // 2))
+    point_truth = np.pad(original, padding)
+    points_yx = np.argwhere(point_truth > 0)
+    kernel = generate_proj_psf(
+        0.637, 0.115, parameters=psf_parameters_from_metadata(acquisition_metadata)
+    )[0].copy()
+    kernel /= kernel.sum()
+    for coordinates, size, support in zip(
+        points_yx.T, point_truth.shape, kernel.shape, strict=True
+    ):
+        assert coordinates.min() >= support // 2
+        assert coordinates.max() < size - support // 2
+    camera = replace(camera_calibration, read_noise_e=0)
+    truth = np.empty((2, 2, 2, 1, *point_truth.shape), np.float32)
+    raw = np.empty(truth.shape, np.uint16)
+    for time, position, channel in np.ndindex(2, 2, 2):
+        dose = 1 + time / 4 + channel / 2 + position / 8
+        obj = point_truth * dose
+        truth[time, position, channel, 0] = obj
+        expectation = convolve(obj, kernel, mode="reflect") + 0.25
+        raw[time, position, channel, 0] = digitize(
+            expectation, camera, seed=31 + 100 * time + 10 * position + channel
+        )
+    assert raw.max() < np.iinfo(np.uint16).max
+    dataset = opm_v2_acquisition_factory(
+        raw,
+        name="planar_points",
+        mode=mode,
+        channels=tuple(ChannelMetadata(c, "637nm", None, 10.0, 10.0) for c in range(2)),
+        camera_offset=camera.offset_adu,
+        camera_conversion=camera.electrons_per_adu,
+        camera_read_noise_e=0,
+        stage_positions_zxy=((0.0, 0.0, 0.0), (0.0, 20.0, 0.0)),
+    )
+    return SimpleNamespace(
+        dataset=dataset,
+        truth=truth,
+        photons=camera_correct(raw, camera.offset_adu, camera.electrons_per_adu),
+        mode=mode,
+        points_yx=points_yx,
+    )

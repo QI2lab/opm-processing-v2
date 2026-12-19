@@ -73,6 +73,8 @@ class AcquisitionMetadata:
     scan_axis_overlap: float | None = None
     tile_axis_overlap: float | None = None
     z_axis_overlap: float | None = None
+    camera_name: str | None = None
+    camera_roi_x_start: int | None = None
 
     @property
     def registration_overlap_zyx_um(self) -> tuple[float | None, ...]:
@@ -1057,6 +1059,13 @@ def _inspect_ome_zarr(path: Path, root: ZarrGroup) -> AcquisitionMetadata:
         angle_deg=_number(opm_frame.get("angle_deg")),
         camera_offset=_number(camera.get("offset")),
         camera_conversion=_number(camera.get("e_to_ADU")),
+        camera_name=first_frame.get("camera_device")
+        or camera.get("camera_id")
+        or opm.get("configuration", {}).get("Camera", {}).get("camera_id"),
+        # The producer records mmcore's ROI origin under this historical name.
+        camera_roi_x_start=None
+        if camera.get("camera_center_x") is None
+        else _integer(camera["camera_center_x"]),
         deconvolution=deconvolution,
         excess_scan_positions=_integer(opm_frame.get("excess_scan_positions")),
         excess_scan_start_positions=_integer(

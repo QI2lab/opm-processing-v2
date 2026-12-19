@@ -134,6 +134,7 @@ def process_roi(
     registration_channel: int,
     deconvolve: bool = False,
     flatfield_correction: bool = False,
+    illumination_path: Path | None = None,
     save_float32: bool = False,
     z_downsample_level: int = 2,
     crop_after_deskew: bool = False,
@@ -143,6 +144,11 @@ def process_roi(
     decon_psf_paths: list[Path] | None = None,
     resume: bool = True,
     output: Path | None = None,
+    acquisition: AcquisitionMetadata | None = None,
+    prepared_psfs: tuple[list[np.ndarray], dict | None] | None = None,
+    content_aware: bool = False,
+    normalize_depth_intensity: bool = True,
+    export_ao: bool = True,
 ) -> Path:
     """Process a napari-selected world-space ROI and fuse its cropped tiles.
 
@@ -156,6 +162,8 @@ def process_roi(
         Deconvolve the selected raw regions before deskewing.
     flatfield_correction : bool
         Estimate or reuse illumination fields for camera-calibrated images.
+    illumination_path : pathlib.Path or None
+        Explicit full-camera illumination TIFF for the selected detector calibration.
     save_float32 : bool
         Save float32 intensities; False clips final output to uint16.
     z_downsample_level : int
@@ -176,6 +184,17 @@ def process_roi(
         Continue completed tile and channel checkpoints; False overwrites output.
     output : pathlib.Path or None
         Output directory; None uses <acquisition>_roi beside the input.
+    acquisition : AcquisitionMetadata or None
+        Already inspected acquisition shared by a batch of ROI exports.
+    prepared_psfs : tuple or None
+        Channel kernels and optical settings returned by load_deconvolution_psfs.
+    content_aware : bool
+        Use GPU DCT-entropy weighting when fusing cropped overlaps.
+    normalize_depth_intensity : bool
+        Match each channel's cropped depth histograms during fusion.
+    export_ao : bool
+        Export total and accumulated Grid-AO pupils automatically. Batch exports
+        prepare these together beforehand and disable this repeated work.
 
 
     Returns
@@ -184,19 +203,22 @@ def process_roi(
         Final TCZYX OME-Zarr image; cropped tiles and checkpoints are retained.
     """
     requested_path = Path(root_path).expanduser().resolve()
-    state_paths = tuple(requested_path.glob("*.processing.json"))
-    if state_paths:
-        if len(state_paths) != 1:
-            raise ValueError(
-                "Pass the raw acquisition path and ROI JSON explicitly when "
-                "the input directory contains multiple processing-state files."
-            )
-        state = ProcessingState.read(state_paths[0])
-        acquisition = inspect_acquisition(state.source_path())
-        context_dir = requested_path
-    else:
-        acquisition = inspect_acquisition(requested_path)
+    if acquisition is not None:
         context_dir = acquisition.path.parent
+    else:
+        state_paths = tuple(requested_path.glob("*.processing.json"))
+        if state_paths:
+            if len(state_paths) != 1:
+                raise ValueError(
+                    "Pass the raw acquisition path and ROI JSON explicitly when "
+                    "the input directory contains multiple processing-state files."
+                )
+            state = ProcessingState.read(state_paths[0])
+            acquisition = inspect_acquisition(state.source_path())
+            context_dir = requested_path
+        else:
+            acquisition = inspect_acquisition(requested_path)
+            context_dir = acquisition.path.parent
     if acquisition.is_2d:
         raise ValueError(
             "ROI processing currently targets skewed 3D acquisitions; use process "
@@ -229,6 +251,10 @@ def process_roi(
         else context_dir / f"{stem}_roi"
     )
     output_dir.mkdir(parents=True, exist_ok=True)
+    if export_ao:
+        from opm_processing.export_roi_ao import export_roi_ao
+
+        export_roi_ao(acquisition, roi, output_dir)
 
     processing_roi, registration_limits = roi_with_registration_context(
         roi, acquisition, z_downsample_level
@@ -252,7 +278,8 @@ def process_roi(
         deconvolve=deconvolve,
         save_float32=save_float32,
         max_projection=False,
-        flatfield_correction=flatfield_correction,
+        flatfield_correction=flatfield_correction or illumination_path is not None,
+        illumination_path=illumination_path,
         create_fused_max_projection=False,
         z_downsample_level=z_downsample_level,
         crop_after_deskew=crop_after_deskew,
@@ -260,6 +287,7 @@ def process_roi(
         decon_gpu_id=decon_gpu_id,
         decon_verbose=decon_verbose,
         decon_psf_paths=decon_psf_paths,
+        prepared_psfs=prepared_psfs,
         roi_selection=processing_roi,
         resume=resume,
     )
@@ -281,6 +309,8 @@ def process_roi(
         roi_selection=fusion_roi,
         multiscale_factors=(),
         resolution_multiples=((1, 1, 1),),
+        content_aware=content_aware,
+        normalize_depth_intensity=normalize_depth_intensity,
     )
     fusion.run()
     fused_path = output_dir / f"{stem}_fused.ome.zarr"

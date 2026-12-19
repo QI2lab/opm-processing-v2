@@ -22,6 +22,61 @@ from tests.simulation.scenes import acquisition_shape
 pytestmark = pytest.mark.unit
 
 
+def test_physical_specimen_camera_statistics_and_sampling(
+    physical_camera_sample,
+    simulated_camera,
+):
+    """Check complete optical context and physical noise for all archived specimen types."""
+    case = physical_camera_sample
+    observation = case.observation
+    scene, p = observation.ground_truth, observation.microscope
+    expectation, raw = observation.expectation, observation.raw
+    assert raw.dtype == np.uint16 and raw.shape == expectation.shape
+    assert raw.min() > 0 and raw.max() < 2**p.camera.bit_depth - 1
+    assert np.isfinite(expectation).all() and expectation.min() >= 0
+    assert not scene.density.flags.writeable
+    assert not expectation.flags.writeable and not raw.flags.writeable
+    # Every scored source has complete optical context on the actual sensor.
+    kernel, _ = camera_psf(p)
+    for axis, (size, support) in enumerate(zip(raw.shape, kernel.shape, strict=True)):
+        occupied = np.flatnonzero(
+            case.source.any(axis=tuple(i for i in range(3) if i != axis))
+        )
+        assert occupied.min() >= support // 2
+        assert occupied.max() < size - support // 2
+    np.testing.assert_array_equal(expectation[case.dark], 0)
+
+    residual = (
+        raw.astype(np.float64) - p.camera.offset_adu
+    ) * p.camera.electrons_per_adu - expectation
+    variance = expectation + p.camera.read_noise_e**2
+    count = raw.size
+    quantization = p.camera.electrons_per_adu / 2
+    mean_bound = quantization + 5 * np.sqrt(variance.sum()) / count
+    assert abs(residual.mean()) < mean_bound
+    # For Poisson + Gaussian residuals, Var(R^2) = lambda + 2 Var(R)^2.
+    # Bound ADC rounding deterministically; no camera-noise clipping occurs.
+    second_bound = (
+        5 * np.sqrt(np.sum(expectation + 2 * variance**2)) / count
+        + 2 * quantization * np.sqrt(variance.mean())
+        + quantization**2
+    )
+    assert abs(np.mean(residual**2) - variance.mean()) < second_bound
+
+    coarse = simulated_camera(
+        raw.shape,
+        kind=scene.kind,
+        step=3 * p.scan_step_um,
+        illumination_profile=case.profile,
+        conversion=p.camera.electrons_per_adu,
+        budget=case.budget,
+        seed=case.seed,
+    )
+    np.testing.assert_array_equal(coarse.raw, raw[::3])
+    np.testing.assert_array_equal(coarse.expectation, expectation[::3])
+    assert (coarse.raw.shape[0] - 1) * 3 + 1 == raw.shape[0]
+
+
 def test_line_pairs_have_declared_spacing_and_equal_emitted_photons(
     independent_photon_scene_factory,
 ):
@@ -307,6 +362,21 @@ def test_subsampling_selects_the_same_physical_exposures(
         replace(p, scan_step_um=p.scan_step_um * factor),
     )
     np.testing.assert_allclose(coarse, dense[::factor], rtol=1e-6, atol=1e-10)
+
+
+def test_pixel_quadrature_convergence(independent_photon_scene_factory):
+    """Retain the original simulator integration error bound on a fixed fine scene."""
+    scene = independent_photon_scene_factory(spacing=0.025)
+    acquisition = Acquisition(
+        scene.axes, acquisition_shape(scene), output="expectation"
+    )
+    images = [
+        forward_model(
+            scene.density, acquisition, replace(scene.microscope, pixel_samples=n)
+        )
+        for n in (3, 5)
+    ]
+    assert np.linalg.norm(images[0] - images[1]) / np.linalg.norm(images[1]) < 0.005
 
 
 @pytest.mark.parametrize("angle", [30, 38])

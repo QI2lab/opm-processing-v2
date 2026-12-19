@@ -58,6 +58,11 @@ jobs:
           python -m pip install --no-deps --editable .
           python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@ae059d962835520bf2c1b37edbb335bf5e617b23"
 
+      - name: Require working CUDA registration backend
+        if: contains(inputs.profile, 'gpu')
+        run: >-
+          python -c "from opm_processing.imageprocessing.tilefusion import require_gpu_backend; require_gpu_backend()"
+
       - name: CPU science cases
         if: inputs.profile == 'cpu-science'
         run: >-
@@ -81,6 +86,12 @@ jobs:
           tests/gpu/test_registration_retries.py
           tests/gpu/test_tilefusion.py
           tests/gpu/test_photon_splitting.py
+          tests/gpu/test_rlgc_recovery.py
+          tests/gpu/test_rlgc_undersampled.py
+          tests/gpu/test_encode_projections.py
+          tests/gpu/test_cli_video.py
+          tests/gpu/test_acquisition_deconvolution.py::test_planar_deconvolution_recovers_saved_emitters_in_every_series
+          tests/gpu/test_acquisition_deconvolution.py::test_saved_objects_preserve_flux_positions_and_all_series
           tests/gpu/test_rlgc_physics.py::test_full_data_rl_update_preserves_uniform_photon_rates
           tests/gpu/test_rlgc_physics.py::test_gc_checkpoint_continues_same_optical_reconstruction
           tests/gpu/test_rlgc_physics.py::test_consensus_uses_additive_object_changes
@@ -88,14 +99,20 @@ jobs:
           tests/gpu/test_rlgc_physics.py::test_gc_kl_scores_forward_prediction
           tests/gpu/test_rlgc_physics.py::test_gc_stopping_uses_prescribed_fraction_and_change_limits
           tests/gpu/test_rlgc_physics.py::test_optical_forward_adjoint_matches_scipy
+          tests/gpu/test_rlgc_physics.py::test_sparse_rl_matches_independent_cpu_updates
+          tests/gpu/test_rlgc_physics.py::test_fft_tiling_preserves_rlgc_updates
+          tests/gpu/test_rlgc_physics.py::test_generated_psf_camera_reconstruction
+          tests/gpu/test_rlgc_physics.py::test_physical_specimens_reconstruct_independent_camera_data
+          tests/gpu/test_rlgc_physics.py::test_native_gc_directional_rayleigh_pair
           tests/gpu/test_rlgc_detector_response.py::test_tiled_consensus_recovers_known_blurred_object
           tests/gpu/test_rlgc_detector_response.py::test_nonuniform_response_preserves_uniform_fluorescence
           tests/gpu/test_rlgc_detector_response.py::test_calibrated_input_preserves_subcount_intensity
+          tests/gpu/test_rlgc_detector_response.py::test_detector_response_recovers_point_flux
+          tests/gpu/test_rlgc_detector_response.py::test_roi_cli_deconvolves_every_timepoint_and_channel
           tests/gpu/test_rlgc_physics.py::test_tiled_gc_recovers_noisy_extended_objects_without_rl_noise
           "tests/gpu/test_gpu_processing.py::test_registration_recovers_displaced_cartesian_observations[applied_shift1]"
           "tests/gpu/test_processing_pipeline.py::test_large_noisy_scene_acquisition_to_fusion[True-line-tiled200-mirror-native]"
           "tests/gpu/test_processing_pipeline.py::test_large_noisy_scene_acquisition_to_fusion[True-sphere-whole50-stage-sparse3-live]"
-          tests/gpu/test_rlgc_physics.py::test_scan_chunk_planner_accounts_for_all_channels_and_reuses_crop
           tests/gpu/test_rlgc_physics.py::test_reconstruction_rejects_nonphysical_calibration
           "tests/gpu/test_processing_pipeline.py::test_extended_mosaic_acquisition_to_fusion[stage-native-whole]"
           "tests/gpu/test_processing_pipeline.py::test_extended_mosaic_acquisition_to_fusion[stage-sparse3-tiled]"

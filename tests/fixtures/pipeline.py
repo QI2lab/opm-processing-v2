@@ -77,7 +77,6 @@ def pipeline_runner(
     """
     from opm_processing.dataio.acquisition import acquisition_stem
     from opm_processing.dataio.position_collection import open_position_collection
-    from opm_processing.imageprocessing import opmtools
 
     module = importlib.import_module("opm_processing.process")
     fuse = importlib.import_module("opm_processing.fuse")
@@ -108,51 +107,82 @@ def pipeline_runner(
                 decon_verbose=0,
             )
         deskew_tiles = set()
-        deskew_runs = []
         deconvolution_runs = []
+        generated_psfs = []
+        saved_blocks = []
         with monkeypatch.context() as execution:
+            write_channel = module.write_processed_channel
+
+            def observe_write(target, value):
+                """Keep the expected bytes from real formatting and execute the real write."""
+                formatted = module.format_processed_output(value, True)
+                digest = sha256(np.ascontiguousarray(formatted)).digest()
+                result = write_channel(target, value)
+                saved_blocks.append((target, digest))
+                return result
+
+            execution.setattr(module, "write_processed_channel", observe_write)
             if deconvolve:
                 solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
+                optics = importlib.import_module(
+                    "opm_processing.imageprocessing.opmpsf"
+                )
+                generate = optics.generate_skewed_psf
+
+                def observe_psf(*args, **kwargs):
+                    """Generate each actual channel kernel and observe its reuse."""
+                    result = generate(*args, **kwargs)
+                    generated_psfs.append(result)
+                    return result
+
+                execution.setattr(optics, "generate_skewed_psf", observe_psf)
                 reconstruct = solver.rlgc
 
                 def observe_reconstruction(*args, **kwargs):
                     """Observe real reconstruction shapes and acquired predictions."""
+                    assert any(args[1] is psf for psf in generated_psfs)
+                    consume = kwargs["on_reconstructed_chunk"]
+                    output_shape = None
+
+                    def observe_core(core, start, end):
+                        nonlocal output_shape
+                        assert core.dtype == np.float32 and core.flags.c_contiguous
+                        assert start == (0 if output_shape is None else output_shape[0])
+                        output_shape = (end, *core.shape[1:])
+                        return consume(core, start, end)
+
+                    kwargs["on_reconstructed_chunk"] = observe_core
                     result = reconstruct(*args, **kwargs)
+                    assert result is None
                     deconvolution_runs.append(
                         {
                             "input_shape": args[0].shape,
-                            "output_shape": result.shape,
+                            "output_shape": output_shape,
                             "forward": production_forward_predictions[-1],
                         }
                     )
                     return result
 
                 execution.setattr(solver, "rlgc", observe_reconstruction)
-            interpolate = opmtools.interpolate_rows
-            deskew = module.orthogonal_deskew
+            interpolate = module.interpolate_rows
 
-            def record_tile(*args):
-                """Record actual global output tiles while running the real kernel."""
-                deskew_tiles.add((args[-1], args[1].shape))
-                return interpolate(*args)
+            def record_tile(*args, **kwargs):
+                """Observe global output slabs while running the real kernel."""
+                deskew_tiles.add((args[9], args[1].shape))
+                return interpolate(*args, **kwargs)
 
-            def observe_deskew(*args, **kwargs):
-                """Record actual output bytes before production persists them."""
-                result = deskew(*args, **kwargs)
-                assert result.dtype == np.float32 and result.flags.c_contiguous
-                deskew_runs.append(
-                    {
-                        "output_shape": result.shape,
-                        "tile_shape": kwargs["tile_shape"],
-                        "pixel_sha256": sha256(memoryview(result)).hexdigest(),
-                    }
-                )
-                return result
-
-            execution.setattr(opmtools, "interpolate_rows", record_tile)
-            execution.setattr(module, "orthogonal_deskew", observe_deskew)
+            execution.setattr(module, "interpolate_rows", record_tile)
             source = dataset.path.parent if live is not None else dataset.path
             invoke_cli("process", source, **options)
+        assert saved_blocks
+        if deconvolve:
+            assert len(generated_psfs) == dataset.raw_data.shape[2]
+        persisted_blocks = len(saved_blocks)
+        for target, digest in saved_blocks:
+            assert (
+                sha256(np.ascontiguousarray(target.read().result())).digest() == digest
+            )
+        saved_blocks.clear()
         directory = dataset.path.parent if output is None else output
         stem = acquisition_stem(dataset.path)
         processed = (
@@ -195,8 +225,8 @@ def pipeline_runner(
             collection=open_position_collection(processed),
             output=directory / f"{stem}_fused.ome.zarr",
             deskew_tiles=deskew_tiles,
-            deskew_runs=deskew_runs,
             deconvolution_runs=deconvolution_runs,
+            persisted_blocks=persisted_blocks,
         )
 
     return run

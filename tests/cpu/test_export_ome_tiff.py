@@ -14,6 +14,76 @@ from opm_processing.export_ome_tiff import app
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("kind", ["deskewed", "decon_deskewed"])
+@pytest.mark.parametrize("positions", [1, 2])
+@pytest.mark.parametrize("directory_input", [False, True])
+def test_processed_pair_roundtrip_or_requires_fusion(
+    tmp_path, position_store_factory, kind, positions, directory_input
+):
+    """Export actual single-position pixels and reject ambiguous spatial mosaics."""
+    truth = np.arange(2 * positions * 2 * 3 * 7 * 9, dtype=np.uint16).reshape(
+        2, positions, 2, 3, 7, 9
+    )
+    spacing = (0.23, 0.115, 0.115)
+    origin = (1.0, 2.0, 3.0)
+    volume = position_store_factory(
+        truth,
+        name=f"sample_{kind}",
+        voxel_size_um=spacing,
+        spatial_offset_um=origin,
+        time_interval_s=0.25,
+    )
+    projection_pixels = truth.max(axis=3, keepdims=True)
+    projection = position_store_factory(
+        projection_pixels,
+        name=f"sample_max_z_{kind}",
+        voxel_size_um=spacing,
+        spatial_offset_um=(1.23, 2.0, 3.0),
+        time_interval_s=0.25,
+    )
+    if kind == "decon_deskewed" and directory_input:
+        # A directory with both processing variants must retain deconvolved data.
+        position_store_factory(np.zeros_like(truth), name="sample_deskewed")
+    destination = tmp_path / "exports"
+    source = tmp_path if directory_input else volume.path
+    result = CliRunner().invoke(app, [str(source), "--output", str(destination)])
+    if positions > 1:
+        assert isinstance(result.exception, ValueError)
+        assert "Fuse multi-position data first" in str(result.exception)
+        assert not list(destination.glob("*.ome.tif"))
+        return
+    assert result.exit_code == 0, result.exception
+    for store, expected, z_origin in (
+        (volume, truth[:, 0], origin[0]),
+        (projection, projection_pixels[:, 0], 1.23),
+    ):
+        target = destination / (store.path.name.removesuffix(".ome.zarr") + ".ome.tif")
+        with tifffile.TiffFile(target) as tif:
+            assert tif.is_bigtiff and tif.is_ome
+            np.testing.assert_array_equal(
+                tif.asarray().reshape(expected.shape), expected
+            )
+            image = from_xml(tif.ome_metadata, validate=True).images[0]
+            pixels = image.pixels
+            assert (
+                pixels.size_t,
+                pixels.size_c,
+                pixels.size_z,
+                pixels.size_y,
+                pixels.size_x,
+            ) == expected.shape
+            assert (
+                pixels.physical_size_z,
+                pixels.physical_size_y,
+                pixels.physical_size_x,
+            ) == spacing
+            assert pixels.time_increment == 0.25
+            assert (image.stage_label.z, image.stage_label.y, image.stage_label.x) == (
+                z_origin,
+                *origin[1:],
+            )
+
+
 @pytest.mark.parametrize("source_xml,workers", [(True, 1), (False, 3)])
 def test_fused_pair_roundtrip_pixels_and_metadata(
     tmp_path, fused_export, source_xml, workers

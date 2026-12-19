@@ -1,7 +1,8 @@
 # Processing during acquisition
 
 Live processing accepts the acquisition's containing directory and a
-precomputed illumination OME-TIFF with CYX axes:
+precomputed illumination OME-TIFF. Use ZCYX in raw scan order for multi-ROI
+mirror sweeps and CYX for other acquisitions.
 
 ```bash
 uv run process "/path/to/acquisition-directory" --live "/path/to/illumination.ome.tif" --deconvolve
@@ -19,9 +20,9 @@ uv run process "/path/to/acquisition-directory" --live-wait --flatfield-correcti
 The command waits for a successful `completed` lifecycle event and every
 expected raw timepoint/position tile. No illumination estimation or image
 processing starts while acquisition is running. After completion, it refreshes
-the metadata and runs normal offline processing, estimating the shared
-per-channel flatfield from the acquired data. An existing current flatfield
-is reused through the usual lookup beside the outputs or source acquisition.
+the metadata and runs normal offline processing. It reuses compatible
+[flatfields](processing.md#choose-corrections-and-output) beside the outputs
+or source acquisition and estimates missing fields from the acquired data.
 
 `--live-wait` takes no filename and cannot be combined with `--live PATH`.
 Pass the acquisition's containing directory. Without `--flatfield-correction`,

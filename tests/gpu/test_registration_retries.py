@@ -8,6 +8,39 @@ from opm_processing.imageprocessing.tilefusion import _infer_registration_limits
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cupy_gpu")]
 
 
+@pytest.mark.parametrize("signal", [True, False])
+def test_failed_roi_refinement_keeps_registered_spacing(
+    registration_pair, shifted_slab_pair, signal, capsys
+):
+    """Refine one real pair and preserve direct and indirect parent spacing on empty slabs."""
+    pair = shifted_slab_pair((64, 160, 88), 51, (-7, -40, 8), seed=20261017)
+    empty = np.zeros_like(pair.volumes[0])
+    volumes = [*pair.volumes, empty, empty] if signal else [empty] * 4
+    positions = [(i * 51 * pair.spacing[0], 0, 0) for i in range(4)]
+    fusion = registration_pair(volumes, positions, ssim_window=7)
+    fusion._roi_global_pairs = {(0, 1): "direct", (1, 2): "direct", (2, 3): "indirect"}
+    for _ in range(2):
+        fusion.register_with_retries()
+        assert "disconnected" not in capsys.readouterr().out
+        assert set(fusion.optimized_pairwise_metrics) == ({(0, 1)} if signal else set())
+        assert fusion.inherited_pairs == {
+            key: kind
+            for key, kind in fusion._roi_global_pairs.items()
+            if key not in fusion.optimized_pairwise_metrics
+        }
+        if signal:
+            np.testing.assert_allclose(fusion.global_offsets[1], pair.expected, atol=1)
+        else:
+            np.testing.assert_array_equal(fusion.global_offsets, 0)
+        np.testing.assert_allclose(
+            np.diff(fusion.global_offsets[1:], axis=0), 0, atol=1e-10
+        )
+        record = fusion.processing_state.registration(fusion.data)
+        assert record["inherited_pairs"]["1,2"] == "direct"
+        assert record["inherited_pairs"]["2,3"] == "indirect"
+        assert set(record["pairwise_metrics"]) == ({"0,1"} if signal else set())
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("failed_retry", [False, True])
 def test_selective_registration_reads_only_target_pair_and_preserves_raw_outliers(
