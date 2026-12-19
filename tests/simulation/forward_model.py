@@ -33,7 +33,7 @@ from opm_processing.imageprocessing.opmpsf import (
     integrate_camera_pixels,
 )
 from tests.simulation.camera import Camera, digitize
-from tests.simulation.objects import centered_axis
+from tests.simulation.lab_scene import centered_axis
 
 
 @dataclass(frozen=True)

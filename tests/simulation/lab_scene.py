@@ -1,13 +1,151 @@
-"""Ground-truth construction only; no optics, detector sampling or noise."""
+"""Cartesian fluorescent specimens before illumination, optics or camera sampling."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+
+@dataclass(frozen=True)
+class LabScene:
+    """Relative fluorescence on a ZYX grid and known positions in micrometers.
+
+    Each point has unit integrated mass. Sphere density is one inside the
+    meridian tubes. All ROIs share the same density and laboratory origin.
+    """
+
+    axes_zyx_um: tuple[np.ndarray, ...]
+    density: np.ndarray
+    centers_xyz_um: np.ndarray
+    roi_z_um: np.ndarray
+    roi_x_um: np.ndarray
+    roi_size_zx_um: tuple[float, float]
+
+
+def _sphere_layout(layout, size_zx, diameter):
+    """Place a sphere in each ROI, each shared strip and each four-way overlap."""
+    pitch = np.asarray(size_zx) * (1 - np.asarray(layout["overlap_zx"]))
+    # Even indices are ROI centers. Odd indices are overlap midpoints.
+    z, x = (
+        np.arange(1 - n, n) * step / 2
+        for n, step in zip(layout["roi_count_zx"], pitch, strict=True)
+    )
+    xx, zz = np.meshgrid(x, z)
+    # Offset depth-seam spheres laterally to clear both neighboring rows.
+    xx[1::2] += diameter
+    centers = np.column_stack((xx.ravel(), np.zeros(xx.size), zz.ravel()))
+    return z[::2], x[::2], centers
+
+
+def make_lab_scene(
+    kind: Literal["points", "sphere", "spheres", "siemens-star", "line-pairs"],
+    config: dict,
+) -> LabScene:
+    """Generate a single specimen on the fine Cartesian grid.
+
+    Parameters
+    ----------
+    kind : str
+        Distributed points, one sphere, a sphere mosaic, a Siemens star or line pairs.
+    config : dict
+        Physical settings from tests/fixtures/configs/simulation.json.
+
+    Returns
+    -------
+    LabScene
+        Unblurred density, emitter centers and the lateral and depth ROI layout.
+    """
+    p = config["microscope"]
+    layout = config["lab_scenes"]
+    spacing = p["fine_spacing_um"]
+    if not 0 < spacing < min(p["pixel_size_um"], p["scan_step_um"]):
+        raise ValueError(
+            "The laboratory pitch must be finer than both camera and scan sampling"
+        )
+    rows, columns = config["camera_shape_yx"]
+    depth = rows * p["pixel_size_um"] * np.sin(np.deg2rad(p["angle_deg"]))
+    width = columns * p["pixel_size_um"]
+    roi_z = roi_x = np.array([0.0])
+    specimens = config["specimens"]
+    specimen = specimens["sphere" if kind == "spheres" else kind]
+    features = specimen["features"]
+    extent = specimen["half_extent_zyx_um"]
+    if kind == "points":
+        half_y = specimen["half_extent_zyx_um"][1]
+        extent = (depth / 2, half_y, width / 2)
+        limit = np.asarray(extent[::-1]) - spacing
+        centers = np.random.default_rng(layout["point_seed"]).uniform(
+            -limit, limit, size=(layout["point_count"], 3)
+        )
+        features = dict(features, centers_xyz_um=centers)
+    elif kind == "spheres":
+        roi_z, roi_x, centers = _sphere_layout(
+            layout, (depth, width), features["diameter_um"]
+        )
+        extent = (
+            roi_z[-1] + depth / 2,
+            specimen["half_extent_zyx_um"][1],
+            roi_x[-1] + width / 2,
+        )
+        features = dict(features, centers_xyz_um=centers)
+
+    axes, density, features = specimen_density(kind, spacing, extent, features)
+    if kind == "line-pairs":
+        positions = features["positions_x_um"]
+        centers = np.zeros((len(positions), 3))
+        centers[:, 0] = positions
+    elif kind in ("sphere", "siemens-star"):
+        centers = np.zeros((1, 3))
+    return LabScene(axes, density, centers, roi_z, roi_x, (depth, width))
+
+
+def specimen_density(kind, spacing, half_extent_zyx_um, features):
+    """Build the shared ZYX specimen and its landmarks before optical simulation."""
+    axes = tuple(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
+    if kind == "points":
+        density = point_sources(axes, features["centers_xyz_um"])
+    elif kind == "line-pairs":
+        features = dict(features)
+        density, positions = line_pairs(axes, spacing_um=spacing, **features)
+        features.pop("pair_gap_um")
+        features["positions_x_um"] = positions.tolist()
+        features["pair_centers_x_um"] = positions.reshape(-1, 2).mean(axis=1).tolist()
+    elif kind == "siemens-star":
+        density = siemens_star(axes, **features)
+    elif kind == "spheres":
+        density = meridian_spheres(axes, **features)
+    elif kind == "sphere":
+        density = meridian_sphere(axes, **features)
+    else:
+        raise ValueError(f"Unknown specimen kind {kind!r}")
+    return axes, density, features
+
+
+def point_sources(axes_zyx, centers_xyz_um, photons=1.0):
+    """Deposit the same integrated photon count at every specified position."""
+    density = np.zeros(tuple(map(len, axes_zyx)), dtype=np.float32)
+    for center in centers_xyz_um:
+        deposit_point(density, axes_zyx, center, photons)
+    return density
+
+
+def point_reference(shape, scan_step_um):
+    """Express the three fixed recovery landmarks in centered oblique voxel units."""
+    from opm_processing.imageprocessing.opmpsf import centered_sensor_axes
+
+    centers = np.array([(-1.25, -3.1, -0.55), (1.0, 2.7, 0.65), (0.6, -0.65, -0.65)])
+    x, y, z = centers.T
+    angle = np.deg2rad(30)
+    column = x / 0.115
+    row = z / (0.115 * np.sin(angle))
+    scan = (y - z / np.tan(angle)) / scan_step_um
+    axes = centered_sensor_axes(shape, (1, 1, 1))
+    return point_sources(axes, np.column_stack((column, row, scan)), 10000), centers
 
 
 def centered_axis(half_extent: float, spacing: float) -> np.ndarray:
@@ -121,6 +259,36 @@ def meridian_sphere(
     return fluorescent.astype(np.float32)
 
 
+def meridian_spheres(
+    axes_zyx: Sequence[np.ndarray],
+    centers_xyz_um: Sequence[Sequence[float]],
+    diameter_um: float,
+    tube_diameter_um: float,
+    meridians: int,
+) -> np.ndarray:
+    """Place identical meridian spheres on one Cartesian grid in micrometers.
+
+    Only the local coordinates change for each sphere. The full mosaic stores
+    binary density, with zero outside the fluorescent tubes.
+    """
+    radius = (diameter_um + tube_diameter_um) / 2
+    density = np.zeros(tuple(map(len, axes_zyx)), dtype=bool)
+    for center in centers_xyz_um:
+        region = []
+        local_axes = []
+        for axis, origin in zip(axes_zyx, center[::-1], strict=True):
+            if origin - radius < axis[0] or origin + radius > axis[-1]:
+                raise ValueError("Sphere extends beyond the laboratory grid")
+            start = np.searchsorted(axis, origin - radius)
+            end = np.searchsorted(axis, origin + radius, side="right")
+            region.append(slice(start, end))
+            local_axes.append(axis[start:end] - origin)
+        sphere = meridian_sphere(local_axes, diameter_um, tube_diameter_um, meridians)
+        block = density[tuple(region)]
+        np.logical_or(block, sphere, out=block)
+    return density
+
+
 def deposit_point(
     density: np.ndarray,
     axes: Sequence[np.ndarray],
@@ -192,69 +360,3 @@ def siemens_star(
         np.hypot(y, x) <= radius_um * center_radius_fraction, 0.5, pattern
     )
     return (pattern * (np.abs(z) < thickness_um / 2)).astype(np.float32)
-
-
-def fluorescent_specimen(shape, scan_step, *, cartesian=False):
-    """Integrate the same beads and filament on a camera or fine object grid.
-
-    Parameters
-    ----------
-    shape : tuple of int
-        Oblique SYX or Cartesian ZYX dimensions.
-    scan_step : float
-        Scan displacement or isotropic Cartesian spacing in micrometers.
-    cartesian : bool
-        Sample the specimen in laboratory coordinates before optical blur.
-
-    Returns
-    -------
-    tuple[numpy.ndarray, list[tuple[float, float, float]]]
-        Float32 fluorescence sampled with 27 subvoxel quadrature points and
-        bead centers in laboratory XYZ micrometers. Beads have 380 nm diameter
-        and 10,000 fluorescence units; the 220 nm filament has 5,000 units.
-    """
-    from opm_processing.imageprocessing.opmpsf import (
-        centered_sensor_axes,
-        get_skewed_coords,
-    )
-
-    if cartesian:
-        axes = centered_sensor_axes(shape, (scan_step,) * 3)
-        z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-    else:
-        coordinates = get_skewed_coords(shape, 0.115, scan_step, np.deg2rad(30))
-        x, y, z = (coordinate - coordinate.mean() for coordinate in coordinates)
-    truth = np.zeros(shape, dtype=np.float64)
-    # (X,Y,Z) centers in um; different Y phases include missing scan planes.
-    beads = [(-1.25, -3.1, -0.55), (1.0, 2.7, 0.65), (0.6, -0.65, -0.65)]
-    start = np.array([-0.9, -1.6, 0.45])
-    end = np.array([0.65, 1.7, -0.15])
-    direction = end - start
-    offsets = (-1 / 3, 0.0, 1 / 3)
-    for ds in offsets:
-        for dy in offsets:
-            for dx in offsets:
-                if cartesian:
-                    xyz = (x + dx * scan_step, y + dy * scan_step, z + ds * scan_step)
-                else:
-                    xyz = (
-                        x + dx * 0.115,
-                        y + ds * scan_step + dy * 0.115 * np.cos(np.deg2rad(30)),
-                        z + dy * 0.115 * np.sin(np.deg2rad(30)),
-                    )
-                for center in beads:
-                    distance2 = sum(
-                        (coord - c) ** 2 for coord, c in zip(xyz, center, strict=False)
-                    )
-                    truth += 10000 * (distance2 <= 0.19**2) / 27
-                projection = sum(
-                    (coord - s) * d
-                    for coord, s, d in zip(xyz, start, direction, strict=False)
-                )
-                projection = np.clip(projection / np.dot(direction, direction), 0, 1)
-                distance2 = sum(
-                    (coord - (s + projection * d)) ** 2
-                    for coord, s, d in zip(xyz, start, direction, strict=False)
-                )
-                truth += 5000 * (distance2 <= 0.11**2) / 27
-    return truth.astype(np.float32), beads

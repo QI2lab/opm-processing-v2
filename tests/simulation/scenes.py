@@ -11,13 +11,7 @@ from tests.simulation.forward_model import (
     Microscope,
     emission_psf,
 )
-from tests.simulation.objects import (
-    centered_axis,
-    deposit_point,
-    line_pairs,
-    meridian_sphere,
-    siemens_star,
-)
+from tests.simulation.lab_scene import specimen_density
 
 
 def freeze_metadata(value):
@@ -79,24 +73,7 @@ def prepare_scene(
     spacing = microscope.fine_spacing_um
     if spacing <= 0 or spacing >= microscope.pixel_size_um:
         raise ValueError("Fine grid must be positive and finer than sensor pixels")
-    half_extent = parameters["half_extent_zyx_um"]
-    features = dict(parameters["features"])
-    if kind not in ("points", "line-pairs", "sphere", "siemens-star"):
-        raise ValueError("Unknown specimen kind")
-    axes = tuple(centered_axis(extent, spacing) for extent in half_extent)
-    if kind == "points":
-        density = np.zeros(tuple(len(a) for a in axes), np.float32)
-        for center in features["centers_xyz_um"]:
-            deposit_point(density, axes, center, 1.0)
-    elif kind == "line-pairs":
-        density, positions = line_pairs(axes, spacing_um=spacing, **features)
-        features.pop("pair_gap_um")
-        features["positions_x_um"] = positions.tolist()
-        features["pair_centers_x_um"] = positions.reshape(-1, 2).mean(axis=1).tolist()
-    elif kind == "siemens-star":
-        density = siemens_star(axes, **features)
-    else:
-        density = meridian_sphere(axes, **features)
+    axes, density, features = specimen_density(kind, spacing, **parameters)
     psf_axes, psf = emission_psf(microscope, spacing)
     half_width = (
         np.ceil(axes[2][-1] / microscope.pixel_size_um) * microscope.pixel_size_um

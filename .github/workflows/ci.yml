@@ -71,7 +71,7 @@ jobs:
           tests/cpu/test_export_rois.py::test_missing_preview_explains_creation
           tests/cpu/test_flatfield.py::test_disabled_empty_check_does_not_prescan_tiles
           tests/cpu/test_fusion_storage.py
-          tests/cpu/test_opm_simulation.py
+          tests/cpu/test_lab_scene.py
           tests/cpu/test_opmpsf.py
           tests/cpu/test_opmtools.py
           tests/cpu/test_physical_forward_model.py

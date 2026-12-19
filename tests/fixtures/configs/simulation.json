@@ -131,6 +131,12 @@
     256,
     1900
   ],
+  "lab_scenes": {
+    "point_count": 32,
+    "point_seed": 51,
+    "roi_count_zx": [4, 4],
+    "overlap_zx": [0.2, 0.15]
+  },
   "whole_scan_planes": 50,
   "tiled_scan_planes": 200,
   "photon_budgets": [

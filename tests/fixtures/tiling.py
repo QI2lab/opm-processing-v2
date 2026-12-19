@@ -328,7 +328,7 @@ def stage_placement_acquisition(
     from tests.fixtures.acquisition import opm_v2_frame_metadata
     from tests.simulation.camera import digitize
     from tests.simulation.forward_model import Acquisition, forward_model
-    from tests.simulation.objects import deposit_point
+    from tests.simulation.lab_scene import deposit_point
 
     pixel_um = simulation_parameters["microscope"]["pixel_size_um"]
     angle = simulation_parameters["microscope"]["angle_deg"]

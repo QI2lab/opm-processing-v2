@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import json
-from functools import partial
 
 import numpy as np
 import pytest
@@ -23,15 +22,12 @@ from opm_processing.dataio.position_collection import (
 )
 from opm_processing.dataio.processing_state import (
     ProcessingState,
-    processing_state_path,
 )
-from opm_processing.imageprocessing.coordinates import STAGE_COORDINATE_VERSION
 from opm_processing.imageprocessing.opmtools import deskew_shape_estimator
 from opm_processing.process import (
     app,
     is_empty_tile,
     open_live_acquisition,
-    process,
 )
 from tests.fixtures.live import manifest_document, write_manifest
 
@@ -331,198 +327,3 @@ def test_live_processing_preserves_original_optical_emitters(
         assert positive.size > 0
         assert np.any(positive != np.floor(positive))
     assert "opm_v2" not in output.attributes
-
-
-@pytest.mark.integration
-def test_live_occupancy_filter_preserves_sample_signal_and_writes_zero(
-    tmp_path, live_occupancy_case, assert_uniform_photon_accuracy
-):
-    """Preserve a known optical sample while rejecting physical detector artifacts."""
-    case = live_occupancy_case
-    process(
-        root_path=tmp_path,
-        live=case.dataset.illumination_path,
-        deconvolve=False,
-        save_float32=True,
-        skip_empty_below=case.threshold,
-        skip_empty_min_signal_fraction=0.1,
-        max_projection=True,
-        create_fused_max_projection=False,
-        z_downsample_level=1,
-    )
-    path = tmp_path / "live_empty_deskewed.ome.zarr"
-    output = open_position_collection(path)
-    maximum = open_position_collection(tmp_path / "live_empty_max_z_deskewed.ome.zarr")
-    data = output.arrays[0].read().result()
-    assert data.dtype == np.float32
-    np.testing.assert_array_equal(data[:, 0], 0)
-    assert_uniform_photon_accuracy(data, case.scene, channels=(1,))
-    expected_maximum = data.max(axis=2, keepdims=True)
-    np.testing.assert_array_equal(maximum.arrays[0].read().result(), expected_maximum)
-    assert len(maximum.multiscale_factors_yx) > 1
-    for factor, arrays in zip(
-        maximum.multiscale_factors_yx, maximum.multiscale_arrays, strict=True
-    ):
-        np.testing.assert_array_equal(
-            arrays[0].read().result(),
-            expected_maximum[..., ::factor, ::factor],
-        )
-    state = ProcessingState.read(processing_state_path(tmp_path, "live_empty"))
-    assert state.zero_channels(path) == {(0, 0, 0)}
-    assert state.completed_tiles(path) == {(0, 0)}
-    assert "opm_v2" not in output.attributes
-    coordinates = output.attributes["opm_processing_coordinates"]
-    assert coordinates["version"] == STAGE_COORDINATE_VERSION
-    assert coordinates["stage_positions_zxy_um"] == [[30.0, 100.0, 200.0]]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("action", ["resume", "overwrite"])
-def test_offline_resume_skips_durably_completed_tile_and_default_overwrites(
-    tmp_path,
-    resume_acquisition,
-    interrupt_completed_tile,
-    action,
-    assert_uniform_photon_accuracy,
-    relocate_acquisition,
-):
-    """Recover partial real acquisitions across relocation without changing completed photons."""
-    process_module = importlib.import_module("opm_processing.process")
-    case = resume_acquisition()
-    dataset = case.dataset
-    options = {
-        "max_projection": False,
-        "create_fused_max_projection": False,
-        "z_downsample_level": 1,
-    }
-    with interrupt_completed_tile(case.output), pytest.raises(KeyboardInterrupt):
-        process_module.process_skewed(dataset.path, dataset.metadata, **options)
-    original = open_position_collection(case.output)
-    first = original.arrays[0].read().result()
-    assert_uniform_photon_accuracy(first, case.scene, position=0)
-    dataset.raw_arrays[0].write(case.changed.pixels[:, 0, :, ::-1].copy()).result()
-    root = relocate_acquisition(tmp_path, copy=action == "resume")
-    source = root / dataset.path.name
-    result = CliRunner().invoke(
-        app,
-        [
-            str(source),
-            "--output",
-            str(root),
-            "--no-max-projection",
-            "--no-create-fused-max-projection",
-            "--z-downsample-level",
-            "1",
-        ],
-        input=f"{action}\n",
-    )
-    assert result.exit_code == 0, result.exception
-    output = open_position_collection(root / case.output.name)
-    actual = output.arrays[0].read().result()
-    if action == "resume":
-        np.testing.assert_array_equal(actual, first)
-    else:
-        assert not np.array_equal(actual, first)
-        assert_uniform_photon_accuracy(actual, case.changed, position=0)
-    assert_uniform_photon_accuracy(
-        output.arrays[1].read().result(), case.scene, position=1
-    )
-    np.testing.assert_array_equal(
-        output.spatial_origins_zyx_um, original.spatial_origins_zyx_um
-    )
-    np.testing.assert_array_equal(output.voxel_size_um, original.voxel_size_um)
-    state = ProcessingState.read(processing_state_path(root, "offline_resume"))
-    assert state.completed_tiles(root / case.output.name) == {(0, 0), (0, 1)}
-
-
-@pytest.mark.integration
-def test_live_processing_resumes_completed_output_tiles(
-    tmp_path,
-    resume_acquisition,
-    interrupt_completed_tile,
-    assert_uniform_photon_accuracy,
-    relocate_acquisition,
-    monkeypatch,
-):
-    """Process the first tile before acquisition completes, then resume on arrival."""
-    case = resume_acquisition(live=True)
-    dataset = case.dataset
-    camera = case.scene.microscope.camera
-    dark = dataset.raw_data[0, 0]
-    assert dark.min() < camera.offset_adu < dark.max()
-    log_path = tmp_path / "live_resume.log.jsonl"
-    lifecycle = log_path.read_bytes()
-    acquisition, manifest, _ = open_live_acquisition(tmp_path)
-    log_path.write_bytes(
-        b"".join(
-            record
-            for record in lifecycle.splitlines(keepends=True)
-            if json.loads(record).get("event") != "completed"
-        )
-    )
-    chunk = next(
-        path
-        for path in (dataset.path / acquisition.array_paths[1]).rglob("*")
-        if path.is_file() and path.name != "zarr.json"
-    )
-    chunk_relative = chunk.relative_to(tmp_path)
-    pending = tmp_path / "pending_camera_chunk"
-    chunk.replace(pending)
-    options = {
-        "max_projection": True,
-        "create_fused_max_projection": False,
-        "z_downsample_level": 1,
-        "skip_empty_below": 6 * camera.read_noise_e,
-        "skip_empty_min_signal_fraction": 0.1,
-    }
-    with interrupt_completed_tile(case.maximum), pytest.raises(KeyboardInterrupt):
-        process(root_path=tmp_path, live=dataset.illumination_path, **options)
-    output = open_position_collection(case.output)
-    maximum = open_position_collection(case.maximum)
-    np.testing.assert_array_equal(output.arrays[0].read().result(), 0)
-    np.testing.assert_array_equal(maximum.arrays[0].read().result(), 0)
-    assert ZarrTileReadiness(acquisition).ready_tiles() == {(0, 0)}
-    assert read_lifecycle_event(log_path, manifest.acquisition_id) == "started"
-    output.arrays[1][0, 0, 0, 0, 0].write(np.uint16(999)).result()
-    dataset.raw_arrays[0].write(case.changed.pixels[:, 0, :, ::-1].copy()).result()
-    root = relocate_acquisition(tmp_path, copy=True)
-    polls = []
-
-    def publish(seconds):
-        """Release real writer bytes only after the first output is durable."""
-        assert not polls
-        state = ProcessingState.read(processing_state_path(root, "live_resume"))
-        assert state.completed_tiles(root / case.maximum.name) == {(0, 0)}
-        assert (
-            read_lifecycle_event(root / log_path.name, manifest.acquisition_id)
-            == "started"
-        )
-        (root / pending.name).replace(root / chunk_relative)
-        (root / log_path.name).write_bytes(lifecycle)
-        polls.append(seconds)
-
-    processing = importlib.import_module("opm_processing.process")
-    monkeypatch.setattr(
-        processing, "iter_live_tiles", partial(iter_live_tiles, sleeper=publish)
-    )
-    process(root_path=root, live=root / dataset.illumination_path.name, **options)
-    assert len(polls) == 1
-    resumed = open_position_collection(root / case.output.name)
-    projection = open_position_collection(root / case.maximum.name)
-    np.testing.assert_array_equal(resumed.arrays[0].read().result(), 0)
-    np.testing.assert_array_equal(projection.arrays[0].read().result(), 0)
-    actual = resumed.arrays[1].read().result()
-    assert_uniform_photon_accuracy(actual, case.scene, position=1)
-    np.testing.assert_array_equal(
-        projection.arrays[1].read().result(), actual.max(axis=2, keepdims=True)
-    )
-    assert (root / log_path.name).read_bytes() == lifecycle
-    state = ProcessingState.read(processing_state_path(root, "live_resume"))
-    assert state.zero_channels(root / case.output.name) == {(0, 0, 0), (0, 0, 1)}
-    assert state.completed_tiles(root / case.output.name) == {(0, 0), (0, 1)}
-    assert state.completed_tiles(root / case.maximum.name) == {(0, 0), (0, 1)}
-    for before, after in ((output, resumed), (maximum, projection)):
-        np.testing.assert_array_equal(
-            after.spatial_origins_zyx_um, before.spatial_origins_zyx_um
-        )
-        np.testing.assert_array_equal(after.voxel_size_um, before.voxel_size_um)

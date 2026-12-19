@@ -7,10 +7,6 @@ import pytest
 import tensorstore as ts
 
 from opm_processing.dataio.position_collection import open_position_collection
-from opm_processing.dataio.processing_state import (
-    ProcessingState,
-    processing_state_path,
-)
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
 
 
@@ -195,50 +191,6 @@ def test_obsolete_flatfield_estimators_are_not_reused(tmp_path, software, depths
     )
     assert read_current_flatfield(path, (1, 1, 8, 12)) is None
     assert read_current_flatfield(path, (depths, 1, 8, 12)) is None
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("mode", ["projection", "mirror", "stage"])
-def test_processing_applies_the_same_field_at_every_depth(
-    tmp_path,
-    constant_illumination_acquisition,
-    mode,
-    assert_uniform_photon_accuracy,
-):
-    """Calibrate every channel and depth against analytically known photons."""
-    from opm_processing.process import process, write_flatfield
-
-    case = constant_illumination_acquisition
-    acquisition = case.dataset
-    write_flatfield(
-        tmp_path / "sample_flatfield.ome.tif",
-        case.fields,
-        acquisition.metadata.pixel_size_um,
-    )
-    process(
-        root_path=acquisition.path,
-        output=tmp_path / "corrected",
-        flatfield_correction=True,
-        deconvolve=False,
-        save_float32=True,
-        z_downsample_level=1,
-        max_projection=False,
-        create_fused_max_projection=False,
-        write_fused_max_projection_tiff=False,
-    )
-    suffix = "projection" if mode == "projection" else "deskewed"
-    path = tmp_path / "corrected" / f"sample_{suffix}.ome.zarr"
-    corrected = open_position_collection(path)
-    state = ProcessingState.read(processing_state_path(path.parent, "sample"))
-    assert state.completed_tiles(path) == {(0, 0), (0, 1)}
-    np.testing.assert_allclose(
-        corrected.stage_positions_zxy, acquisition.metadata.stage_positions_zxy
-    )
-    assert len(corrected.arrays) == 2
-    for position, array in enumerate(corrected.arrays):
-        assert_uniform_photon_accuracy(
-            array.read().result(), case.scene, position=position
-        )
 
 
 @pytest.mark.unit

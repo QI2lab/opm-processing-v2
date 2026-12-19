@@ -410,9 +410,9 @@ def test_saved_deskew_retains_complete_z_extent(
 @pytest.mark.parametrize("shape,step", [((73, 65, 49), 0.2), ((49, 65, 49), 0.4)])
 def test_deskew_preserves_known_object_photon_counts(shape, step):
     """Preserve per-voxel photon counts without treating them as a density."""
-    from tests.simulation.objects import fluorescent_specimen
+    from tests.simulation.lab_scene import point_reference
 
-    truth, _ = fluorescent_specimen(shape, step)
+    truth, _ = point_reference(shape, step)
     saved = orthogonal_deskew(
         truth, theta=30, distance=step, pixel_size=0.115, downsample_factor=1
     )

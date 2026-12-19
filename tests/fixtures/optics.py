@@ -17,7 +17,7 @@ from tests.simulation.forward_model import (
     emission_psf,
     forward_model,
 )
-from tests.simulation.objects import deposit_point
+from tests.simulation.lab_scene import deposit_point, point_reference, point_sources
 from tests.simulation.scenes import OpticalScene, freeze_metadata
 
 CHANNELS_NM = (405, 488, 561, 637, 730)
@@ -434,41 +434,6 @@ def measured_psf_calibration(tmp_path, psf_format):
 
 
 @pytest.fixture
-def uniform_detector_scene(
-    microscope_parameters, uniform_optical_calibration, simulation_parameters
-):
-    """Form a uniform physical emitter field with the existing optical model."""
-
-    def create(projection=False):
-        """Fix the emission dose before applying detector sensitivity and noise."""
-        microscope = replace(
-            microscope_parameters,
-            fine_spacing_um=0.1,
-            scan_step_um=0.4,
-            quantum_efficiency=0.3,
-            camera=replace(microscope_parameters.camera, electrons_per_adu=0.5),
-        )
-        shape = (
-            1 if projection else simulation_parameters["whole_scan_planes"],
-            *simulation_parameters["camera_shape_yx"],
-        )
-        means = uniform_optical_calibration(
-            microscope,
-            shape,
-            geometry="cartesian" if projection else "oblique",
-            photon_budget=(12000 / microscope.quantum_efficiency, 0),
-        )
-        np.testing.assert_allclose(means, 12000, rtol=2e-5)
-        return SimpleNamespace(
-            microscope=microscope,
-            means=means,
-            shape=shape,
-        )
-
-    return create
-
-
-@pytest.fixture
 def uniform_response_case(scan_planes, detector_shape):
     """Share prescribed constant fluorescence and an asymmetric detector response."""
     from scipy import ndimage
@@ -482,62 +447,6 @@ def uniform_response_case(scan_planes, detector_shape):
     psf /= psf.sum()
     measured = ndimage.convolve(truth, psf, mode="reflect") * response
     return SimpleNamespace(response=response, truth=truth, psf=psf, measured=measured)
-
-
-@pytest.fixture
-def uniform_detector_acquisition(
-    tmp_path,
-    opm_v2_acquisition_factory,
-    uniform_detector_scene,
-):
-    """Write a planar fluorescent acquisition with nonuniform detector sensitivity."""
-    from opm_processing.dataio.acquisition import ChannelMetadata
-    from opm_processing.process import write_flatfield
-    from tests.simulation.camera import digitize
-
-    scene = uniform_detector_scene(projection=True)
-    shape = scene.shape
-    response = np.broadcast_to(
-        np.repeat(np.array((0.25, 0.5, 1, 2), np.float32), shape[-1] // 4), shape[-2:]
-    ).copy()
-    # Detector sensitivity changes quantum efficiency after optical integration.
-    # Nominal QE .3 times the largest relative response remains below one.
-    assert scene.microscope.quantum_efficiency * response.max() < 1
-    means = scene.means * response
-    raw = digitize(means, scene.microscope.camera, seed=31)
-    assert raw.max() < np.iinfo(np.uint16).max
-    dataset = opm_v2_acquisition_factory(
-        raw[None, None, None],
-        name="uniform_detector",
-        mode="projection",
-        camera_offset=scene.microscope.camera.offset_adu,
-        camera_conversion=scene.microscope.camera.electrons_per_adu,
-        camera_read_noise_e=scene.microscope.camera.read_noise_e,
-        channels=(ChannelMetadata(0, "637", 637, 10, 10),),
-        scan_axis_step_um=scene.microscope.scan_step_um,
-        stage_positions_zxy=((0, 0, 0),),
-    )
-    write_flatfield(
-        tmp_path / "uniform_detector_flatfield.ome.tif",
-        response[None, None],
-        scene.microscope.pixel_size_um,
-    )
-    options = {
-        "deconvolve": True,
-        "flatfield_correction": True,
-        "save_float32": False,
-        "z_downsample_level": 1,
-        "max_projection": False,
-        "create_fused_max_projection": False,
-        "write_fused_max_projection_tiff": False,
-    }
-    return SimpleNamespace(
-        dataset=dataset,
-        scene=scene,
-        expectation=means,
-        options=options,
-        output=tmp_path / "uniform_detector_decon_projection.ome.zarr",
-    )
 
 
 @pytest.fixture(scope="session")
@@ -947,10 +856,8 @@ def reconstruction_psf(acquisition_metadata):
 
 @pytest.fixture(scope="session")
 def specimen():
-    """Restore the original voxel-integrated bead and filament regression object."""
-    from tests.simulation.objects import fluorescent_specimen
-
-    return fluorescent_specimen((73, 65, 49), 0.2)
+    """Return the original recovery landmarks as point emitters."""
+    return point_reference((73, 65, 49), 0.2)
 
 
 @pytest.fixture(scope="session")
@@ -1008,7 +915,7 @@ def rayleigh_pair(request, optical_psf, microscope_parameters):
     from scipy.interpolate import RegularGridInterpolator
     from scipy.signal import find_peaks
 
-    from tests.simulation.objects import centered_axis
+    from tests.simulation.lab_scene import centered_axis
 
     microscope = replace(
         microscope_parameters,
@@ -1059,15 +966,15 @@ def complete_sparse_optical_volume(
     acquisition_metadata,
     uniform_optical_calibration,
 ):
-    """Sample one bead and filament phantom before blur and on the oblique grid."""
+    """Sample the same point positions before blur and on the oblique grid."""
     from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
     from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
-    from tests.simulation.objects import centered_axis, fluorescent_specimen
+    from tests.simulation.lab_scene import centered_axis
 
     p = microscope_parameters
     # Even row and column counts keep the specimen centered on the full sensor.
     # Sixty intervals give both coarse scans the same endpoints and PSF margins.
-    original, beads = fluorescent_specimen((61, 66, 50), p.scan_step_um)
+    original, centers = point_reference((61, 66, 50), p.scan_step_um)
     target_yx = simulation_parameters["camera_shape_yx"]
     padding = [(0, 0)]
     for size, target in zip(original.shape[1:], target_yx, strict=True):
@@ -1088,9 +995,9 @@ def complete_sparse_optical_volume(
         assert coordinates.min() >= support // 2
         assert coordinates.max() < size - support // 2
     axes = tuple(centered_axis(e, p.fine_spacing_um) for e in (1.0, 3.5, 1.6))
-    density, _ = fluorescent_specimen(
-        tuple(map(len, axes)), p.fine_spacing_um, cartesian=True
-    )
+    # The oblique reference stores counts per voxel, the fine grid stores density.
+    volume = p.scan_step_um * p.pixel_size_um**2 * np.sin(np.deg2rad(p.angle_deg))
+    density = point_sources(axes, centers, 10000 * volume)
     _, detection = camera_psf(p)
     signal = forward_model(
         density / detection, Acquisition(axes, truth.shape, output="expectation"), p
@@ -1102,7 +1009,7 @@ def complete_sparse_optical_volume(
     )
     return SimpleNamespace(
         truth=truth + background,
-        beads=beads,
+        beads=centers,
         source=truth,
         background=background,
         expectation=signal + background,
@@ -1129,7 +1036,7 @@ def planar_camera_acquisition(
     from opm_processing.imageprocessing.camera import camera_correct
     from opm_processing.imageprocessing.opmpsf import generate_proj_psf
     from tests.simulation.camera import digitize
-    from tests.simulation.objects import centered_axis
+    from tests.simulation.lab_scene import centered_axis
 
     mode = request.param
     microscope = microscope_parameters
