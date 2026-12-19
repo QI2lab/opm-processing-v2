@@ -16,13 +16,16 @@ from tests.simulation.lab_scene import LabScene, centered_axis
 
 @dataclass(frozen=True)
 class OpticalPlane:
-    """One fine-grid exposure in photons, with distances relative to the ROI center."""
+    """Detectable photon rates per fine cell, relative to the ROI center."""
 
     scan_um: float
     row_um: np.ndarray
     x_um: np.ndarray
-    mean_photons: np.ndarray
-    photons: np.ndarray
+    photons_per_ms: np.ndarray
+
+    def sample_photons(self, rng: np.random.Generator) -> np.ndarray:
+        """Draw a standalone fine-grid Poisson image for one rate unit."""
+        return rng.poisson(self.photons_per_ms)
 
 
 def detection_psf(config, emission_nm):
@@ -137,18 +140,16 @@ def optical_scan(
     emission_nm,
     profile,
     scan_step_um,
-    dose,
-    rng,
+    source_rate_per_ms,
     roi_zx=(0, 0),
     scan_indices=None,
 ):
     """Yield fine optical planes at successive scan positions in micrometers.
 
-    Dose sets the emitted photons per unit of scene mass at peak excitation.
-    The sheet moves before each convolution. Sample at (x, s + r cos θ,
-    r sin θ) and draw photons once per fine area element. No detector model
-    or camera resampling is applied. Signed scan indices select individual
-    planes relative to the central exposure. By default scan the full specimen.
+    The source rate is detectable photons per millisecond per unit of scene
+    mass at peak excitation. The sheet moves before each convolution.
+    Sample at (x, s + r cos θ, r sin θ). Signed scan indices select planes
+    relative to the center. By default scan the full specimen.
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
@@ -202,5 +203,5 @@ def optical_scan(
             mean[np.ix_(active, cols)] += observed[0]
         # Cartesian convolution volume times the fine oblique sample area.
         np.maximum(mean, 0, out=mean)
-        mean *= dose * pitch**3 * pitch**2
-        yield OpticalPlane(s, rows, columns, mean, rng.poisson(mean))
+        mean *= source_rate_per_ms * pitch**3 * pitch**2
+        yield OpticalPlane(s, rows, columns, mean)

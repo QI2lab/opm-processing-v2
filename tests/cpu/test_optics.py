@@ -2,8 +2,8 @@
 
 import numpy as np
 import pytest
-from scipy.fft import set_workers
 
+from tests.fixtures.optics import CHANNELS_NM, SCAN_STEPS_UM
 from tests.simulation.lab_scene import make_lab_scene
 from tests.simulation.optics import (
     detection_psf,
@@ -14,8 +14,6 @@ from tests.simulation.optics import (
 )
 
 pytestmark = pytest.mark.unit
-CHANNELS_NM = (405, 488, 561, 637, 730)
-SCAN_STEPS_UM = (0.4, 0.8, 1.2)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
@@ -63,30 +61,15 @@ def test_lateral_illumination(simulation_parameters):
     np.testing.assert_allclose((dip / taper)[1:4], [0.75, 0.5, 0.75])
 
 
-@pytest.mark.parametrize("nm", CHANNELS_NM)
-@pytest.mark.parametrize("profile", ["uniform", "edge-taper", "edge-taper-dip"])
-@pytest.mark.parametrize("step", SCAN_STEPS_UM)
-def test_optical_exposure(optical_scene, simulation_parameters, nm, profile, step):
-    """Render one full field one step off center and verify a single Poisson draw."""
-    with set_workers(4):
-        plane = next(
-            optical_scan(
-                optical_scene,
-                simulation_parameters,
-                excitation_nm=nm,
-                emission_nm=nm,
-                profile=profile,
-                scan_step_um=step,
-                scan_indices=(1,),
-                dose=10_000,
-                rng=np.random.default_rng(51),
-            )
-        )
+def test_optical_plane(optical_plane):
+    """Verify the full fine field one step off center and a standalone Poisson draw."""
+    step, plane = optical_plane
     assert plane.scan_um == step
-    assert plane.mean_photons.shape == (589, 4370)
-    assert plane.photons.any()
+    assert plane.photons_per_ms.shape == (589, 4370)
+    photons = plane.sample_photons(np.random.default_rng(51))
+    assert photons.any()
     np.testing.assert_array_equal(
-        plane.photons, np.random.default_rng(51).poisson(plane.mean_photons)
+        photons, np.random.default_rng(51).poisson(plane.photons_per_ms)
     )
 
 
@@ -106,13 +89,12 @@ def test_scan_of_distributed_points(simulation_parameters, step):
         emission_nm=488,
         profile="edge-taper-dip",
         scan_step_um=step,
-        dose=10_000,
-        rng=np.random.default_rng(51),
+        source_rate_per_ms=simulation_parameters["optics"]["source_rate_per_ms"],
     ):
         scans.append(plane.scan_um)
         # Isolate the point within the lateral PSF support.
         columns = abs(plane.x_um - point[0]) <= 1.2
-        patch = plane.mean_photons[:, columns]
+        patch = plane.photons_per_ms[:, columns]
         peaks.append(patch.max())
         if plane.scan_um == 0:
             i, j = np.unravel_index(patch.argmax(), patch.shape)

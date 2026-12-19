@@ -11,6 +11,9 @@ import pytest
 
 from tests.simulation.camera import Camera
 
+CHANNELS_NM = (405, 488, 561, 637, 730)
+SCAN_STEPS_UM = (0.4, 0.8, 1.2)
+
 
 @dataclass(frozen=True)
 class Microscope:
@@ -63,7 +66,8 @@ def simulation_parameters():
 
 
 @pytest.fixture(
-    scope="module", params=["points", "sphere", "spheres", "siemens-star", "line-pairs"]
+    scope="session",
+    params=["points", "sphere", "spheres", "siemens-star", "line-pairs"],
 )
 def optical_scene(request, simulation_parameters):
     """Share one full-size, read-only Cartesian specimen across optical settings."""
@@ -74,10 +78,48 @@ def optical_scene(request, simulation_parameters):
     return scene
 
 
+@pytest.fixture(
+    scope="package",
+    params=[
+        pytest.param((step, profile, nm), id=f"{step}-{profile}-{nm}")
+        for step in SCAN_STEPS_UM
+        for profile in ("uniform", "edge-taper", "edge-taper-dip")
+        for nm in CHANNELS_NM
+    ],
+)
+def optical_plane(request, optical_scene, simulation_parameters):
+    """Share one full-field rate image across optical and camera tests."""
+    from scipy.fft import set_workers
+
+    from tests.simulation.optics import optical_scan
+
+    step, profile, nm = request.param
+    with set_workers(4):
+        plane = next(
+            optical_scan(
+                optical_scene,
+                simulation_parameters,
+                excitation_nm=nm,
+                emission_nm=nm,
+                profile=profile,
+                scan_step_um=step,
+                scan_indices=(1,),
+                source_rate_per_ms=simulation_parameters["optics"][
+                    "source_rate_per_ms"
+                ],
+            )
+        )
+    plane.photons_per_ms.setflags(write=False)
+    return step, plane
+
+
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
-    """Use the ORCA-Fusion BT Fast scan RMS and recorded offset and conversion."""
-    return Camera(**simulation_parameters["microscope"]["camera"])
+    """Use the ORCA-Fusion BT readout calibration and sensor region."""
+    return Camera(
+        **simulation_parameters["microscope"]["camera"],
+        shape_yx=simulation_parameters["camera_shape_yx"],
+    )
 
 
 @pytest.fixture(scope="session")

@@ -134,6 +134,7 @@
     "overlap_zx": [0.2, 0.15]
   },
   "optics": {
+    "source_rate_per_ms": 10000,
     "illumination_na": 0.3,
     "edge_fraction": 0.25,
     "dip_depth": 0.5,

@@ -9,8 +9,8 @@ $env:CUDA_VISIBLE_DEVICES = "0"
 uv run --no-sync python -m pytest tests/gpu --strict-markers -q
 ```
 
-GitHub Actions runs selected CPU numerical, geometry, optics, metadata and
-storage checks. The manual CPU science selection runs the optical units.
+GitHub Actions runs selected CPU numerical, geometry, optics, camera, metadata
+and storage checks. The manual CPU science selection runs optics and camera units.
 BaSiC fitting tests run only in the GPU suite;
 cached-field correction and metadata checks remain on CPU.
 The manual Science validation workflow provides the larger science selections
@@ -20,12 +20,12 @@ BaSiC fitting additionally requires PyTorch CUDA; missing hardware skips these
 tests before expensive fixture setup.
 The existing GPU environment does not need to be synchronized to run tests.
 
-## Geometry and optical simulation
+## Geometry, optics and camera simulation
 
 [Targets and optical settings](https://github.com/qi2lab/opm-processing-v2/blob/main/tests/README.md)
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py -q
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py -q
 ```
 
 ## Test ownership
@@ -34,6 +34,7 @@ uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_opt
 | --- | --- |
 | Cartesian fluorescent targets and ROI layout | CPU `test_lab_scene.py` |
 | Light sheet, detection PSFs and fine-grid photon images | CPU `test_optics.py` |
+| Camera binning, exposure and digitization | CPU `test_camera_simulation.py` |
 | RL updates, consensus, KL and continuation | Focused GPU RLGC units; scalar FFT/KL operators in `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Detector response and allocation fallback | GPU `test_rlgc_detector_response.py` units |

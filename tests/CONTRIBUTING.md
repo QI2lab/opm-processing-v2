@@ -36,9 +36,9 @@ operators before relying on them for accuracy assertions.
 Every integration must execute the complete chain:
 
 1. Construct a known fluorescent object in physical coordinates.
-2. Apply the moving sheet before emission blur and sample Poisson photons
-   on the fine oblique grid. Keep camera integration, calibrated read noise
-   and unsigned ADC digitization in the camera stage.
+2. Apply the moving sheet before emission blur. In the camera stage, sum the
+   overlapping rates per sensor pixel and multiply by exposure. Draw Poisson
+   counts once per pixel before read noise, gain, offset and unsigned ADC digitization.
 3. Write camera frames through the installed opm-v2 `OpmDataHandler` lifecycle
    and its real ome-writers TensorStore backend, using
    `opm_v2_acquisition_factory`.

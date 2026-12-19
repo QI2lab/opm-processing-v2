@@ -1,4 +1,4 @@
-# Geometry and optics
+# Geometry, optics and camera
 
 | Geometry | Fluorescent target |
 | --- | --- |
@@ -17,11 +17,17 @@
 | Immersion and sample index | 1.4 |
 | X profiles | Uniform, cosine² taper to 25% at edges, same taper with a 50% central Gaussian dip (FWHM 20% of field width) |
 | Scan steps | 0.4, 0.8 and 1.2 µm |
-| Test dose | 10,000 photons per unit of integrated fluorescence at peak excitation |
-| Noise | Poisson photon counts only |
+| Detectable rate | 10,000 photons/ms per unit of integrated fluorescence at peak excitation |
+
+| Camera setting | Values |
+| --- | --- |
+| Sensor | 1900 × 256, 6.5 µm pixels, ≈56.5× magnification |
+| Exposure | 0.5 and 10 ms |
+| Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
+| Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
 
 ## Run tests
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py -q
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py -q
 ```
