@@ -20,9 +20,14 @@ The existing GPU environment does not need to be synchronized to run tests.
 
 [Targets and optical settings](https://github.com/qi2lab/opm-processing-v2/blob/main/tests/README.md)
 
+Run the simulation tests together to save the same camera volumes checked by
+the unit tests. They use CuPy and CuPy's SciPy APIs when CUDA is visible and
+NumPy and SciPy on CPU.
+
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py -q
-uv run --no-sync python -m pytest tests/cpu/test_simulation.py -q
+$env:CUDA_VISIBLE_DEVICES = "0"
+$run = Join-Path 'F:\temp' ("opm-simulation-" + [guid]::NewGuid())
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_simulation.py --basetemp $run -q
 ```
 
 ## Test ownership

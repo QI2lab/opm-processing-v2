@@ -2,13 +2,13 @@
 
 from hashlib import sha256
 
-import numpy as np
 import pytest
 
 from opm_processing.dataio.acquisition import (
     inspect_acquisition,
     open_acquisition_datastore,
 )
+from tests.simulation.backend import xp
 from tests.simulation.optics import scan_axes
 
 
@@ -29,7 +29,7 @@ def test_saved_simulation(
     scans, _, _ = scan_axes(scene, simulation_parameters, step)
     stage = scan_mode == "stage"
     positions = [
-        (-z, scans[0] if stage else 0, x)
+        (-float(z), float(scans[0]) if stage else 0, float(x))
         for z in scene.roi_z_um
         for x in scene.roi_x_um
     ]
@@ -44,13 +44,13 @@ def test_saved_simulation(
     assert metadata.camera_conversion == 0.24
     assert metadata.channels[0].wavelength_nm == nm
     assert metadata.channels[0].exposure_ms == exposure_ms
-    np.testing.assert_allclose(metadata.stage_positions_zxy, positions)
+    xp.testing.assert_allclose(metadata.stage_positions_zxy, positions)
 
     source = open_acquisition_datastore(metadata)
     checksum = sha256()
     for position in range(len(positions)):
         for index in range(len(scans)):
             frame = source[0, position, 0, index].read().result()
-            assert frame.dtype == np.uint16
+            assert frame.dtype == xp.uint16
             checksum.update(frame)
     assert checksum.digest() == expected_digest

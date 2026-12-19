@@ -186,6 +186,8 @@ markers = [
 filterwarnings = [
     "error",
     "ignore:CUDA path could not be detected.*:UserWarning:cupy._environment",
+    "default:cupyx.jit.rawkernel is experimental.*:FutureWarning:cupyx.jit._interface",
+    "default:Setting the shape on a NumPy array has been deprecated.*:DeprecationWarning:cupy._padding.pad",
     # cuCIM's vendored padding still assigns ndarray.shape under NumPy 2.5.
     "ignore:Setting the shape on a NumPy array has been deprecated.*:DeprecationWarning:cucim.skimage._vendored.pad",
     "ignore::pydantic.warnings.PydanticDeprecatedSince20",

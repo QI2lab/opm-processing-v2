@@ -1,15 +1,19 @@
 """Shared simulation settings and complete scans for each target and ROI."""
 
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from tests.simulation.camera import Camera
+if TYPE_CHECKING:
+    from tests.simulation.camera import Camera
 
 GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
 CHANNELS_NM = (488, 637)
@@ -60,7 +64,7 @@ def simulation_parameters():
     return PARAMETERS
 
 
-@pytest.fixture(scope="session", params=GEOMETRIES)
+@pytest.fixture(scope="package", params=GEOMETRIES)
 def scene_name(request):
     """Select the target independently of rendering or saving it."""
     return request.param
@@ -71,17 +75,18 @@ def lab_scene_factory(simulation_parameters):
     """Reuse the same Cartesian density across positions and optical settings."""
     from tests.simulation.lab_scene import make_lab_scene
 
-    @lru_cache(maxsize=1)
+    @cache
     def create(name):
         scene = make_lab_scene(name, simulation_parameters)
-        scene.density.setflags(write=False)
+        if isinstance(scene.density, np.ndarray):
+            scene.density.setflags(write=False)
         return scene
 
     return create
 
 
 @pytest.fixture(
-    scope="session",
+    scope="package",
     params=[
         pytest.param((name, (z, x)), id=f"{name}-z{z}-x{x}")
         for name in GEOMETRIES
@@ -96,7 +101,7 @@ def scene_roi(request):
 
 
 @pytest.fixture(
-    scope="package",
+    scope="session",
     params=[
         pytest.param((step, profile, nm), id=f"{step}-{profile}-{nm}")
         for step in SCAN_STEPS_UM
@@ -121,62 +126,73 @@ def scan_mode(request):
     return request.param
 
 
-@pytest.fixture(scope="package")
-def render_scan(optical_settings, simulation_parameters):
-    """Bind the selected illumination and detection settings to the optical scan."""
+@pytest.fixture(scope="session")
+def render_scan(optical_settings, simulation_parameters, lab_scene_factory):
+    """Reuse one full fine-grid ROI across both exposures and scan directions."""
     from tests.simulation.optics import optical_scan
 
     step, profile, nm = optical_settings
-    return partial(
-        optical_scan,
-        config=simulation_parameters,
-        excitation_nm=nm,
-        emission_nm=nm,
-        profile=profile,
-        scan_step_um=step,
-        source_rate_per_ms=simulation_parameters["optics"]["source_rate_per_ms"],
-    )
+
+    @lru_cache(maxsize=1)
+    def render(name, roi_zx):
+        return tuple(
+            optical_scan(
+                lab_scene_factory(name),
+                simulation_parameters,
+                excitation_nm=nm,
+                emission_nm=nm,
+                profile=profile,
+                scan_step_um=step,
+                source_rate_per_ms=simulation_parameters["optics"][
+                    "source_rate_per_ms"
+                ],
+                roi_zx=roi_zx,
+            )
+        )
+
+    return render
 
 
 @pytest.fixture(scope="package")
-def optical_volume(scene_roi, lab_scene_factory, render_scan):
-    """Render every plane once for the camera exposures and acquisition orders."""
-    from scipy.fft import set_workers
-
-    name, roi_zx = scene_roi
-    with set_workers(4):
-        planes = tuple(render_scan(lab_scene_factory(name), roi_zx=roi_zx))
-    for plane in planes:
-        plane.photons_per_ms.setflags(write=False)
-    return planes
+def optical_volume(scene_roi, render_scan):
+    """Provide the complete optical scan of the current position."""
+    return render_scan(*scene_roi)
 
 
-@pytest.fixture(scope="module")
-def capture_scan(camera_calibration, exposure_ms):
-    """Digitize successive planes with a reproducible noise stream per position."""
+@pytest.fixture(scope="session")
+def capture_scan(camera_calibration, render_scan):
+    """Share the current optical setting's digitized scans with the raw writer."""
+    from tests.simulation.backend import xp
     from tests.simulation.camera import capture
 
-    def frames(planes, roi_zx):
-        rng = np.random.default_rng((round(exposure_ms * 1000), *roi_zx))
-        for plane in planes:
-            yield capture(plane, camera_calibration, exposure_ms=exposure_ms, rng=rng)
+    @cache
+    def frames(name, roi_zx, exposure_ms, mode):
+        planes = render_scan(name, roi_zx)
+        if mode == "stage":
+            planes = planes[::-1]
+        rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
+        return xp.stack(
+            [
+                capture(plane, camera_calibration, exposure_ms=exposure_ms, rng=rng)
+                for plane in planes
+            ]
+        )
 
-    return frames
+    yield frames
+    frames.cache_clear()
 
 
 @pytest.fixture(scope="module")
-def camera_volume(optical_volume, capture_scan, scene_roi, scan_mode):
-    """Share a complete read-only scan in the acquisition's raw frame order."""
-    _, roi_zx = scene_roi
-    planes = optical_volume[::-1] if scan_mode == "stage" else optical_volume
-    frames = np.stack(tuple(capture_scan(planes, roi_zx)))
-    frames.setflags(write=False)
-    return frames
+def camera_volume(capture_scan, scene_roi, exposure_ms, scan_mode):
+    """Select a complete camera volume in raw acquisition order."""
+    return capture_scan(*scene_roi, exposure_ms, scan_mode)
 
 
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
     """Use the ORCA-Fusion BT readout calibration and sensor region."""
+    from tests.simulation.camera import Camera
+
     return Camera(
         **simulation_parameters["microscope"]["camera"],
         shape_yx=simulation_parameters["camera_shape_yx"],

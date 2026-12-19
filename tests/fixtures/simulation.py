@@ -1,8 +1,8 @@
 """Compose complete simulated acquisitions for on-disk integration inputs."""
 
 from hashlib import sha256
+from itertools import product
 
-import numpy as np
 import pytest
 
 
@@ -20,15 +20,13 @@ def saved_acquisition(
     scene_name,
     lab_scene_factory,
     optical_settings,
-    render_scan,
     camera_calibration,
     exposure_ms,
     capture_scan,
     scan_mode,
 ):
     """Stream every ROI into one single-wavelength opm-v2 acquisition."""
-    from scipy.fft import set_workers
-
+    from tests.simulation.backend import to_host
     from tests.simulation.optics import scan_axes
     from tests.simulation.saving import save_acquisition
 
@@ -39,9 +37,8 @@ def saved_acquisition(
     scene = lab_scene_factory(scene_name)
     step, profile, nm = optical_settings
     scans, _, _ = scan_axes(scene, simulation_parameters, step)
-    positions = tuple(np.ndindex(len(scene.roi_z_um), len(scene.roi_x_um)))
+    positions = tuple(product(range(len(scene.roi_z_um)), range(len(scene.roi_x_um))))
     sizes = {"t": 1, "p": len(positions), "z": len(scans), "c": 1}
-    reverse = scan_mode == "stage"
     p = simulation_parameters["microscope"]
     events = _camera_events(
         scene,
@@ -64,27 +61,26 @@ def saved_acquisition(
     def frames():
         """Retain only the current image and a digest of the original camera bytes."""
         for roi in positions:
-            planes = render_scan(scene, roi_zx=roi, reverse=reverse)
-            for image in capture_scan(planes, roi):
+            for frame in capture_scan(scene_name, roi, exposure_ms, scan_mode):
+                image = to_host(frame)
                 checksum.update(image)
                 yield image
 
     name = f"{scene_name}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{scan_mode}"
     path = tmp_path_factory.mktemp("simulation") / f"{name}.ome.zarr"
-    with set_workers(4):
-        save_acquisition(
-            path,
-            frames(),
-            events=events,
-            index_sizes=sizes,
-            acquisition_order=tuple(sizes),
-            pixel_size_um=p["pixel_size_um"],
-            acquisition_metadata={
-                "acq_config": config,
-                "target": scene_name,
-                "profile": profile,
-            },
-        )
+    save_acquisition(
+        path,
+        frames(),
+        events=events,
+        index_sizes=sizes,
+        acquisition_order=tuple(sizes),
+        pixel_size_um=p["pixel_size_um"],
+        acquisition_metadata={
+            "acq_config": config,
+            "target": scene_name,
+            "profile": profile,
+        },
+    )
     _saved_scans[key] = path, checksum.digest()
     return _saved_scans[key]
 
@@ -95,7 +91,7 @@ def _camera_events(scene, positions, scans, mode, nm, step, exposure_ms, camera,
 
     events = []
     for position, (z, x) in enumerate(positions):
-        for index, scan in enumerate(scans):
+        for index, scan in enumerate(scans.tolist()):
             events.append(
                 MDAEvent(
                     index={"t": 0, "p": position, "z": index, "c": 0},

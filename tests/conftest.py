@@ -42,6 +42,10 @@ def pytest_collection_modifyitems(items):
             raise pytest.UsageError(
                 f"{item.nodeid}: tests must be in tests/cpu or tests/gpu"
             )
+        # Shared simulation tests run on whichever array backend is available.
+        xp = getattr(item.module, "xp", None)
+        if xp is not None and xp.__name__ == "cupy":
+            execution = "gpu"
         opposite = "gpu" if execution == "cpu" else "cpu"
         if item.get_closest_marker(opposite):
             raise pytest.UsageError(

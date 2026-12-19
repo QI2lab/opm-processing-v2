@@ -2,15 +2,8 @@
 
 from dataclasses import dataclass
 
-import numpy as np
-from scipy import ndimage
-from scipy.signal import oaconvolve
-
-from opm_processing.imageprocessing.opmpsf import (
-    centered_sensor_axes,
-    create_psf_silicone_100x,
-    integrate_camera_pixels,
-)
+from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
+from tests.simulation.backend import ndimage, signal, xp
 from tests.simulation.lab_scene import LabScene, centered_axis
 
 
@@ -19,9 +12,9 @@ class OpticalPlane:
     """Detectable photon rates per fine cell, relative to the ROI center."""
 
     scan_um: float
-    row_um: np.ndarray
-    x_um: np.ndarray
-    photons_per_ms: np.ndarray
+    row_um: xp.ndarray
+    x_um: xp.ndarray
+    photons_per_ms: xp.ndarray
 
 
 def detection_psf(config, emission_nm):
@@ -37,22 +30,26 @@ def detection_psf(config, emission_nm):
         len(axes[0]),
         emission_nm / 1000,
         p["psf_depth_um"],
-        parameters={"lens": lens, "taper_sigma_px_3d": np.inf},
+        parameters={"lens": lens, "taper_sigma_px_3d": xp.inf},
     )
+    psf = xp.asarray(psf)
     psf /= psf[len(axes[0]) // 2].sum() * pitch**2
-    return axes, psf.astype(np.float32)
+    return axes, psf.astype(xp.float32)
 
 
 def _sample(field, axes, oblique_axes, p):
     """Interpolate at fine-grid centers without integrating a camera pixel."""
-    return integrate_camera_pixels(
-        field,
-        axes,
-        oblique_axes,
-        pixel_size_um=p["fine_spacing_um"],
-        theta_deg=p["angle_deg"],
-        samples=1,
-        area_integral=False,
+    scan, rows, columns = oblique_axes
+    z, y, x = axes
+    theta = xp.deg2rad(p["angle_deg"])
+    pitch = p["fine_spacing_um"]
+    coordinates = xp.broadcast_arrays(
+        (rows[None, :, None] * xp.sin(theta) - z[0]) / pitch,
+        (scan[:, None, None] + rows[None, :, None] * xp.cos(theta) - y[0]) / pitch,
+        (columns[None, None, :] - x[0]) / pitch,
+    )
+    return ndimage.map_coordinates(
+        field, xp.stack(coordinates), order=1, mode="grid-constant", prefilter=False
     )
 
 
@@ -60,10 +57,10 @@ def oblique_psf(config, emission_nm):
     """Sample the detection PSF in scan, tilted row and X at the laboratory pitch."""
     axes, psf = detection_psf(config, emission_nm)
     p = config["microscope"]
-    theta = np.deg2rad(p["angle_deg"])
+    theta = xp.deg2rad(p["angle_deg"])
     z, y, x = axes
-    scan = centered_axis(y[-1] + z[-1] / np.tan(theta), p["fine_spacing_um"])
-    row = centered_axis(z[-1] / np.sin(theta), p["fine_spacing_um"])
+    scan = centered_axis(y[-1] + z[-1] / xp.tan(theta), p["fine_spacing_um"])
+    row = centered_axis(z[-1] / xp.sin(theta), p["fine_spacing_um"])
     return (scan, row, x), _sample(psf, axes, (scan, row, x), p)
 
 
@@ -71,36 +68,42 @@ def illumination_profile(x_um, width_um, profile, config):
     """Return the dimensionless illumination across the full lateral field."""
     settings = config["optics"]
     if profile == "uniform":
-        return np.ones_like(x_um, dtype=np.float32)
+        return xp.ones_like(x_um, dtype=xp.float32)
     edge = settings["edge_fraction"]
-    x = np.asarray(x_um) / width_um
-    power = edge + (1 - edge) * np.cos(np.pi * np.clip(x, -0.5, 0.5)) ** 2
+    x = xp.asarray(x_um) / width_um
+    power = edge + (1 - edge) * xp.cos(xp.pi * xp.clip(x, -0.5, 0.5)) ** 2
     if profile == "edge-taper-dip":
-        dip = np.exp(-4 * np.log(2) * (x / settings["dip_fwhm_fraction"]) ** 2)
+        dip = xp.exp(-4 * xp.log(2) * (x / settings["dip_fwhm_fraction"]) ** 2)
         power *= 1 - settings["dip_depth"] * dip
     elif profile != "edge-taper":
         raise ValueError(f"Unknown illumination profile {profile!r}")
-    return power.astype(np.float32)
+    return power.astype(xp.float32)
 
 
-def light_sheet(y_um, z_um, scan_um, excitation_nm, config):
-    """Evaluate the moving sheet in the YZ plane, with its waist at (scan, 0).
+def sheet_geometry(y_um, z_um, scan_um, excitation_nm, config):
+    """Return signed perpendicular distance, local 1/e² radius and waist in µm.
 
     The paraxial beam focuses in one dimension. Its 1/e² intensity radius
     grows along u, and the on-axis intensity falls as the inverse radius.
     See https://pmc.ncbi.nlm.nih.gov/articles/PMC5289883/ (Appendix A).
     """
     p = config["microscope"]
-    theta = np.deg2rad(p["angle_deg"])
+    theta = xp.deg2rad(p["angle_deg"])
     n = dict(p["psf_parameters"])["ns"]
     wavelength = excitation_nm / 1000
-    waist = wavelength / (np.pi * config["optics"]["illumination_na"])
-    rayleigh = np.pi * n * waist**2 / wavelength
-    y = np.asarray(y_um) - scan_um
-    u = y * np.cos(theta) + z_um * np.sin(theta)
-    d = z_um * np.cos(theta) - y * np.sin(theta)
-    radius = waist * np.sqrt(1 + (u / rayleigh) ** 2)
-    return (waist / radius * np.exp(-2 * (d / radius) ** 2)).astype(np.float32)
+    waist = wavelength / (xp.pi * config["optics"]["illumination_na"])
+    rayleigh = xp.pi * n * waist**2 / wavelength
+    y = xp.asarray(y_um) - scan_um
+    u = y * xp.cos(theta) + z_um * xp.sin(theta)
+    d = z_um * xp.cos(theta) - y * xp.sin(theta)
+    radius = waist * xp.sqrt(1 + (u / rayleigh) ** 2)
+    return d, radius, waist
+
+
+def light_sheet(y_um, z_um, scan_um, excitation_nm, config):
+    """Evaluate the moving Gaussian sheet with its waist at (scan, 0)."""
+    d, radius, waist = sheet_geometry(y_um, z_um, scan_um, excitation_nm, config)
+    return (waist / radius * xp.exp(-2 * (d / radius) ** 2)).astype(xp.float32)
 
 
 def _source_blocks(scene, roi_zx, psf_axes, config, profile):
@@ -135,12 +138,12 @@ def scan_axes(scene: LabScene, config, scan_step_um):
     rows, columns = (
         round(size * p["pixel_size_um"] / pitch) for size in config["camera_shape_yx"]
     )
-    _, row_um, x_um = centered_sensor_axes((1, rows, columns), (pitch,) * 3)
+    row_um, x_um = ((xp.arange(n) - (n - 1) / 2) * pitch for n in (rows, columns))
     psf_y = centered_axis(p["psf_half_extent_zyx_um"][1], pitch)
     half_scan = (
         scene.axes_zyx_um[1][-1]
         + psf_y[-1]
-        + row_um[-1] * np.cos(np.deg2rad(p["angle_deg"]))
+        + row_um[-1] * xp.cos(xp.deg2rad(p["angle_deg"]))
     )
     return centered_axis(half_scan, scan_step_um), row_um, x_um
 
@@ -155,24 +158,23 @@ def optical_scan(
     scan_step_um,
     source_rate_per_ms,
     roi_zx=(0, 0),
-    reverse=False,
 ):
     """Yield fine-grid photon rates for the full scan of one ROI.
 
     The source rate is detectable photons per millisecond per unit of scene
     mass at peak excitation. The sheet moves before each convolution.
-    Sample at (x, s + r cos θ, r sin θ). Reverse changes only traversal order.
+    Sample at (x, s + r cos θ, r sin θ).
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
-    theta = np.deg2rad(p["angle_deg"])
+    theta = xp.deg2rad(p["angle_deg"])
     psf_axes, psf = detection_psf(config, emission_nm)
     scans, rows, columns = scan_axes(scene, config, scan_step_um)
     blocks = list(_source_blocks(scene, roi_zx, psf_axes, config, profile))
-    row_z = rows * np.sin(theta)
-    row_y = rows * np.cos(theta)
-    for s in scans[::-1] if reverse else scans:
-        mean = np.zeros((len(rows), len(columns)), dtype=np.float32)
+    row_z = rows * xp.sin(theta)
+    row_y = rows * xp.cos(theta)
+    for s in scans:
+        mean = xp.zeros((len(rows), len(columns)), dtype=xp.float32)
         for (z, y, x), density in blocks:
             # Only rows inside the convolution support can receive light.
             dz, dy = psf_axes[0][-1] + pitch, psf_axes[1][-1] + pitch
@@ -185,19 +187,18 @@ def optical_scan(
             if not active.any():
                 continue
             sheet = light_sheet(y[None, :], z[:, None], s, excitation_nm, config)
-            field = oaconvolve(density * sheet[..., None], psf, mode="full")
+            field = signal.oaconvolve(density * sheet[..., None], psf, mode="full")
             axes = tuple(
-                a[0] + h[0] + pitch * np.arange(size)
+                a[0] + h[0] + pitch * xp.arange(size)
                 for a, h, size in zip((z, y, x), psf_axes, field.shape, strict=True)
             )
-            # Include interpolation to zero one fine sample beyond the PSF.
-            axes = tuple(np.r_[a[0] - pitch, a, a[-1] + pitch] for a in axes)
-            cols = (columns >= axes[2][0]) & (columns <= axes[2][-1])
+            # grid-constant interpolates to zero just outside the PSF support.
+            cols = (columns >= axes[2][0] - pitch) & (columns <= axes[2][-1] + pitch)
             observed = _sample(
-                np.pad(field, 1), axes, (np.array([s]), rows[active], columns[cols]), p
+                field, axes, (s.reshape(1), rows[active], columns[cols]), p
             )
-            mean[np.ix_(active, cols)] += observed[0]
+            mean[xp.ix_(active, cols)] += observed[0]
         # Cartesian convolution volume times the fine oblique sample area.
-        np.maximum(mean, 0, out=mean)
+        xp.maximum(mean, 0, out=mean)
         mean *= source_rate_per_ms * pitch**3 * pitch**2
         yield OpticalPlane(s, rows, columns, mean)

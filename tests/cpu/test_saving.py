@@ -1,6 +1,7 @@
 """Round-trip prescribed camera codes through the real opm-v2 writer."""
 
-import numpy as np
+from math import prod
+
 import pytest
 from useq import MDAEvent
 from yaozarrs import open_group
@@ -9,6 +10,7 @@ from opm_processing.dataio.acquisition import (
     inspect_acquisition,
     open_acquisition_datastore,
 )
+from tests.simulation.backend import to_host, xp
 from tests.simulation.saving import save_acquisition
 
 pytestmark = pytest.mark.unit
@@ -25,7 +27,7 @@ def test_save_acquisition(
     """Check frame order, recorded settings and exact uint16 codes without rendering."""
     step, profile, nm = optical_settings
     layout = simulation_parameters["lab_scenes"]["roi_count_zx"]
-    positions = int(np.prod(layout)) if scene_name == "spheres" else 1
+    positions = int(prod(layout)) if scene_name == "spheres" else 1
     sizes = {"t": 1, "p": positions, "z": 3, "c": 1}
     events = [
         MDAEvent(
@@ -40,11 +42,11 @@ def test_save_acquisition(
                 },
             },
         )
-        for p, z in np.ndindex(positions, sizes["z"])
+        for p, z in xp.ndindex(positions, sizes["z"])
     ]
     # Index-coded frames exercise serialization independently of the camera model.
     shape = (positions, sizes["z"], *simulation_parameters["camera_shape_yx"])
-    pixels = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape)
+    pixels = xp.arange(prod(shape), dtype=xp.uint16).reshape(shape)
     config = {
         "acq_config": {"opm_mode": scan_mode},
         "target": scene_name,
@@ -52,7 +54,7 @@ def test_save_acquisition(
     }
     path = save_acquisition(
         tmp_path / "scan.ome.zarr",
-        (frame for stack in pixels for frame in stack),
+        (to_host(frame) for stack in pixels for frame in stack),
         events=events,
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
@@ -70,14 +72,14 @@ def test_save_acquisition(
     assert metadata.channels[0].exposure_ms == exposure_ms
     assert metadata.stage_positions_zxy == tuple((0, 0, p) for p in range(positions))
     recorded = open_acquisition_datastore(metadata).read().result()
-    np.testing.assert_array_equal(recorded, pixels[None, :, None], strict=True)
+    xp.testing.assert_array_equal(recorded, pixels[None, :, None], strict=True)
 
 
 @pytest.mark.parametrize("frame_count", [2, 4])
 def test_save_requires_one_frame_per_event(tmp_path, frame_count):
     """Fail on an incomplete or overlong input stream."""
     events = [MDAEvent(index={"z": z}) for z in range(3)]
-    frames = (np.full((8, 16), z, dtype=np.uint16) for z in range(frame_count))
+    frames = (to_host(xp.full((8, 16), z, dtype=xp.uint16)) for z in range(frame_count))
     with pytest.raises(ValueError, match="zip"):
         save_acquisition(
             tmp_path / "incomplete.ome.zarr",

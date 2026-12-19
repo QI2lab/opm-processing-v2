@@ -30,6 +30,6 @@
 ## Run tests
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py -q
-uv run --no-sync python -m pytest tests/cpu/test_simulation.py -q
+$run = Join-Path 'F:\temp' ("opm-simulation-" + [guid]::NewGuid())
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_simulation.py --basetemp $run -q
 ```
