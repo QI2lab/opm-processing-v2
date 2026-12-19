@@ -1053,30 +1053,21 @@ def rayleigh_pair(request, optical_psf, microscope_parameters):
 
 
 @pytest.fixture(scope="session")
-def sparse_optical_volume(reconstruction_psf):
-    """Share the original 0.8-um acquisition and 0.4-um object truth."""
-    from scipy.signal import fftconvolve
-
-    from tests.simulation.objects import fluorescent_specimen
-
-    truth, beads = fluorescent_specimen((49, 65, 49), 0.4)
-    psf = reconstruction_psf(0.637, 0.4)
-    expectation = np.maximum(fftconvolve(truth.astype(np.float64), psf, mode="same"), 0)
-    photons = np.random.default_rng(637).poisson(expectation)[::2]
-    return truth, beads, psf, expectation, photons
-
-
-@pytest.fixture(scope="session")
 def complete_sparse_optical_volume(
-    sparse_optical_volume, simulation_parameters, acquisition_metadata
+    microscope_parameters,
+    simulation_parameters,
+    acquisition_metadata,
+    uniform_optical_calibration,
 ):
-    """Embed the original object in the full camera field with complete PSF margins."""
-    from scipy.signal import fftconvolve
-
+    """Sample one bead and filament phantom before blur and on the oblique grid."""
     from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
     from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
+    from tests.simulation.objects import centered_axis, fluorescent_specimen
 
-    original, beads, _, _, _ = sparse_optical_volume
+    p = microscope_parameters
+    # Even row and column counts keep the specimen centered on the full sensor.
+    # Sixty intervals give both coarse scans the same endpoints and PSF margins.
+    original, beads = fluorescent_specimen((61, 66, 50), p.scan_step_um)
     target_yx = simulation_parameters["camera_shape_yx"]
     padding = [(0, 0)]
     for size, target in zip(original.shape[1:], target_yx, strict=True):
@@ -1085,20 +1076,42 @@ def complete_sparse_optical_volume(
         padding.append((extra // 2, extra - extra // 2))
     truth = np.pad(original, padding)
     psf = generate_skewed_psf(
-        0.637,
-        0.115,
-        0.4,
-        30,
+        p.wavelength_um,
+        p.pixel_size_um,
+        p.scan_step_um,
+        p.angle_deg,
         parameters=psf_parameters_from_metadata(acquisition_metadata),
-    ).copy()
-    psf /= psf.sum()
+    )
     for coordinates, size, support in zip(
         np.nonzero(truth), truth.shape, psf.shape, strict=True
     ):
         assert coordinates.min() >= support // 2
         assert coordinates.max() < size - support // 2
-    expectation = np.maximum(fftconvolve(truth.astype(np.float64), psf, mode="same"), 0)
-    return truth, beads, psf, expectation
+    axes = tuple(centered_axis(e, p.fine_spacing_um) for e in (1.0, 3.5, 1.6))
+    density, _ = fluorescent_specimen(
+        tuple(map(len, axes)), p.fine_spacing_um, cartesian=True
+    )
+    _, detection = camera_psf(p)
+    signal = forward_model(
+        density / detection, Acquisition(axes, truth.shape, output="expectation"), p
+    )
+    np.testing.assert_allclose(signal.sum(), truth.sum(), rtol=0.1)
+    # Uniform fluorescence extends beyond the sensor, independently of the emitters.
+    background = uniform_optical_calibration(
+        p, truth.shape, photon_budget=(simulation_parameters["photon_budgets"][0][1], 0)
+    )
+    return SimpleNamespace(
+        truth=truth + background,
+        beads=beads,
+        source=truth,
+        background=background,
+        expectation=signal + background,
+        camera=p.camera,
+        source_extent_zyx=tuple(
+            axis[-1] + halo
+            for axis, halo in zip(axes, p.psf_half_extent_zyx_um, strict=True)
+        ),
+    )
 
 
 @pytest.fixture
@@ -1131,16 +1144,6 @@ def planar_camera_acquisition(
         padding.append((extra // 2, extra - extra // 2))
     point_truth = np.pad(original, padding)
     points_yx = np.argwhere(point_truth > 0)
-    kernel = generate_proj_psf(
-        microscope.wavelength_um,
-        microscope.pixel_size_um,
-        parameters=psf_parameters_from_metadata(acquisition_metadata),
-    )[0]
-    for coordinates, size, support in zip(
-        points_yx.T, point_truth.shape, kernel.shape, strict=True
-    ):
-        assert coordinates.min() >= support // 2
-        assert coordinates.max() < size - support // 2
     # Optical blur acts on the physical emitter density before pixel integration.
     shape = (1, *point_truth.shape)
     pixel = microscope.pixel_size_um
@@ -1155,18 +1158,36 @@ def planar_camera_acquisition(
         deposit_point(
             density, axes, (x[column], y[row], 0), point_truth[row, column] / efficiency
         )
-    signal = forward_model(
-        density,
-        Acquisition(axes, shape, geometry="cartesian", output="expectation"),
-        microscope,
-    )[0]
+    channels = tuple(
+        ChannelMetadata(c, f"{nm}nm", nm, 10.0, 10.0) for c, nm in enumerate((561, 637))
+    )
+    signals = []
+    for channel in channels:
+        wavelength = channel.wavelength_nm / 1000
+        kernel = generate_proj_psf(
+            wavelength,
+            pixel,
+            parameters=psf_parameters_from_metadata(acquisition_metadata),
+        )[0]
+        for coordinates, size, support in zip(
+            points_yx.T, point_truth.shape, kernel.shape, strict=True
+        ):
+            assert coordinates.min() >= support // 2
+            assert coordinates.max() < size - support // 2
+        signals.append(
+            forward_model(
+                density,
+                Acquisition(axes, shape, geometry="cartesian", output="expectation"),
+                replace(microscope, wavelength_um=wavelength),
+            )[0]
+        )
     truth = np.empty((2, 2, 2, 1, *point_truth.shape), np.float32)
     raw = np.empty(truth.shape, np.uint16)
     for time, position, channel in np.ndindex(2, 2, 2):
         dose = 1 + time / 4 + channel / 2 + position / 8
         obj = point_truth * dose
         truth[time, position, channel, 0] = obj
-        expectation = dose * signal + 0.25
+        expectation = dose * signals[channel] + 0.25
         raw[time, position, channel, 0] = digitize(
             expectation, camera, seed=31 + 100 * time + 10 * position + channel
         )
@@ -1175,7 +1196,7 @@ def planar_camera_acquisition(
         raw,
         name="planar_points",
         mode=mode,
-        channels=tuple(ChannelMetadata(c, "637nm", None, 10.0, 10.0) for c in range(2)),
+        channels=channels,
         camera_offset=camera.offset_adu,
         camera_conversion=camera.electrons_per_adu,
         camera_read_noise_e=camera.read_noise_e,

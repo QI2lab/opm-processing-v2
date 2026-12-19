@@ -164,13 +164,24 @@ def test_physical_gradient_consensus(cupy_gpu, reconstruction_psf, specimen):
 
 @pytest.mark.unit
 def test_sparse_optical_beads_recover_flux_and_predict_withheld_planes(
-    cupy_gpu, sparse_optical_volume
+    cupy_gpu, complete_sparse_optical_volume, reconstruction_psf
 ):
     """Check acquisition-grid accuracy independently of disk writing and deskewing."""
+    from opm_processing.imageprocessing.camera import camera_correct
+    from tests.simulation.camera import digitize
+
     solver = importlib.import_module("opm_processing.imageprocessing.rlgc")
-    truth, _, known_psf, expectation, photons = sparse_optical_volume
+    case = complete_sparse_optical_volume
+    truth, expectation, camera = case.truth, case.expectation, case.camera
+    known_psf = reconstruction_psf(0.637, 0.4)
+    raw = digitize(expectation[::2], camera, seed=637)
+    photons = camera_correct(raw, camera.offset_adu, camera.electrons_per_adu)
     recovered = solver.rlgc(
-        photons.astype(np.float32), known_psf, scan_upsample_factor=2, boundary="zero"
+        photons,
+        known_psf,
+        scan_upsample_factor=2,
+        boundary="zero",
+        read_noise=camera.read_noise_e,
     )
     assert recovered.shape == truth.shape
     baseline = interp1d(np.arange(photons.shape[0]), photons, axis=0)(

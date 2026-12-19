@@ -194,15 +194,17 @@ def siemens_star(
     return (pattern * (np.abs(z) < thickness_um / 2)).astype(np.float32)
 
 
-def fluorescent_specimen(shape, scan_step):
-    """Integrate beads and a finite filament on the requested oblique grid.
+def fluorescent_specimen(shape, scan_step, *, cartesian=False):
+    """Integrate the same beads and filament on a camera or fine object grid.
 
     Parameters
     ----------
     shape : tuple of int
-        Scan, detector-row, and detector-column dimensions.
+        Oblique SYX or Cartesian ZYX dimensions.
     scan_step : float
-        Scan displacement per plane in micrometers.
+        Scan displacement or isotropic Cartesian spacing in micrometers.
+    cartesian : bool
+        Sample the specimen in laboratory coordinates before optical blur.
 
     Returns
     -------
@@ -211,10 +213,17 @@ def fluorescent_specimen(shape, scan_step):
         bead centers in laboratory XYZ micrometers. Beads have 380 nm diameter
         and 10,000 fluorescence units; the 220 nm filament has 5,000 units.
     """
-    from opm_processing.imageprocessing.opmpsf import get_skewed_coords
+    from opm_processing.imageprocessing.opmpsf import (
+        centered_sensor_axes,
+        get_skewed_coords,
+    )
 
-    coordinates = get_skewed_coords(shape, 0.115, scan_step, np.deg2rad(30))
-    x, y, z = (coordinate - coordinate.mean() for coordinate in coordinates)
+    if cartesian:
+        axes = centered_sensor_axes(shape, (scan_step,) * 3)
+        z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
+    else:
+        coordinates = get_skewed_coords(shape, 0.115, scan_step, np.deg2rad(30))
+        x, y, z = (coordinate - coordinate.mean() for coordinate in coordinates)
     truth = np.zeros(shape, dtype=np.float64)
     # (X,Y,Z) centers in um; different Y phases include missing scan planes.
     beads = [(-1.25, -3.1, -0.55), (1.0, 2.7, 0.65), (0.6, -0.65, -0.65)]
@@ -225,11 +234,14 @@ def fluorescent_specimen(shape, scan_step):
     for ds in offsets:
         for dy in offsets:
             for dx in offsets:
-                xyz = (
-                    x + dx * 0.115,
-                    y + ds * scan_step + dy * 0.115 * np.cos(np.deg2rad(30)),
-                    z + dy * 0.115 * np.sin(np.deg2rad(30)),
-                )
+                if cartesian:
+                    xyz = (x + dx * scan_step, y + dy * scan_step, z + ds * scan_step)
+                else:
+                    xyz = (
+                        x + dx * 0.115,
+                        y + ds * scan_step + dy * 0.115 * np.cos(np.deg2rad(30)),
+                        z + dy * 0.115 * np.sin(np.deg2rad(30)),
+                    )
                 for center in beads:
                     distance2 = sum(
                         (coord - c) ** 2 for coord, c in zip(xyz, center, strict=False)

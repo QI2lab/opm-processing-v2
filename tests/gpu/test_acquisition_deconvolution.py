@@ -65,11 +65,10 @@ def test_planar_deconvolution_recovers_saved_emitters_in_every_series(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", ["mirror", "stage"])
-@pytest.mark.parametrize("factor", [1, 2], ids=["native", "sparse2"])
+@pytest.mark.parametrize("factor", [1, 2, 3], ids=["native", "sparse2", "sparse3"])
 def test_saved_objects_preserve_flux_positions_and_all_series(
     cupy_gpu,
     complete_sparse_optical_volume,
-    camera_calibration,
     opm_v2_acquisition_factory,
     invoke_cli,
     monkeypatch,
@@ -77,8 +76,6 @@ def test_saved_objects_preserve_flux_positions_and_all_series(
     factor,
 ):
     """Check actual object accuracy before persisting every acquired time/channel."""
-    from dataclasses import replace
-
     from opm_processing.imageprocessing import rlgc
     from opm_processing.imageprocessing.opmpsf import (
         camera_grid_center,
@@ -86,8 +83,13 @@ def test_saved_objects_preserve_flux_positions_and_all_series(
     )
     from tests.simulation.camera import digitize
 
-    truth, beads, _, expectation = complete_sparse_optical_volume
-    camera = replace(camera_calibration, read_noise_e=0)
+    case = complete_sparse_optical_volume
+    truth, beads, expectation, camera = (
+        case.truth,
+        case.beads,
+        case.expectation,
+        case.camera,
+    )
     scales = np.asarray(((1.0, 2.0), (0.5, 1.5)))
     raw = np.stack(
         [
@@ -118,7 +120,7 @@ def test_saved_objects_preserve_flux_positions_and_all_series(
         scan_axis_step_um=0.4 * factor,
         camera_offset=camera.offset_adu,
         camera_conversion=camera.electrons_per_adu,
-        camera_read_noise_e=0,
+        camera_read_noise_e=camera.read_noise_e,
         stage_positions_zxy=((0.0, 0.0, 0.0),),
     )
     reconstruct = rlgc.rlgc
@@ -179,6 +181,14 @@ def test_saved_objects_preserve_flux_positions_and_all_series(
         )
     )
     saved_coordinates = np.meshgrid(*saved_axes, indexing="ij", sparse=True)
+    # Check source flux separately so the uniform background cannot mask a loss.
+    source_region = np.ones(truth.shape, bool)
+    saved_region = np.ones(saved.shape[-3:], bool)
+    for axis, radius in enumerate(case.source_extent_zyx):
+        source_region &= np.abs(coordinates[2 - axis]) <= radius
+        saved_region &= np.abs(saved_coordinates[axis] - center_zyx[axis]) <= radius
+    # A deskewed voxel spans 2 * pixel / step oblique voxels at 30 degrees.
+    saved_background = case.background.mean(dtype=np.float64) * 2 * 0.115 / 0.4
     for (time, channel), (measured, obj) in zip(
         np.ndindex(scales.shape), accepted, strict=True
     ):
@@ -194,6 +204,16 @@ def test_saved_objects_preserve_flux_positions_and_all_series(
         # Samples are photon counts per voxel, not a fluorescence density.
         np.testing.assert_allclose(obj.sum(), expected.sum(), rtol=0.1)
         np.testing.assert_allclose(actual.sum(), expected.sum(), rtol=0.1)
+        scale = scales[time, channel]
+        flux = case.source.sum(dtype=np.float64) * scale
+        np.testing.assert_allclose(
+            (obj[source_region] - scale * case.background[source_region]).sum(),
+            flux,
+            rtol=0.1,
+        )
+        np.testing.assert_allclose(
+            (actual[saved_region] - scale * saved_background).sum(), flux, rtol=0.1
+        )
         for bead in beads:
             region = (
                 sum(
