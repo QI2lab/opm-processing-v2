@@ -117,5 +117,6 @@ def _check_point_spread(scene, planes, scans, step, nm, config):
         k, i, j = xp.unravel_index(patch.argmax(), patch.shape)
         xp.testing.assert_allclose(columns[cols][j], x, atol=0.05 / 2, rtol=0)
         xp.testing.assert_allclose(scans[k], crossing, atol=step / 2, rtol=0)
-        # A point occupies at most two adjacent columns before optical blur.
-        assert 0 < patch[k, i, j + 3] < patch[k, i, j]
+        # An unblurred point spans at most two columns. Stay on the sensor.
+        side = j + 3 if j + 3 < patch.shape[2] else j - 3
+        assert 0 < patch[k, i, side] < patch[k, i, j]
