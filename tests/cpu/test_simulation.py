@@ -3,13 +3,14 @@
 from hashlib import sha256
 
 import pytest
+from yaozarrs import open_group
 
 from opm_processing.dataio.acquisition import (
     inspect_acquisition,
     open_acquisition_datastore,
 )
-from tests.simulation.backend import xp
-from tests.simulation.optics import scan_axes
+from opm_processing.simulation.backend import xp
+from opm_processing.simulation.optics import scan_axes
 
 
 @pytest.mark.integration
@@ -45,6 +46,17 @@ def test_saved_simulation(
     assert metadata.channels[0].wavelength_nm == nm
     assert metadata.channels[0].exposure_ms == exposure_ms
     xp.testing.assert_allclose(metadata.stage_positions_zxy, positions)
+
+    root = open_group(path)
+    image = root if len(positions) == 1 else root["0"]
+    frame = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
+    step_key = "scan_axis_step_um" if stage else "image_mirror_step_um"
+    assert frame["DAQ"][step_key] == step
+    assert frame["Camera"]["exposure_ms"] == exposure_ms
+    assert (
+        frame["Camera"]["camera_crop_y"],
+        frame["Camera"]["camera_crop_x"],
+    ) == metadata.shape[-2:]
 
     source = open_acquisition_datastore(metadata)
     checksum = sha256()

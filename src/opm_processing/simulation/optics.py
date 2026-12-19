@@ -1,10 +1,21 @@
 """Moving Gaussian light sheet and vectorial detection on a fine Cartesian grid."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
-from tests.simulation.backend import ndimage, signal, xp
-from tests.simulation.lab_scene import LabScene, centered_axis, point_sources
+from opm_processing.simulation.backend import ndimage, signal, xp
+from opm_processing.simulation.lab_scene import centered_axis, point_sources
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
+
+    from opm_processing.simulation.lab_scene import LabScene
+
+Profile = Literal["uniform", "edge-taper", "edge-taper-dip"]
+Axes = tuple[xp.ndarray, xp.ndarray, xp.ndarray]
 
 
 @dataclass(frozen=True)
@@ -17,7 +28,7 @@ class OpticalPlane:
     photons_per_ms: xp.ndarray
 
 
-def detection_psf(config, emission_nm):
+def detection_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     """Evaluate the Cartesian detection PSF with unit focal-plane integral."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
@@ -37,7 +48,9 @@ def detection_psf(config, emission_nm):
     return axes, psf.astype(xp.float32)
 
 
-def _sample(field, axes, oblique_axes, p):
+def _sample(
+    field: xp.ndarray, axes: Axes, oblique_axes: Axes, p: Mapping
+) -> xp.ndarray:
     """Interpolate at fine-grid centers without integrating a camera pixel."""
     scan, rows, columns = oblique_axes
     z, y, x = axes
@@ -53,7 +66,7 @@ def _sample(field, axes, oblique_axes, p):
     )
 
 
-def oblique_psf(config, emission_nm):
+def oblique_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     """Sample the detection PSF in scan, tilted row and X at the laboratory pitch."""
     axes, psf = detection_psf(config, emission_nm)
     p = config["microscope"]
@@ -64,7 +77,9 @@ def oblique_psf(config, emission_nm):
     return (scan, row, x), _sample(psf, axes, (scan, row, x), p)
 
 
-def illumination_profile(x_um, width_um, profile, config):
+def illumination_profile(
+    x_um: xp.ndarray, width_um: float, profile: Profile, config: Mapping
+) -> xp.ndarray:
     """Return the dimensionless illumination across the full lateral field."""
     settings = config["optics"]
     if profile == "uniform":
@@ -80,7 +95,13 @@ def illumination_profile(x_um, width_um, profile, config):
     return power.astype(xp.float32)
 
 
-def sheet_geometry(y_um, z_um, scan_um, excitation_nm, config):
+def sheet_geometry(
+    y_um: xp.ndarray,
+    z_um: xp.ndarray,
+    scan_um: float | xp.ndarray,
+    excitation_nm: float,
+    config: Mapping,
+) -> tuple[xp.ndarray, xp.ndarray, float]:
     """Return signed perpendicular distance, local 1/e² radius and waist in µm.
 
     The paraxial beam focuses in one dimension. Its 1/e² intensity radius
@@ -100,13 +121,21 @@ def sheet_geometry(y_um, z_um, scan_um, excitation_nm, config):
     return d, radius, waist
 
 
-def light_sheet(y_um, z_um, scan_um, excitation_nm, config):
+def light_sheet(
+    y_um: xp.ndarray,
+    z_um: xp.ndarray,
+    scan_um: float | xp.ndarray,
+    excitation_nm: float,
+    config: Mapping,
+) -> xp.ndarray:
     """Evaluate the moving Gaussian sheet with its waist at (scan, 0)."""
     d, radius, waist = sheet_geometry(y_um, z_um, scan_um, excitation_nm, config)
     return (waist / radius * xp.exp(-2 * (d / radius) ** 2)).astype(xp.float32)
 
 
-def point_photon_rates(scene, config, scan_step_um, profile, nm):
+def point_photon_rates(
+    scene: LabScene, config: Mapping, scan_step_um: float, profile: Profile, nm: float
+) -> Iterator[tuple[Axes, xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
     Sum shifted PSFs directly at the oblique samples. Each point occupies
@@ -155,7 +184,13 @@ def point_photon_rates(scene, config, scan_step_um, profile, nm):
         yield (k[:, None], i[:, None], j), rate * scale
 
 
-def _source_blocks(scene, roi_zx, psf_axes, config, profile):
+def _source_blocks(
+    scene: LabScene,
+    roi_zx: tuple[int, int],
+    psf_axes: Axes,
+    config: Mapping,
+    profile: Profile,
+) -> Iterator[tuple[Axes, xp.ndarray]]:
     """Keep only fluorescent regions that can contribute to this ROI.
 
     Split at dark X columns before convolution. Full PSF tails from neighboring
@@ -180,7 +215,7 @@ def _source_blocks(scene, roi_zx, psf_axes, config, profile):
         yield axes, block[zi, yi] * lateral
 
 
-def scan_axes(scene: LabScene, config, scan_step_um):
+def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> Axes:
     """Return the full scan, tilted row and X coordinates in micrometers."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
@@ -199,15 +234,15 @@ def scan_axes(scene: LabScene, config, scan_step_um):
 
 def optical_scan(
     scene: LabScene,
-    config,
+    config: Mapping,
     *,
-    excitation_nm,
-    emission_nm,
-    profile,
-    scan_step_um,
-    source_rate_per_ms,
-    roi_zx=(0, 0),
-):
+    excitation_nm: float,
+    emission_nm: float,
+    profile: Profile,
+    scan_step_um: float,
+    source_rate_per_ms: float,
+    roi_zx: tuple[int, int] = (0, 0),
+) -> Iterator[OpticalPlane]:
     """Yield fine-grid photon rates for the full scan of one ROI.
 
     The source rate is detectable photons per millisecond per unit of scene
@@ -251,3 +286,27 @@ def optical_scan(
         xp.maximum(mean, 0, out=mean)
         mean *= source_rate_per_ms * pitch**3 * pitch**2
         yield OpticalPlane(s, rows, columns, mean)
+
+
+def render_scan(
+    scene: LabScene,
+    config: Mapping,
+    *,
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+    roi_zx: tuple[int, int] = (0, 0),
+) -> tuple[OpticalPlane, ...]:
+    """Render one ROI using the channel wavelength for excitation and emission."""
+    return tuple(
+        optical_scan(
+            scene,
+            config,
+            excitation_nm=wavelength_nm,
+            emission_nm=wavelength_nm,
+            profile=profile,
+            scan_step_um=scan_step_um,
+            source_rate_per_ms=config["optics"]["source_rate_per_ms"],
+            roi_zx=roi_zx,
+        )
+    )

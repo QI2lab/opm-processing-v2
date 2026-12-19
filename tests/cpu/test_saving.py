@@ -10,8 +10,8 @@ from opm_processing.dataio.acquisition import (
     inspect_acquisition,
     open_acquisition_datastore,
 )
-from tests.simulation.backend import to_host, xp
-from tests.simulation.saving import save_acquisition
+from opm_processing.simulation.backend import to_host, xp
+from opm_processing.simulation.saving import save_acquisition
 
 pytestmark = pytest.mark.unit
 

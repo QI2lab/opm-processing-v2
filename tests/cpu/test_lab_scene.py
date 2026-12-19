@@ -2,8 +2,8 @@
 
 import pytest
 
-from tests.simulation.backend import ndimage, xp
-from tests.simulation.lab_scene import siemens_star
+from opm_processing.simulation.backend import ndimage, xp
+from opm_processing.simulation.lab_scene import siemens_star
 
 pytestmark = pytest.mark.unit
 

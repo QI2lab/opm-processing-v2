@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 from typing import TYPE_CHECKING, Literal
 
-from tests.simulation.backend import xp
+from opm_processing.simulation.backend import xp
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
+
+Target = Literal["points", "sphere", "spheres", "siemens-star", "line-pairs"]
 
 
 @dataclass(frozen=True)
@@ -25,9 +28,17 @@ class LabScene:
     roi_z_um: xp.ndarray
     roi_x_um: xp.ndarray
     roi_size_zx_um: tuple[float, float]
+    kind: Target
+
+    @property
+    def positions(self) -> tuple[tuple[int, int], ...]:
+        """Return ROI indices in acquisition order, scanning X within each depth."""
+        return tuple(product(range(len(self.roi_z_um)), range(len(self.roi_x_um))))
 
 
-def _sphere_layout(layout, size_zx, diameter):
+def _sphere_layout(
+    layout: Mapping, size_zx: tuple[float, float], diameter: float
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
     """Place a sphere in each ROI, each shared strip and each four-way overlap."""
     pitch = xp.asarray(size_zx) * (1 - xp.asarray(layout["overlap_zx"]))
     # Even indices are ROI centers. Odd indices are overlap midpoints.
@@ -42,18 +53,15 @@ def _sphere_layout(layout, size_zx, diameter):
     return z[::2], x[::2], centers
 
 
-def make_lab_scene(
-    kind: Literal["points", "sphere", "spheres", "siemens-star", "line-pairs"],
-    config: dict,
-) -> LabScene:
+def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     """Generate a single specimen on the fine Cartesian grid.
 
     Parameters
     ----------
     kind : str
         Distributed points, one sphere, a sphere mosaic, a Siemens star or line pairs.
-    config : dict
-        Physical settings from tests/fixtures/configs/simulation.json.
+    config : mapping
+        Physical settings from ``opm_processing.simulation.load_config()``.
 
     Returns
     -------
@@ -101,10 +109,15 @@ def make_lab_scene(
         centers[:, 0] = positions
     elif kind in ("sphere", "siemens-star"):
         centers = xp.zeros((1, 3))
-    return LabScene(axes, density, centers, roi_z, roi_x, (depth, width))
+    return LabScene(axes, density, centers, roi_z, roi_x, (depth, width), kind)
 
 
-def specimen_density(kind, spacing, half_extent_zyx_um, features):
+def specimen_density(
+    kind: Target,
+    spacing: float,
+    half_extent_zyx_um: Sequence[float],
+    features: Mapping,
+) -> tuple[tuple[xp.ndarray, ...], xp.ndarray, Mapping]:
     """Build the shared ZYX specimen and its landmarks before optical simulation."""
     axes = tuple(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
     if kind == "points":
@@ -126,7 +139,11 @@ def specimen_density(kind, spacing, half_extent_zyx_um, features):
     return axes, density, features
 
 
-def point_sources(axes_zyx, centers_xyz_um, photons=1.0):
+def point_sources(
+    axes_zyx: Sequence[xp.ndarray],
+    centers_xyz_um: Sequence[Sequence[float]],
+    photons: float = 1.0,
+) -> xp.ndarray:
     """Deposit the same integrated photon count at every specified position."""
     density = xp.zeros(tuple(map(len, axes_zyx)), dtype=xp.float32)
     for center in centers_xyz_um:

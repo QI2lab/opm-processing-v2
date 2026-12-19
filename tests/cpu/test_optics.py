@@ -2,15 +2,15 @@
 
 import pytest
 
-from tests.fixtures.optics import CHANNELS_NM
-from tests.simulation.backend import xp
-from tests.simulation.optics import (
+from opm_processing.simulation.backend import xp
+from opm_processing.simulation.optics import (
     detection_psf,
     illumination_profile,
     light_sheet,
     oblique_psf,
     point_photon_rates,
 )
+from tests.fixtures.optics import CHANNELS_NM
 
 pytestmark = pytest.mark.unit
 

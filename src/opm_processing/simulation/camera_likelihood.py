@@ -16,7 +16,7 @@ from scipy.stats import poisson
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
-    from tests.simulation.camera import Camera
+    from opm_processing.simulation.camera import Camera
 
 
 def camera_log_likelihood(

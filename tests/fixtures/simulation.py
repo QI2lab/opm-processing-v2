@@ -1,7 +1,6 @@
-"""Compose complete simulated acquisitions for on-disk integration inputs."""
+"""Share saved simulations and verify their original camera bytes."""
 
 from hashlib import sha256
-from itertools import product
 
 import pytest
 
@@ -20,15 +19,13 @@ def saved_acquisition(
     scene_name,
     lab_scene_factory,
     optical_settings,
-    camera_calibration,
     exposure_ms,
     capture_scan,
     scan_mode,
 ):
-    """Stream every ROI into one single-wavelength opm-v2 acquisition."""
-    from tests.simulation.backend import to_host
-    from tests.simulation.optics import scan_axes
-    from tests.simulation.saving import save_acquisition
+    """Write the exact camera volumes used by the unit tests."""
+    from opm_processing.simulation.backend import to_host
+    from opm_processing.simulation.saving import save_simulation
 
     key = scene_name, optical_settings, exposure_ms, scan_mode
     if key in _saved_scans:
@@ -36,31 +33,11 @@ def saved_acquisition(
 
     scene = lab_scene_factory(scene_name)
     step, profile, nm = optical_settings
-    scans, _, _ = scan_axes(scene, simulation_parameters, step)
-    positions = tuple(product(range(len(scene.roi_z_um)), range(len(scene.roi_x_um))))
-    sizes = {"t": 1, "p": len(positions), "z": len(scans), "c": 1}
-    p = simulation_parameters["microscope"]
-    events = _camera_events(
-        scene,
-        positions,
-        scans,
-        scan_mode,
-        nm,
-        step,
-        exposure_ms,
-        camera_calibration,
-        p["angle_deg"],
-    )
-    config = {"opm_mode": scan_mode}
-    if len(positions) > 1:
-        depth, lateral = simulation_parameters["lab_scenes"]["overlap_zx"]
-        config["Positions"] = {"z_axis_overlap": depth, "tile_axis_overlap": lateral}
-
     checksum = sha256()
 
     def frames():
-        """Retain only the current image and a digest of the original camera bytes."""
-        for roi in positions:
+        """Hash the camera bytes before they reach the acquisition writer."""
+        for roi in scene.positions:
             for frame in capture_scan(scene_name, roi, exposure_ms, scan_mode):
                 image = to_host(frame)
                 checksum.update(image)
@@ -68,52 +45,16 @@ def saved_acquisition(
 
     name = f"{scene_name}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{scan_mode}"
     path = tmp_path_factory.mktemp("simulation") / f"{name}.ome.zarr"
-    save_acquisition(
+    save_simulation(
         path,
         frames(),
-        events=events,
-        index_sizes=sizes,
-        acquisition_order=tuple(sizes),
-        pixel_size_um=p["pixel_size_um"],
-        acquisition_metadata={
-            "acq_config": config,
-            "target": scene_name,
-            "profile": profile,
-        },
+        scene,
+        simulation_parameters,
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+        exposure_ms=exposure_ms,
+        mode=scan_mode,
     )
     _saved_scans[key] = path, checksum.digest()
     return _saved_scans[key]
-
-
-def _camera_events(scene, positions, scans, mode, nm, step, exposure_ms, camera, angle):
-    """Record positive stage X motion opposite image Y and fixed mirror-stage positions."""
-    from useq import MDAEvent
-
-    events = []
-    for position, (z, x) in enumerate(positions):
-        for index, scan in enumerate(scans.tolist()):
-            events.append(
-                MDAEvent(
-                    index={"t": 0, "p": position, "z": index, "c": 0},
-                    exposure=exposure_ms,
-                    metadata={
-                        "DAQ": {
-                            "mode": mode,
-                            "current_channel": f"{nm}nm",
-                            "scan_axis_step_um": step,
-                        },
-                        "Camera": {
-                            "offset": camera.offset_adu,
-                            "e_to_ADU": camera.electrons_per_adu,
-                            "read_noise_e": camera.read_noise_e,
-                        },
-                        "OPM": {"angle_deg": angle},
-                        "Stage": {
-                            "x_pos": float(scan) if mode == "stage" else 0.0,
-                            "y_pos": float(scene.roi_x_um[x]),
-                            "z_pos": -float(scene.roi_z_um[z]),
-                        },
-                    },
-                )
-            )
-    return events

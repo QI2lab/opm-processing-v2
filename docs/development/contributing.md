@@ -16,9 +16,9 @@ units, returned values, and meaningful algorithm conventions. Keep helpers and
 state limited to what the calculation needs. The controlled acquisition format
 is the input contract; support additional formats only when explicitly required.
 
-Core processing belongs in `src/opm_processing`. Simulation setup, forward models, configurations, and comparison figure generators
-belong under `tests/`. `scripts/` contains only a usage example. Generated outputs
-belong under ignored `diagnostics/` or pytest temporary directories.
+Keep the simulator and its calibration in `src/opm_processing/simulation`.
+Test parameterization, fixture caches and assertions belong under `tests/`.
+Generated test outputs belong under ignored `diagnostics/` or pytest temporary directories.
 
 ## Validate changes
 

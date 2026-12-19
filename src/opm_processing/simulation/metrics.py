@@ -1,10 +1,19 @@
 """Log-likelihood ratios for independent Poisson counts."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as np
 from scipy.special import kl_div
 
+if TYPE_CHECKING:
+    from numpy.typing import ArrayLike
 
-def poisson_log_ratio_moments(expectation, prediction):
+
+def poisson_log_ratio_moments(
+    expectation: ArrayLike, prediction: ArrayLike
+) -> tuple[float, float]:
     """Exact mean and variance of log p(N|lambda)/p(N|mu), N~Pois(lambda).
 
     Pixels are independent. Preserve impossible hypotheses and deterministic

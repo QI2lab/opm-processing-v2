@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
-from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
+from opm_processing.simulation import load_config
+
 if TYPE_CHECKING:
-    from tests.simulation.camera import Camera
+    from opm_processing.simulation.camera import Camera
 
 GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
 CHANNELS_NM = (488, 637)
@@ -53,9 +53,7 @@ def freeze_metadata(value):
     return value
 
 
-PARAMETERS = freeze_metadata(
-    json.loads((Path(__file__).parent / "configs/simulation.json").read_text())
-)
+PARAMETERS = freeze_metadata(load_config())
 
 
 @pytest.fixture(scope="session")
@@ -73,7 +71,7 @@ def scene_name(request):
 @pytest.fixture(scope="session")
 def lab_scene_factory(simulation_parameters):
     """Reuse the same Cartesian density across positions and optical settings."""
-    from tests.simulation.lab_scene import make_lab_scene
+    from opm_processing.simulation.lab_scene import make_lab_scene
 
     @cache
     def create(name):
@@ -129,25 +127,19 @@ def scan_mode(request):
 @pytest.fixture(scope="session")
 def render_scan(optical_settings, simulation_parameters, lab_scene_factory):
     """Reuse one full fine-grid ROI across both exposures and scan directions."""
-    from tests.simulation.optics import optical_scan
+    from opm_processing.simulation.optics import render_scan as render_roi
 
     step, profile, nm = optical_settings
 
     @lru_cache(maxsize=1)
     def render(name, roi_zx):
-        return tuple(
-            optical_scan(
-                lab_scene_factory(name),
-                simulation_parameters,
-                excitation_nm=nm,
-                emission_nm=nm,
-                profile=profile,
-                scan_step_um=step,
-                source_rate_per_ms=simulation_parameters["optics"][
-                    "source_rate_per_ms"
-                ],
-                roi_zx=roi_zx,
-            )
+        return render_roi(
+            lab_scene_factory(name),
+            simulation_parameters,
+            wavelength_nm=nm,
+            profile=profile,
+            scan_step_um=step,
+            roi_zx=roi_zx,
         )
 
     return render
@@ -162,20 +154,16 @@ def optical_volume(scene_roi, render_scan):
 @pytest.fixture(scope="session")
 def capture_scan(camera_calibration, render_scan):
     """Share the current optical setting's digitized scans with the raw writer."""
-    from tests.simulation.backend import xp
-    from tests.simulation.camera import capture
+    from opm_processing.simulation.camera import capture_scan as capture_roi
 
     @cache
     def frames(name, roi_zx, exposure_ms, mode):
-        planes = render_scan(name, roi_zx)
-        if mode == "stage":
-            planes = planes[::-1]
-        rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
-        return xp.stack(
-            [
-                capture(plane, camera_calibration, exposure_ms=exposure_ms, rng=rng)
-                for plane in planes
-            ]
+        return capture_roi(
+            render_scan(name, roi_zx),
+            camera_calibration,
+            exposure_ms=exposure_ms,
+            mode=mode,
+            roi_zx=roi_zx,
         )
 
     yield frames
@@ -191,12 +179,9 @@ def camera_volume(capture_scan, scene_roi, exposure_ms, scan_mode):
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
     """Use the ORCA-Fusion BT readout calibration and sensor region."""
-    from tests.simulation.camera import Camera
+    from opm_processing.simulation.camera import Camera
 
-    return Camera(
-        **simulation_parameters["microscope"]["camera"],
-        shape_yx=simulation_parameters["camera_shape_yx"],
-    )
+    return Camera.from_config(simulation_parameters)
 
 
 @pytest.fixture(scope="session")

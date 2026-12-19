@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from scipy.stats import norm, poisson
 
-from tests.simulation.camera_likelihood import camera_log_likelihood
-from tests.simulation.metrics import poisson_log_ratio_moments
+from opm_processing.simulation.camera_likelihood import camera_log_likelihood
+from opm_processing.simulation.metrics import poisson_log_ratio_moments
 
 pytestmark = pytest.mark.unit
 

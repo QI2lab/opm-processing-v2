@@ -2,8 +2,8 @@
 
 import pytest
 
-from tests.simulation.backend import xp
-from tests.simulation.camera import bin_photon_rate
+from opm_processing.simulation.backend import xp
+from opm_processing.simulation.camera import bin_photon_rate
 
 pytestmark = pytest.mark.unit
 

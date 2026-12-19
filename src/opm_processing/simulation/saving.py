@@ -1,0 +1,158 @@
+"""Stream digitized camera frames to the opm-v2 OME-Zarr writer."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+    from pathlib import Path
+
+    import numpy as np
+    from useq import MDAEvent
+
+    from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.camera import Camera, ScanMode
+    from opm_processing.simulation.lab_scene import LabScene
+    from opm_processing.simulation.optics import Profile
+
+
+def _camera_events(
+    scene: LabScene,
+    scans: xp.ndarray,
+    mode: ScanMode,
+    nm: int,
+    step: float,
+    exposure_ms: float,
+    camera: Camera,
+    angle: float,
+) -> list[MDAEvent]:
+    """Record positive stage X motion opposite image Y and fixed mirror-stage positions."""
+    from useq import MDAEvent
+
+    step_key = "scan_axis_step_um" if mode == "stage" else "image_mirror_step_um"
+    events = []
+    for position, (z, x) in enumerate(scene.positions):
+        for index, scan in enumerate(scans.tolist()):
+            events.append(
+                MDAEvent(
+                    index={"t": 0, "p": position, "z": index, "c": 0},
+                    exposure=exposure_ms,
+                    metadata={
+                        "DAQ": {
+                            "mode": mode,
+                            "current_channel": f"{nm}nm",
+                            step_key: step,
+                        },
+                        "Camera": {
+                            "exposure_ms": exposure_ms,
+                            "camera_crop_x": camera.shape_yx[1],
+                            "camera_crop_y": camera.shape_yx[0],
+                            "offset": camera.offset_adu,
+                            "e_to_ADU": camera.electrons_per_adu,
+                            "read_noise_e": camera.read_noise_e,
+                        },
+                        "OPM": {"angle_deg": angle},
+                        "Stage": {
+                            "x_pos": float(scan) if mode == "stage" else 0.0,
+                            "y_pos": float(scene.roi_x_um[x]),
+                            "z_pos": -float(scene.roi_z_um[z]),
+                        },
+                    },
+                )
+            )
+    return events
+
+
+def save_simulation(
+    path: Path,
+    frames: Iterable[np.ndarray],
+    scene: LabScene,
+    config: Mapping,
+    *,
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+    exposure_ms: float,
+    mode: ScanMode,
+) -> Path:
+    """Write a single-channel simulation in position and scan order to OME-Zarr."""
+    from opm_processing.simulation.camera import Camera
+    from opm_processing.simulation.optics import scan_axes
+
+    scans, _, _ = scan_axes(scene, config, scan_step_um)
+    sizes = {"t": 1, "p": len(scene.positions), "z": len(scans), "c": 1}
+    p = config["microscope"]
+    events = _camera_events(
+        scene,
+        scans,
+        mode,
+        wavelength_nm,
+        scan_step_um,
+        exposure_ms,
+        Camera.from_config(config),
+        p["angle_deg"],
+    )
+    acquisition = {"opm_mode": mode}
+    if len(scene.positions) > 1:
+        depth, lateral = config["lab_scenes"]["overlap_zx"]
+        acquisition["Positions"] = {
+            "z_axis_overlap": depth,
+            "tile_axis_overlap": lateral,
+        }
+    return save_acquisition(
+        path,
+        frames,
+        events=events,
+        index_sizes=sizes,
+        acquisition_order=tuple(sizes),
+        pixel_size_um=p["pixel_size_um"],
+        acquisition_metadata={
+            "acq_config": acquisition,
+            "target": scene.kind,
+            "profile": profile,
+        },
+    )
+
+
+def save_acquisition(
+    path: Path,
+    frames: Iterable[np.ndarray],
+    *,
+    events: Sequence[MDAEvent],
+    index_sizes: dict[str, int],
+    acquisition_order: Sequence[str],
+    pixel_size_um: float,
+    acquisition_metadata: dict,
+    live_manifest: dict | None = None,
+) -> Path:
+    """Write one camera frame per planned event, in acquisition order.
+
+    The caller supplies the scan plan and an iterable of digitized YX frames.
+    Each frame goes directly to opm-v2 before the next frame is requested.
+    """
+    from opm_v2.handlers.opm_data_handler import OpmDataHandler
+    from useq import MDASequence
+
+    writer = OpmDataHandler(
+        path=path,
+        index_sizes=index_sizes,
+        acquisition_order=acquisition_order,
+        events=events,
+        acquisition_metadata=acquisition_metadata,
+        live_manifest=live_manifest,
+    )
+    sequence = MDASequence()
+    try:
+        writer.sequenceStarted(
+            sequence, {"image_infos": [{"pixel_size_um": pixel_size_um}]}
+        )
+        for event, frame in zip(events, frames, strict=True):
+            meta = {} if event.exposure is None else {"exposure_ms": event.exposure}
+            writer.frameReady(frame, event, meta)
+        writer.sequenceFinished(sequence)
+    finally:
+        writer.close()
+    if not writer._is_finalized:
+        raise RuntimeError(f"opm-v2 did not finalize {path}")
+    return path

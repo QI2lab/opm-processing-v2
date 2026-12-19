@@ -25,6 +25,6 @@ else:
 __all__ = ["PPoly", "gpu", "ndimage", "signal", "sparse", "to_host", "xp"]
 
 
-def to_host(array):
+def to_host(array: xp.ndarray) -> np.ndarray:
     """Hand camera data to the host-only acquisition writer."""
     return cp.asnumpy(array) if gpu else array

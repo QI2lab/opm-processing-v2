@@ -300,7 +300,7 @@ def opm_v2_acquisition_factory(tmp_path):
     """
     from useq import MDAEvent
 
-    from tests.simulation.saving import save_acquisition
+    from opm_processing.simulation.saving import save_acquisition
 
     def create(
         raw_data,

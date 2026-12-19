@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Self
 
-from tests.simulation.backend import PPoly, sparse, xp
+from opm_processing.simulation.backend import PPoly, sparse, xp
 
 if TYPE_CHECKING:
-    from tests.simulation.optics import OpticalPlane
+    from collections.abc import Mapping, Sequence
+
+    from opm_processing.simulation.optics import OpticalPlane
+
+ScanMode = Literal["mirror", "stage"]
 
 
 @dataclass(frozen=True)
@@ -22,8 +26,15 @@ class Camera:
     bit_depth: int
     shape_yx: tuple[int, int]
 
+    @classmethod
+    def from_config(cls, config: Mapping) -> Self:
+        """Read the detector calibration and sensor region from the simulation settings."""
+        return cls(
+            **config["microscope"]["camera"], shape_yx=tuple(config["camera_shape_yx"])
+        )
 
-def _pixel_sums(rate, size):
+
+def _pixel_sums(rate: xp.ndarray, size: int) -> xp.ndarray:
     """Integrate constant fine cells between successive camera pixel edges."""
     length = rate.shape[0]
     integral = PPoly(rate[None], xp.arange(length + 1)).antiderivative()
@@ -31,7 +42,7 @@ def _pixel_sums(rate, size):
 
 
 @lru_cache(maxsize=2)
-def pixel_weights(length, size):
+def pixel_weights(length: int, size: int) -> sparse.csr_matrix:
     """Apply the same integral to unit cells once per sensor axis."""
     return sparse.csr_matrix(_pixel_sums(xp.eye(length), size))
 
@@ -57,6 +68,23 @@ def capture(
         raise ValueError("Camera exposure must be finite and positive")
     expected_electrons = bin_photon_rate(plane, camera) * exposure_ms
     return digitize(expected_electrons, camera, seed=rng)
+
+
+def capture_scan(
+    planes: Sequence[OpticalPlane],
+    camera: Camera,
+    *,
+    exposure_ms: float,
+    mode: ScanMode,
+    roi_zx: tuple[int, int] = (0, 0),
+) -> xp.ndarray:
+    """Digitize a full ROI in raw scan order with a reproducible per-ROI noise stream."""
+    if mode == "stage":
+        planes = planes[::-1]
+    rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
+    return xp.stack(
+        [capture(plane, camera, exposure_ms=exposure_ms, rng=rng) for plane in planes]
+    )
 
 
 def digitize(
