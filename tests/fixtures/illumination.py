@@ -225,6 +225,46 @@ def illumination_calibration_ensemble(roi_camera_scene, uniform_optical_calibrat
 
 
 @pytest.fixture
+def mirror_calibration_acquisition(
+    roi_camera_scene, uniform_optical_calibration, opm_v2_acquisition_factory
+):
+    """Record a uniform emitter then two known points under the same mirror response."""
+    from tests.simulation.camera import digitize
+
+    scene = roi_camera_scene()
+    microscope = scene.microscope
+    camera = microscope.camera
+    shape = scene.expectation.shape
+    calibration = uniform_optical_calibration(microscope, shape)
+    # Sensitivity acts at the detector, after optical blur and before sampling.
+    # Adjacent planes have opposite gradients, so pooling them loses the signal.
+    x = np.linspace(-1, 1, shape[-1], dtype=np.float32)
+    response = np.broadcast_to(1 + 0.25 * x, shape).copy()
+    response[1::2] = 1 - 0.25 * x
+    raw = np.empty((2, 2, 1, *shape), np.uint16)
+    for position, level in enumerate((0.75, 1.25)):
+        raw[0, position, 0] = digitize(
+            calibration * level * response, camera, seed=71 + position
+        )
+        raw[1, position, 0] = digitize(
+            scene.expectation * response, camera, seed=42 + position
+        )
+    assert raw.max() < 2**camera.bit_depth - 1
+    dataset = opm_v2_acquisition_factory(
+        raw,
+        mode="mirror",
+        camera_offset=camera.offset_adu,
+        camera_conversion=camera.electrons_per_adu,
+        camera_read_noise_e=camera.read_noise_e,
+        pixel_size_um=microscope.pixel_size_um,
+        scan_axis_step_um=microscope.scan_step_um,
+        angle_deg=microscope.angle_deg,
+        stage_positions_zxy=((0, 0, 0), (0, 0, 250)),
+    )
+    return SimpleNamespace(dataset=dataset, scene=scene, response=response)
+
+
+@pytest.fixture
 def illumination_observations(
     request,
     microscope_parameters,
@@ -400,7 +440,7 @@ def illumination_fit_case(monkeypatch, topology, storage):
 
 @pytest.fixture
 def constant_illumination_acquisition(
-    opm_v2_acquisition_factory, uniform_camera_scene, scan_planes, simulation_parameters
+    opm_v2_acquisition_factory, uniform_camera_scene, mode, simulation_parameters
 ):
     """Persist independent optical exposures through the real acquisition writer."""
     fields = np.broadcast_to(
@@ -410,16 +450,17 @@ def constant_illumination_acquisition(
     scene = uniform_camera_scene(
         positions=2,
         channels=2,
-        projection=scan_planes == 1,
+        projection=mode == "projection",
         fields=fields,
     )
     dataset = opm_v2_acquisition_factory(
-        scene.pixels,
-        mode="projection" if scan_planes == 1 else "mirror",
+        scene.pixels[:, :, :, ::-1] if mode == "stage" else scene.pixels,
+        mode=mode,
         stage_positions_zxy=((10, 20, 30), (0, 20, 30)),
         camera_offset=scene.microscope.camera.offset_adu,
         camera_conversion=scene.microscope.camera.electrons_per_adu,
         camera_read_noise_e=scene.microscope.camera.read_noise_e,
     )
-    fields = np.broadcast_to(fields, (scene.pixels.shape[3], *fields.shape))
+    scans = scene.pixels.shape[3] if mode == "mirror" else 1
+    fields = np.broadcast_to(fields, (scans, *fields.shape))
     return SimpleNamespace(dataset=dataset, fields=fields, scene=scene)

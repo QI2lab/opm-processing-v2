@@ -13,7 +13,7 @@ from opm_processing.imageprocessing.flatfield import estimate_illuminations
 pytestmark = pytest.mark.usefixtures("torch_gpu")
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_estimation_worker_saves_mirror_stack_and_sends_only_status(
     tmp_path, camera_calibration, monkeypatch
 ):
@@ -42,6 +42,7 @@ def test_estimation_worker_saves_mirror_stack_and_sends_only_status(
     expected = []
 
     def observe_tuning(model, images):
+        """Record the parameters selected by the installed optimizer."""
         assert images.shape == (49, 16, 24)
         with pytest.warns(UserWarning, match="sort_intensity=False"):
             autotune(model, images)
@@ -55,6 +56,7 @@ def test_estimation_worker_saves_mirror_stack_and_sends_only_status(
         )
 
     def observe_fit(model, images, **kwargs):
+        """Verify the final fit uses the same frames and optimized parameters."""
         if kwargs.get("for_autotune"):
             return fit(model, images, **kwargs)
         assert tuned[len(expected)] == (
@@ -217,6 +219,53 @@ def test_real_estimator_predicts_known_detector_illumination(illumination_observ
             assert (2 * kl_div(truth[stripe], prediction[stripe])).sum() < (
                 2 * kl_div(truth[stripe], case.source)
             ).sum()
+
+
+@pytest.mark.integration
+def test_mirror_calibration_recovers_independent_points(
+    tmp_path, mirror_calibration_acquisition, invoke_cli, assert_roi_point_accuracy
+):
+    """Fit the first timepoint and localize held-out emitters in both saved ROIs."""
+    from opm_processing.dataio.processing_state import (
+        ProcessingState,
+        processing_state_path,
+    )
+    from opm_processing.process import read_current_flatfield
+
+    case = mirror_calibration_acquisition
+    invoke_cli(
+        "process",
+        case.dataset.path,
+        flatfield_correction=True,
+        save_float32=True,
+        z_downsample_level=1,
+        max_projection=False,
+        create_fused_max_projection=False,
+    )
+    scans, rows, columns = case.response.shape
+    fields = read_current_flatfield(
+        tmp_path / "sample_flatfield.ome.tif", (scans, 1, rows, columns)
+    )
+    assert fields is not None
+    for truth, field in zip(case.response, fields[:, 0], strict=True):
+        assert kl_div(truth, field).sum() < kl_div(truth, 1).sum()
+
+    path = tmp_path / "sample_deskewed.ome.zarr"
+    output = open_position_collection(path)
+    state = ProcessingState.read(processing_state_path(tmp_path, "sample"))
+    assert state.completed_tiles(path) == set(np.ndindex(2, 2))
+    assert output.voxel_size_um == (case.scene.microscope.pixel_size_um,) * 3
+    np.testing.assert_allclose(
+        output.stage_positions_zxy, case.dataset.metadata.stage_positions_zxy
+    )
+    assert len(output.arrays) == 2
+    for position, array in enumerate(output.arrays):
+        assert_roi_point_accuracy(
+            array[1:2].read().result(),
+            case.scene,
+            output.spatial_origins_zyx_um[position],
+            output.voxel_size_um,
+        )
 
 
 @pytest.mark.integration

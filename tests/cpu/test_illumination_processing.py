@@ -7,6 +7,10 @@ import pytest
 import tensorstore as ts
 
 from opm_processing.dataio.position_collection import open_position_collection
+from opm_processing.dataio.processing_state import (
+    ProcessingState,
+    processing_state_path,
+)
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
 
 
@@ -105,7 +109,7 @@ def test_shared_flatfield_round_trips_and_is_reused_at_multiple_depths(
     np.testing.assert_array_equal(actual, flatfields)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("channels", [1, 2])
 def test_mirror_fields_follow_raw_planes_and_channels(
     tmp_path, acquisition_factory, channels
@@ -118,6 +122,10 @@ def test_mirror_fields_follow_raw_planes_and_channels(
     fields = np.broadcast_to(fields, (8, channels, 12, 16))
     levels = np.array([20, 40])[:, None, None, None, None]
     raw = (100 + 4 * levels * fields.swapaxes(0, 1)).astype(np.uint16)[None]
+    # With negative mirror orientation the first two and last raw frames
+    # are outside the usable scan. A wrong trim would retain a bright frame.
+    raw[:, :, :, :2] += 1000
+    raw[:, :, :, -1] += 1000
     dataset = acquisition_factory(
         raw,
         mode="mirror",
@@ -190,11 +198,11 @@ def test_obsolete_flatfield_estimators_are_not_reused(tmp_path, software, depths
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scan_planes", [1, 4])
+@pytest.mark.parametrize("mode", ["projection", "mirror", "stage"])
 def test_processing_applies_the_same_field_at_every_depth(
     tmp_path,
     constant_illumination_acquisition,
-    scan_planes,
+    mode,
     assert_uniform_photon_accuracy,
 ):
     """Calibrate every channel and depth against analytically known photons."""
@@ -218,10 +226,15 @@ def test_processing_applies_the_same_field_at_every_depth(
         create_fused_max_projection=False,
         write_fused_max_projection_tiff=False,
     )
-    suffix = "projection" if scan_planes == 1 else "deskewed"
-    corrected = open_position_collection(
-        tmp_path / "corrected" / f"sample_{suffix}.ome.zarr"
+    suffix = "projection" if mode == "projection" else "deskewed"
+    path = tmp_path / "corrected" / f"sample_{suffix}.ome.zarr"
+    corrected = open_position_collection(path)
+    state = ProcessingState.read(processing_state_path(path.parent, "sample"))
+    assert state.completed_tiles(path) == {(0, 0), (0, 1)}
+    np.testing.assert_allclose(
+        corrected.stage_positions_zxy, acquisition.metadata.stage_positions_zxy
     )
+    assert len(corrected.arrays) == 2
     for position, array in enumerate(corrected.arrays):
         assert_uniform_photon_accuracy(
             array.read().result(), case.scene, position=position

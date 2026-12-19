@@ -308,13 +308,14 @@ def test_point_illumination_precedes_emission_blur(
     )
 
 
+@pytest.mark.parametrize("wavelength_um", (0.561, 0.637))
 @pytest.mark.parametrize("step", (0.4, 1.2))
 def test_inverse_psf_matches_full_camera_response(
-    independent_photon_scene_factory, step
+    independent_photon_scene_factory, step, wavelength_um
 ):
     """A common lattice emitter must have the same response in both operators."""
     scene = independent_photon_scene_factory()
-    p = replace(scene.microscope, scan_step_um=step)
+    p = replace(scene.microscope, scan_step_um=step, wavelength_um=wavelength_um)
     shape = acquisition_shape(replace(scene, microscope=p))
     density = np.zeros_like(scene.density)
     density[tuple(n // 2 for n in density.shape)] = 1 / p.fine_spacing_um**3
@@ -336,9 +337,10 @@ def test_inverse_psf_matches_full_camera_response(
     )
 
 
+@pytest.mark.parametrize("profile", ("uniform", "edge-taper"))
 @pytest.mark.parametrize("factor", (3, 4))
 def test_subsampling_selects_the_same_physical_exposures(
-    independent_photon_scene_factory, factor
+    independent_photon_scene_factory, factor, profile
 ):
     """Coarse scans retain dense positions, sensor pixels, illumination and exposure."""
     scene = independent_photon_scene_factory()
@@ -347,18 +349,16 @@ def test_subsampling_selects_the_same_physical_exposures(
     sensor_axes = centered_sensor_axes(
         shape, (p.scan_step_um, p.pixel_size_um, p.pixel_size_um)
     )
-    dense = forward_model(
-        scene.density,
-        Acquisition(scene.axes, sensor_axes=sensor_axes, output="expectation"),
-        p,
+    acquisition = Acquisition(
+        scene.axes,
+        sensor_axes=sensor_axes,
+        illumination_profile=profile,
+        output="expectation",
     )
+    dense = forward_model(scene.density, acquisition, p)
     coarse = forward_model(
         scene.density,
-        Acquisition(
-            scene.axes,
-            sensor_axes=(sensor_axes[0][::factor], *sensor_axes[1:]),
-            output="expectation",
-        ),
+        replace(acquisition, sensor_axes=(sensor_axes[0][::factor], *sensor_axes[1:])),
         replace(p, scan_step_um=p.scan_step_um * factor),
     )
     np.testing.assert_allclose(coarse, dense[::factor], rtol=1e-6, atol=1e-10)
