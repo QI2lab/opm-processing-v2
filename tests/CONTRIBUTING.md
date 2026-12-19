@@ -102,8 +102,9 @@ totals or chi-square noise-floor gates.
 Build fluorescent targets in `tests/simulation/lab_scene.py` on the 50 nm
 Cartesian grid. Keep the scene independent of scan sampling. Derive scientific
 checks and tolerances from the generated coordinates, optics, sampling and
-detector calibration. Check every point at 0.4 µm. At 0.8 and 1.2 µm, use
-the local 1/e² radius perpendicular to the nearest sampled light sheet.
+detector calibration. For point sources, compare the full sampled photon
+distribution with the illuminated PSFs of the generated emitters. Attribute
+overlapping signal in proportion to each emitter's predicted photon rate.
 Render optics in `tests/simulation/optics.py` in
 `(scan, tilted row, X)` order over the physical 1900 × 256 sensor field.
 Cover the specimen and PSF at 0.4, 0.8 and 1.2 µm scan steps. Preserve the

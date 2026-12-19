@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
 from tests.simulation.backend import ndimage, signal, xp
-from tests.simulation.lab_scene import LabScene, centered_axis
+from tests.simulation.lab_scene import LabScene, centered_axis, point_sources
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,55 @@ def light_sheet(y_um, z_um, scan_um, excitation_nm, config):
     """Evaluate the moving Gaussian sheet with its waist at (scan, 0)."""
     d, radius, waist = sheet_geometry(y_um, z_um, scan_um, excitation_nm, config)
     return (waist / radius * xp.exp(-2 * (d / radius) ** 2)).astype(xp.float32)
+
+
+def point_photon_rates(scene, config, scan_step_um, profile, nm):
+    """Yield sampled indices and photon rates for each known point.
+
+    Sum shifted PSFs directly at the oblique samples. Each point occupies
+    eight lab voxels, each with its own illumination as the sheet moves.
+    """
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    theta = xp.deg2rad(p["angle_deg"])
+    scans, rows, columns = scan_axes(scene, config, scan_step_um)
+    sample_z = rows * xp.sin(theta)
+    sample_y = scans[:, None] + rows * xp.cos(theta)
+    (hz, hy, hx), psf = detection_psf(config, nm)
+    scale = config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
+
+    for center in scene.centers_xyz_um:
+        z, y, x = (
+            axis[axis.searchsorted(c, side="right") - 1 + xp.arange(2)]
+            for axis, c in zip(scene.axes_zyx_um, center[::-1], strict=True)
+        )
+        # Keep this emitter's mass separate even when two points share a voxel.
+        density = point_sources((z, y, x), (center,))
+        lateral = illumination_profile(x, scene.roi_size_zx_um[1], profile, config)
+
+        # Include the full shifted PSF and interpolation to the adjacent zero cell.
+        k, i = xp.nonzero(
+            (sample_z >= z[0] + hz[0] - pitch)
+            & (sample_z <= z[1] + hz[-1] + pitch)
+            & (sample_y >= y[0] + hy[0] - pitch)
+            & (sample_y <= y[1] + hy[-1] + pitch)
+        )
+        (j,) = xp.nonzero(
+            (columns >= x[0] + hx[0] - pitch) & (columns <= x[1] + hx[-1] + pitch)
+        )
+        rate = xp.zeros((len(k), len(j)), dtype=xp.float64)
+        for a, b, c in xp.ndindex(2, 2, 2):
+            sheet = light_sheet(y[b], z[a], scans[k], nm, config)
+            offsets = xp.broadcast_arrays(
+                (sample_z[i, None] - z[a] - hz[0]) / pitch,
+                (sample_y[k, i, None] - y[b] - hy[0]) / pitch,
+                (columns[j] - x[c] - hx[0]) / pitch,
+            )
+            blur = ndimage.map_coordinates(
+                psf, xp.stack(offsets), order=1, mode="grid-constant", prefilter=False
+            )
+            rate += density[a, b, c] * lateral[c] * sheet[:, None] * blur
+        yield (k[:, None], i[:, None], j), rate * scale
 
 
 def _source_blocks(scene, roi_zx, psf_axes, config, profile):

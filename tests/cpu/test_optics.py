@@ -9,7 +9,7 @@ from tests.simulation.optics import (
     illumination_profile,
     light_sheet,
     oblique_psf,
-    sheet_geometry,
+    point_photon_rates,
 )
 
 pytestmark = pytest.mark.unit
@@ -68,7 +68,7 @@ def test_optical_volume(
     simulation_parameters,
 ):
     """Cover the full specimen and verify the fine-grid rates in every plane."""
-    step, _, nm = optical_settings
+    step, profile, nm = optical_settings
     scans = xp.stack([xp.asarray(plane.scan_um) for plane in optical_volume])
     xp.testing.assert_allclose(xp.diff(scans), step)
     assert scans[len(scans) // 2 + 1] == step
@@ -85,38 +85,31 @@ def test_optical_volume(
         assert xp.isfinite(rate).all() and rate.min() >= 0
     assert any(plane.photons_per_ms.any() for plane in optical_volume)
     if name == "points":
-        _check_point_spread(
-            scene, optical_volume, scans, step, nm, simulation_parameters
-        )
+        rates = point_photon_rates(scene, simulation_parameters, step, profile, nm)
+        _check_photon_distribution(optical_volume, list(rates))
 
 
-def _check_point_spread(scene, planes, scans, step, nm, config):
-    """Locate the generated points in the sampled scan and check lateral blur."""
-    p = config["microscope"]
-    theta = xp.deg2rad(p["angle_deg"])
-    rows, columns = planes[0].row_um, planes[0].x_um
-    sample_y = scans[:, None] + rows[None, :] * xp.cos(theta)
-    sample_z = rows[None, :] * xp.sin(theta)
-    dz, dy, dx = p["psf_half_extent_zyx_um"]
-    points = scene.centers_xyz_um
-    _, y, z = points.T
-    crossings = y - z / xp.tan(theta)
-    assert scans[0] < crossings.min() and scans[-1] > crossings.max()
-    if step > 0.4:
-        nearest = scans[xp.argmin(abs(scans[:, None] - crossings), axis=0)]
-        distance, radius, _ = sheet_geometry(y, z, nearest, nm, config)
-        inside = abs(distance) <= radius
-        points, crossings = points[inside], crossings[inside]
+def _check_photon_distribution(planes, emitters):
+    """Compare the captured photon distribution and each emitter's share."""
+    measured = xp.stack([plane.photons_per_ms for plane in planes])
+    predicted = xp.zeros_like(measured, dtype=xp.float64)
+    for indices, rate in emitters:
+        predicted[indices] += rate
 
-    volume = xp.stack([plane.photons_per_ms for plane in planes])
-    for (x, y, z), crossing in zip(points, crossings, strict=True):
-        # Search the recorded voxels inside this emitter's Cartesian PSF support.
-        region = (abs(sample_y - y) <= dy) & (abs(sample_z - z) <= dz)
-        cols = abs(columns - x) <= dx
-        patch = xp.where(region[..., None], volume[:, :, cols], 0)
-        k, i, j = xp.unravel_index(patch.argmax(), patch.shape)
-        xp.testing.assert_allclose(columns[cols][j], x, atol=0.05 / 2, rtol=0)
-        xp.testing.assert_allclose(scans[k], crossing, atol=step / 2, rtol=0)
-        # An unblurred point spans at most two columns. Stay on the sensor.
-        side = j + 3 if j + 3 < patch.shape[2] else j - 3
-        assert 0 < patch[k, i, side] < patch[k, i, j]
+    # Both the full distribution and the emitter shares are dimensionless.
+    precision = xp.finfo(measured.dtype).resolution
+    total = predicted.sum(dtype=xp.float64)
+    detected = measured.sum(dtype=xp.float64)
+    xp.testing.assert_allclose(detected, total, rtol=precision, atol=0)
+    measured /= detected
+    predicted /= total
+    variation = xp.abs(measured - predicted).sum(dtype=xp.float64) / 2
+    assert variation <= precision
+
+    for indices, rate in emitters:
+        # P(emitter i | sample q) = rate_i(q) / sum_j rate_j(q).
+        illuminated = rate > 0
+        joint = rate[illuminated] / total
+        origin = joint / predicted[indices][illuminated]
+        share = (origin * measured[indices][illuminated]).sum()
+        xp.testing.assert_allclose(share, joint.sum(), rtol=precision, atol=0)
