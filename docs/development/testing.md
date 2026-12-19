@@ -49,9 +49,7 @@ uv run --no-sync python -m pytest tests/cpu/test_simulation.py -q
 Shared fixtures provide controlled metadata, file structures and pixel arrays.
 Tests use production algorithms and installed packages. Writable acquisitions,
 outputs, checkpoints and observers remain function-scoped.
-The CUDA fixture caps the CuPy pool at 8 GiB, preserves any smaller existing cap,
-and releases module work buffers.
-This is a CuPy allocation cap, not a limit on independent library allocators.
+The CUDA fixture releases work buffers after each GPU test module.
 Coverage can be recorded during these same runs with `-p pytest_cov --cov
 --cov-branch --cov-context=test`. Keep CPU and GPU coverage data separately before
 combining results from the same commit; test contexts distinguish unit ownership

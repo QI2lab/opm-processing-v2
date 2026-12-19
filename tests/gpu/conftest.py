@@ -20,15 +20,9 @@ def cupy_gpu():
         pytest.skip(message)
     device = cp.cuda.Device(0)
     device.use()
-    pool = cp.get_default_memory_pool()
-    previous_limit = pool.get_limit()
-    pool.set_limit(size=min(previous_limit or 8 * 1024**3, 8 * 1024**3))
     cp.empty(1)
     device.synchronize()
-    try:
-        yield cp
-    finally:
-        pool.set_limit(size=previous_limit)
+    return cp
 
 
 @pytest.fixture(scope="module", autouse=True)
