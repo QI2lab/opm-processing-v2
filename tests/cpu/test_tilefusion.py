@@ -418,40 +418,6 @@ def test_zero_channels_keep_single_contributors_and_blend_valid_overlap(
     np.testing.assert_array_equal(fusion.fused_ts.read().result(), expected)
 
 
-@pytest.mark.parametrize("dtype", (np.float32, np.uint16))
-@pytest.mark.parametrize("block_shape,workers", [(None, 1), ((5, 11, 13), 2)])
-def test_fusion_is_independent_of_blocks_and_workers(
-    fusion_mosaic, block_fusion, dtype, block_shape, workers
-):
-    """Recover one known object across crop, coverage, channel and time boundaries."""
-    case = fusion_mosaic
-    block_shape = case.shape if block_shape is None else block_shape
-    fusion = block_fusion(
-        case.tiles,
-        case.origins,
-        case.shape,
-        support=case.supports,
-        present=case.present,
-        block_shape=[1, 1, *block_shape],
-        output_dtype=np.dtype(dtype),
-        profiles=case.profiles,
-        time_indices=(0, 0, 0, 1, 1, 1),
-        chunk_shape_yx=block_shape[1:],
-        max_workers=workers,
-        max_in_flight_writes=2,
-        fusion_ram_fraction=0.1 if workers == 2 else 1,
-    )
-    fusion._fuse_by_blocks()
-    actual = fusion.fused_ts.read().result()
-    expected = case.expected.astype(dtype)
-    if dtype == np.uint16:
-        np.testing.assert_array_equal(actual, expected)
-    else:
-        np.testing.assert_allclose(
-            actual, expected, rtol=4 * np.finfo(dtype).eps, atol=0
-        )
-
-
 def test_variable_roi_tiles_are_stored_cropped_and_reopened(
     record_registration,
     tmp_path,

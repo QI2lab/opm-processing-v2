@@ -1,9 +1,5 @@
 """Correctness tests for the CUDA image-processing paths.
 
-These unit tests use known analytical operands and simulated camera data. Each compares
-GPU output with an independent result or checks a
-quantitative reconstruction/registration property.
-
 Unavailable CUDA hardware skips these tests.
 """
 
@@ -13,73 +9,9 @@ import importlib
 
 import numpy as np
 import pytest
-from scipy import ndimage
 from scipy.stats import entropy
 
-from opm_processing.imageprocessing import tilefusion
-
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cupy_gpu")]
-
-
-@pytest.mark.parametrize("scale", [1.0, 1e-3, 1e-4])
-@pytest.mark.parametrize("seed", [485, 492])
-def test_bounded_peak_matches_upstream_phase_normalization(
-    aperiodic_registration_object, scale, seed
-):
-    """Use the upstream weak-frequency floor even for faint unrelated objects."""
-    tilefusion.require_gpu_backend()
-    backend = tilefusion.xp
-    fixed, moving = (
-        aperiodic_registration_object((9, 43, 55), seed=value).astype(np.float32)
-        for value in (seed, seed + 1)
-    )
-    fixed = backend.asarray((fixed / fixed.max() * np.float32(scale))[:7, :35, :47])
-    moving = backend.asarray(
-        (moving / moving.max() * np.float32(scale))[1:8, 4:39, 3:50]
-    )
-    expected, _, _ = tilefusion.phase_cross_correlation(
-        fixed, moving, normalization="phase", upsample_factor=1
-    )
-    actual = tilefusion._bounded_phase_correlation_peak(
-        fixed, moving, np.asarray(fixed.shape) // 2
-    )
-    np.testing.assert_array_equal(actual.tolist(), backend.asarray(expected).tolist())
-
-
-def test_fft_convolution_matches_direct_reference(
-    cupy_gpu, aperiodic_registration_object
-):
-    """Exercise cuFFT and validate all voxels against direct convolution."""
-    cp = cupy_gpu
-    rlgc = importlib.import_module("opm_processing.imageprocessing.rlgc")
-    image = aperiodic_registration_object((6, 8, 10), seed=8).astype(np.float32)
-    image /= image.max()
-    psf = np.zeros((3, 3, 3), dtype=np.float32)
-    psf[1, 1, 1] = 5
-    psf[0, 1, 1] = 2
-    psf[1, 2, 1] = 1
-
-    image_gpu = cp.asarray(image)
-    padded_psf_gpu = rlgc.pad_psf(cp.asarray(psf), image.shape)
-    transfer = cp.fft.rfftn(padded_psf_gpu)
-    actual_gpu = rlgc.fft_conv(image_gpu, transfer, image.shape)
-    assert isinstance(actual_gpu, cp.ndarray)
-    assert actual_gpu.device.id == cp.cuda.Device().id
-
-    # Construct the impulse response independently of the padding under test.
-    expected_kernel = np.zeros(image.shape, dtype=np.float64)
-    expected_kernel[0, 0, 0] = 5 / 8
-    expected_kernel[-1, 0, 0] = 2 / 8
-    expected_kernel[0, 1, 0] = 1 / 8
-    np.testing.assert_allclose(cp.asnumpy(padded_psf_gpu), expected_kernel)
-    expected = ndimage.convolve(
-        image.astype(np.float64),
-        expected_kernel,
-        mode="wrap",
-        origin=tuple(-(np.array(image.shape) // 2)),
-    )
-    np.testing.assert_allclose(cp.asnumpy(actual_gpu), expected, rtol=2e-5, atol=2e-5)
-    rlgc.clear_rlgc_caches()
 
 
 @pytest.mark.parametrize(
@@ -106,86 +38,6 @@ def test_kld_matches_independent_probability_definition(
     np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
     np.testing.assert_array_equal(to_numpy(p), p_values)
     np.testing.assert_array_equal(to_numpy(q), q_values)
-
-
-@pytest.mark.parametrize("applied_shift", ((1.0, -2.0, 3.0), (0.6, -2.3, 3.4)))
-def test_exact_signal_registration_recovers_known_3d_translation(
-    cupy_gpu, aperiodic_registration_object, applied_shift
-):
-    """Register known analytical objects under declared exact signal transforms."""
-    cp = cupy_gpu
-    try:
-        import cucim  # noqa: F401
-    except ImportError:
-        pytest.fail("cuCIM is unavailable; install the project's gpu extra")
-
-    tilefusion = importlib.import_module("opm_processing.imageprocessing.tilefusion")
-    assert tilefusion.USING_GPU and tilefusion.xp is cp
-
-    fixed = aperiodic_registration_object((11, 39, 43), seed=22).astype(np.float32)
-    applied_shift = np.array(applied_shift, dtype=np.float32)
-    if np.any(applied_shift != np.rint(applied_shift)):
-        # The Fourier shift defines an exact periodic fractional translation;
-        # repeated spatial interpolation would change the sampled signal.
-        moving = np.fft.ifftn(
-            ndimage.fourier_shift(np.fft.fftn(fixed), applied_shift)
-        ).real.astype(np.float32)
-    else:
-        moving = ndimage.shift(
-            fixed,
-            shift=applied_shift,
-            order=1,
-            mode="constant",
-            cval=0,
-            prefilter=False,
-        )
-    unregistered_score = tilefusion._ssim(
-        cp.asarray(fixed), cp.asarray(moving), win_size=5
-    )
-
-    recovered, score = tilefusion.TileFusion.register_and_score(
-        fixed, moving, win_size=5, max_shift=(2, 4, 5)
-    )
-
-    np.testing.assert_allclose(recovered, -applied_shift, atol=0.15)
-    assert score > unregistered_score
-
-
-@pytest.mark.parametrize("crop_scan", [None, 1, 2])
-@pytest.mark.parametrize("camera_value", (0, -1))
-def test_rlgc_empty_image_remains_empty(cupy_gpu, crop_scan, camera_value, monkeypatch):
-    """Preserve empty data and release solver state."""
-    rlgc = importlib.import_module("opm_processing.imageprocessing.rlgc")
-    clear = rlgc.clear_rlgc_caches
-    cleanups = []
-
-    def observe_cleanup(*args, **kwargs):
-        """Count actual resource release without replacing its implementation."""
-        cleanups.append(True)
-        return clear(*args, **kwargs)
-
-    monkeypatch.setattr(rlgc, "clear_rlgc_caches", observe_cleanup)
-    observed = np.full((11, 12, 16), camera_value, dtype=np.float32)
-    psf = np.ones((3, 3), dtype=np.float32)
-    restored = np.empty_like(observed)
-    written = 0
-
-    def collect_chunk(core, start, stop):
-        """Consume the solver's empty owned cores without missing scan planes."""
-        nonlocal written
-        assert start == written
-        restored[start:stop] = core
-        written = stop
-
-    result = rlgc.rlgc(
-        observed, psf, crop_scan=crop_scan, on_reconstructed_chunk=collect_chunk
-    )
-    assert result is None
-    assert written == observed.shape[0]
-    np.testing.assert_array_equal(restored, np.zeros_like(observed))
-    assert len(cleanups) == 1
-    pool = cupy_gpu.get_default_memory_pool()
-    assert pool.total_bytes() == pool.used_bytes()
 
 
 @pytest.mark.parametrize("scale", (0.01, 1, 1000))

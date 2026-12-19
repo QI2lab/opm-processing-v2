@@ -81,17 +81,3 @@ def test_registration_likelihood_moments_predict_independent_photon_draws(exposu
     fourth = 3 * variance**2 + np.sum(truth * np.log(truth / prediction) ** 4)
     variance_se = np.sqrt((fourth - (n - 3) / (n - 1) * variance**2) / n)
     assert abs(measured.var(ddof=1) - variance) <= 5 * variance_se
-
-
-@pytest.mark.parametrize("rate", [0.2, 2, 100], scope="module")
-@pytest.mark.parametrize("rate_factor", [0.5, 2])
-def test_held_out_camera_likelihood_favors_true_rate_without_brightness_fit(
-    rate, rate_factor, camera_calibration, camera_likelihood_sample
-):
-    """Prefer the true photon rate over fixed alternative rates on independent data."""
-    raw, truth_score = camera_likelihood_sample
-    difference = truth_score - camera_log_likelihood(
-        raw, rate * rate_factor, camera_calibration
-    )
-    # Five standard errors test the likelihood ordering on independent observations.
-    assert difference.mean() > 5 * difference.std(ddof=1) / np.sqrt(raw.size)

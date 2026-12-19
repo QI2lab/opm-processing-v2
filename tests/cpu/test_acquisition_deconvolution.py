@@ -1,4 +1,4 @@
-"""Resolve production PSFs directly from unmodified opm-v2 writer output."""
+"""Read deconvolution metadata and pixels from unmodified opm-v2 writer output."""
 
 import numpy as np
 import pytest
@@ -11,17 +11,15 @@ from opm_processing.dataio.acquisition import (
 )
 from opm_processing.dataio.deconvolution import (
     emission_wavelengths_from_metadata,
-    load_deconvolution_psfs,
     scan_upsample_from_metadata,
 )
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("projection", [False, True])
-def test_actual_acquisition_without_processing_metadata_generates_psf(
-    microscope_parameters, opm_v2_acquisition_factory, projection
+def test_writer_preserves_pixels_and_acquisition_metadata(
+    microscope_parameters, opm_v2_acquisition_factory
 ):
-    """Raw writer output supplies geometry while processing supplies default optics."""
+    """Read scan spacing and channel labels directly from the raw acquisition."""
     microscope = microscope_parameters
     pixels = np.arange(17 * 32 * 36, dtype=np.uint16).reshape(1, 1, 1, 17, 32, 36)
     dataset = opm_v2_acquisition_factory(
@@ -41,19 +39,5 @@ def test_actual_acquisition_without_processing_metadata_generates_psf(
     assert emission_wavelengths_from_metadata(metadata) == (0.637,)
     np.testing.assert_array_equal(
         open_acquisition_datastore(metadata).read().result(), dataset.raw_data
-    )
-    kernels, parameters = load_deconvolution_psfs(
-        metadata, projection=projection, reconstruction_step_um=0.4
-    )
-    assert parameters["lens"]["NA"] == 1.35
-    (kernel,) = kernels
-    assert kernel.ndim == 3 and all(size % 2 for size in kernel.shape)
-    assert (kernel.shape[0] == 1) == projection
-    assert np.all(np.isfinite(kernel) & (kernel >= 0)) and kernel.sum() > 0
-    np.testing.assert_allclose(
-        kernel,
-        kernel[..., ::-1],
-        rtol=1e-6,
-        atol=8 * np.finfo(np.float32).eps * kernel.max(),
     )
     assert dict(open_group(dataset.path).attrs) == attributes

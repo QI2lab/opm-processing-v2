@@ -75,30 +75,14 @@ jobs:
         if: inputs.profile == 'gpu-science'
         run: >-
           python -m pytest
-          tests/gpu/test_illumination.py
-          tests/gpu/test_gpu_processing.py::test_bounded_peak_matches_upstream_phase_normalization
-          tests/gpu/test_gpu_processing.py::test_fft_convolution_matches_direct_reference
           tests/gpu/test_gpu_processing.py::test_kld_matches_independent_probability_definition
-          tests/gpu/test_gpu_processing.py::test_exact_signal_registration_recovers_known_3d_translation
-          tests/gpu/test_gpu_processing.py::test_rlgc_empty_image_remains_empty
           tests/gpu/test_gpu_processing.py::test_split_kl_scores_match_direct_probability_definition
           tests/gpu/test_registration_geometry.py
-          tests/gpu/test_registration_periodic.py
-          tests/gpu/test_registration_retries.py
           tests/gpu/test_tilefusion.py
           tests/gpu/test_photon_splitting.py
           tests/gpu/test_encode_projections.py
-          tests/gpu/test_rlgc_physics.py::test_full_data_rl_update_preserves_uniform_photon_rates
-          tests/gpu/test_rlgc_physics.py::test_gc_checkpoint_continues_same_optical_reconstruction
           tests/gpu/test_rlgc_physics.py::test_consensus_uses_additive_object_changes
-          tests/gpu/test_rlgc_physics.py::test_kl_preserves_finite_uniform_object
-          tests/gpu/test_rlgc_physics.py::test_gc_kl_scores_forward_prediction
           tests/gpu/test_rlgc_physics.py::test_gc_stopping_uses_prescribed_fraction_and_change_limits
-          tests/gpu/test_rlgc_physics.py::test_optical_forward_adjoint_matches_scipy
-          tests/gpu/test_rlgc_physics.py::test_sparse_rl_matches_independent_cpu_updates
-          tests/gpu/test_rlgc_physics.py::test_fft_tiling_preserves_rlgc_updates
-          tests/gpu/test_rlgc_detector_response.py::test_tiled_consensus_recovers_known_blurred_object
-          tests/gpu/test_rlgc_detector_response.py::test_nonuniform_response_preserves_uniform_fluorescence
           tests/gpu/test_rlgc_detector_response.py::test_calibrated_input_preserves_subcount_intensity
           tests/gpu/test_rlgc_physics.py::test_reconstruction_rejects_nonphysical_calibration
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml

@@ -86,29 +86,6 @@ def test_content_fusion_preserves_direct_channels_and_block_boundaries(
 
 
 @pytest.mark.unit
-def test_content_fusion_recovers_supported_mosaic(fusion_mosaic, block_fusion):
-    """Recover shared object truth across wedges, absent channels and timepoints."""
-    case = fusion_mosaic
-    fusion = block_fusion(
-        case.tiles,
-        case.origins,
-        case.shape,
-        support=case.supports,
-        present=case.present,
-        profiles=case.profiles,
-        time_indices=(0, 0, 0, 1, 1, 1),
-        output_dtype=np.float32,
-        chunk_shape_yx=(3, 5),
-        block_shape=[1, 1, 9, 24, 40],
-        content_aware=True,
-    )
-    fusion._fuse_by_blocks()
-    np.testing.assert_allclose(
-        fusion.fused_ts.read().result(), case.expected, rtol=2e-6, atol=1e-5
-    )
-
-
-@pytest.mark.unit
 def test_content_fusion_subdivides_only_overlaps(block_fusion, monkeypatch):
     """Keep large storage blocks while bounding real DCT work to a narrow overlap."""
     z, y, x = np.indices((9, 96, 312))

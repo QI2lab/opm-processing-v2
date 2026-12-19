@@ -1,4 +1,4 @@
-"""Analytical fields and tile layouts for deskew tests."""
+"""Analytical fields for deskew tests."""
 
 from __future__ import annotations
 
@@ -7,10 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from opm_processing.imageprocessing.opmtools import (
-    deskew_coverage,
-    deskew_shape_estimator,
-)
+from opm_processing.imageprocessing.opmtools import deskew_shape_estimator
 
 
 @pytest.fixture
@@ -109,38 +106,3 @@ def deskew_output(deskew_field, factor):
     )
     storage = np.full((2 * shape[0], shape[1] + 2, shape[2] + 2), np.nan, np.float32)
     return storage, storage[::2, 1:-1, 1:-1]
-
-
-@pytest.fixture
-def deskew_mosaic(deskew_field, factor):
-    """Provide independent coverage and fluorescence for overlapping oblique tiles."""
-    data = deskew_field.data
-    gain = 2 / deskew_field.step
-    response_shape, *_ = deskew_shape_estimator(
-        data.shape,
-        **deskew_field.geometry,
-        crop_after_deskew=False,
-        downsample_factor=factor,
-    )
-    support = deskew_coverage(
-        data.shape, response_shape, **deskew_field.geometry, downsample_factor=factor
-    )
-    positions = ((0, 0, 0), (0, 13, 3))
-    shape = (response_shape[0], response_shape[1] + 13, response_shape[2] + 3)
-    covered = np.zeros(shape, bool)
-    for _z, y, x in positions:
-        covered[:, y : y + response_shape[1], x : x + data.shape[2]] |= (
-            support[..., None] > 0
-        )
-    return SimpleNamespace(
-        data=data,
-        geometry=deskew_field.geometry,
-        support=support,
-        positions=positions,
-        shape=shape,
-        x_profile=np.r_[
-            np.ones(data.shape[2], np.float32),
-            np.zeros(response_shape[2] - data.shape[2], np.float32),
-        ],
-        expected=covered.astype(np.float32) * (0.24 * gain),
-    )

@@ -1,7 +1,5 @@
 """Minimal numerical fusion operators with explicitly supplied geometry and data."""
 
-from dataclasses import replace
-from functools import lru_cache
 from itertools import count
 from types import SimpleNamespace
 
@@ -123,39 +121,6 @@ def tile_fusion(tmp_path, acquisition_factory):
 
 
 @pytest.fixture
-def registration_pair(tile_fusion):
-    """Share pair geometry and registration state while keeping pixels explicit."""
-
-    def create(
-        volumes,
-        positions,
-        *,
-        spacing=(0.23, 0.115, 0.115),
-        sampling=(3, 2, 2),
-        **options,
-    ):
-        """Build a fusion operator from prescribed pixels, support and geometry."""
-        fusion = tile_fusion(
-            [volume[None] for volume in volumes],
-            positions,
-            spacing=spacing,
-            **{
-                "downsample_factors": sampling,
-                "ssim_window": 15,
-                "threshold": 0.7,
-                **options,
-            },
-        )
-        # Cartesian unit operands are fully supported numerical inputs.
-        fusion._tile_support_zy = [
-            np.ones(volume.shape[:2], np.float32) for volume in volumes
-        ]
-        return fusion
-
-    return create
-
-
-@pytest.fixture
 def block_fusion(tile_fusion):
     """Configure bounded block writes shared by mask and channel-weight tests."""
 
@@ -247,72 +212,6 @@ def retry_fusion(tile_fusion):
     return fusion
 
 
-@pytest.fixture(scope="session")
-def registration_specimen(microscope_parameters):
-    """Share immutable point densities directly with registration units."""
-    from tests.simulation.lab_scene import specimen_density
-
-    @lru_cache(maxsize=8)
-    def create(shape, *, seed=51):
-        """Distribute known emitters throughout the prescribed physical field."""
-        microscope = replace(
-            microscope_parameters, fine_spacing_um=0.1, scan_step_um=0.23
-        )
-        spacing = np.array((microscope.scan_step_um, *[microscope.pixel_size_um] * 2))
-        half_extent = np.maximum((np.asarray(shape) - 1) * spacing / 2, spacing)
-        # These are object positions, not simulated camera intensities.
-        count = max(32, int(np.prod(2 * half_extent) * 4))
-        centers = np.random.default_rng(seed).uniform(
-            -half_extent, half_extent, (count, 3)
-        )
-        _, density, _ = specimen_density(
-            "points",
-            microscope.fine_spacing_um,
-            half_extent + 0.3,
-            {"centers_xyz_um": centers[:, ::-1]},
-        )
-        density.setflags(write=False)
-        return density
-
-    return create
-
-
-@pytest.fixture
-def aperiodic_registration_object(registration_specimen):
-    """Supply a known unblurred object for exact finite-window FFT alias units."""
-
-    def create(shape, *, seed, equal_column_histograms=False):
-        """Center a declared physical object domain before any camera observation."""
-        density = registration_specimen(shape, seed=seed)
-        starts = (np.array(density.shape) - np.asarray(shape)) // 2
-        selection = tuple(
-            slice(start, start + length)
-            for start, length in zip(starts, shape, strict=True)
-        )
-        field = density[selection]
-        assert field.shape == shape and np.any(field > 0)
-        if equal_column_histograms:
-            # This exact alias operand uses permutations of the original known
-            # landmark projection. Each column has the same intensity CDF, so
-            # matching the two windows' global histograms is the identity.
-            # Prescribed permutations vary spatial arrangement along X. These
-            # are known landmark intensities, not camera-noise realizations or
-            # another physical observation.
-            landmarks = field.max(axis=2)
-            arrangements = np.random.default_rng(seed)
-            field = np.stack(
-                [
-                    arrangements.permutation(landmarks.ravel()).reshape(shape[:2])
-                    for _ in range(shape[2])
-                ],
-                axis=2,
-            )
-            field.setflags(write=False)
-        return field
-
-    return create
-
-
 @pytest.fixture
 def projection_fusion(tmp_path):
     """Share projection geometry and native TensorStore arrays for chunk tests."""
@@ -335,80 +234,6 @@ def projection_fusion(tmp_path):
         return fusion
 
     return create
-
-
-@pytest.fixture
-def fusion_mosaic(aperiodic_registration_object):
-    """Prescribe a Cartesian unit object with partially supported tile operands."""
-    from opm_processing.process import format_processed_output
-
-    shape = (28, 46, 69)
-    # Preserve the prescribed integer intensity + fractional offset, avoiding
-    # cast boundaries while testing masks and block layouts exactly.
-    field = aperiodic_registration_object(shape, seed=51)
-    assert 0 <= field.min() <= field.max() <= np.iinfo(np.uint16).max
-    field = format_processed_output(field, save_float32=False).astype(np.float32)
-    field += np.float32(0.375)
-    field[:, 2, 4] = 0  # Real darkness inside valid support.
-    tiles, origins, supports, profiles, present = (
-        [],
-        [],
-        [],
-        [],
-        {},
-    )
-    expected = np.zeros((2, 2, *shape), np.float32)
-    for time in range(2):
-        for position, (origin, extent) in enumerate(
-            zip(
-                ((0, 0, 0), (0, 11, 23), (9, 23, 7)),
-                ((21, 35, 47), (21, 29, 41), (17, 21, 51)),
-                strict=True,
-            )
-        ):
-            tile_index = len(tiles)
-            selection = tuple(
-                slice(start, start + length)
-                for start, length in zip(origin, extent, strict=True)
-            )
-            coverage = np.ones(extent[:2], np.float32)
-            coverage[0, :2] = 0
-            coverage[-1, 1:] = 0.5
-            x_profile = np.linspace(0.25, 1, extent[2], dtype=np.float32)
-            x_profile[-1] = 0  # No detector support in a padded column.
-            truth = np.stack(
-                [field[selection] * (1 + time + channel) for channel in range(2)]
-            )
-            pixels = truth * coverage[None, ..., None]
-            pixels[..., -1] = 0
-            for channel in range(2):
-                active = not (position == 1 and channel == time)
-                present[tile_index, channel] = active
-                if not active:
-                    pixels[channel] = 0
-                    continue
-                mask = (coverage[..., None] > 0) & (x_profile[None, None] > 0)
-                target = expected[(time, channel, *selection)]
-                target[mask] = truth[channel][mask]
-            tiles.append(pixels.astype(np.float32))
-            origins.append(origin)
-            supports.append(coverage)
-            profiles.append(
-                (
-                    np.ones(extent[0], np.float32),
-                    np.linspace(0.5, 1, extent[1], dtype=np.float32),
-                    x_profile,
-                )
-            )
-    return SimpleNamespace(
-        tiles=tiles,
-        origins=origins,
-        shape=shape,
-        supports=supports,
-        profiles=profiles,
-        present=present,
-        expected=expected,
-    )
 
 
 @pytest.fixture

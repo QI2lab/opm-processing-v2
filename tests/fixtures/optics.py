@@ -1,7 +1,7 @@
 """Calibration values and analytical operands for independent operator tests."""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -43,16 +43,6 @@ def freeze_metadata(value):
     if isinstance(value, np.ndarray):
         value.setflags(write=False)
     return value
-
-
-@dataclass(frozen=True)
-class AnalyticalCameraField:
-    """Known analytical concentration on an immutable physical Cartesian grid."""
-
-    axes: tuple[np.ndarray, ...]
-    field: np.ndarray
-    shape: tuple[int, int, int]
-    center: tuple[float, float, float]
 
 
 @pytest.fixture(scope="session")
@@ -131,43 +121,6 @@ def microscope_parameters(simulation_parameters, camera_calibration):
 
 
 @pytest.fixture
-def optical_psf(microscope_parameters, production_psf_parameters):
-    """Use the production kernel for the solver's convolution and adjoint checks."""
-    from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
-
-    p = microscope_parameters
-    kernel = generate_skewed_psf(
-        p.wavelength_um,
-        p.pixel_size_um,
-        p.scan_step_um,
-        p.angle_deg,
-        parameters=production_psf_parameters,
-    )
-    return (kernel / kernel.sum()).astype(np.float32)
-
-
-@pytest.fixture(scope="session")
-def ideal_photon_camera(camera_calibration):
-    """Use the shared camera digitizer for ideal, unsigned photon observations."""
-    return replace(
-        camera_calibration, read_noise_e=0, electrons_per_adu=1, offset_adu=0
-    )
-
-
-@pytest.fixture
-def camera_adc_case(mean, noise, camera_calibration):
-    """Compare calibrated pixel draws with independent exact ADC moments."""
-    from tests.simulation.camera import digitize
-    from tests.simulation.camera_statistics import adc_moments
-
-    camera = replace(camera_calibration, read_noise_e=noise)
-    raw = digitize(
-        np.full(1_000_000, float(mean)), camera, seed=637 if mean == 0 else 31
-    )
-    return SimpleNamespace(raw=raw, camera=camera, moments=adc_moments(mean, camera))
-
-
-@pytest.fixture
 def measured_psf_calibration(tmp_path, psf_format):
     """Persist prescribed normalized calibration pixels through actual file writers."""
     import tifffile
@@ -183,76 +136,6 @@ def measured_psf_calibration(tmp_path, psf_format):
     )
     write(kernel)
     return SimpleNamespace(path=path, kernel=kernel, write=write)
-
-
-@pytest.fixture
-def uniform_response_case(scan_planes, detector_shape):
-    """Share prescribed constant fluorescence and an asymmetric detector response."""
-    from scipy import ndimage
-
-    response = np.broadcast_to(
-        np.tile(np.array((0.25, 0.5, 1, 2), np.float32), detector_shape[1] // 4),
-        detector_shape,
-    )
-    truth = np.full((scan_planes, *response.shape), 1200, np.float32)
-    psf = np.ones((1 if scan_planes == 1 else 3, 3, 3), np.float32)
-    psf /= psf.sum()
-    measured = ndimage.convolve(truth, psf, mode="reflect") * response
-    return SimpleNamespace(response=response, truth=truth, psf=psf, measured=measured)
-
-
-@pytest.fixture(scope="session")
-def linear_camera_field():
-    """Known concentration ramp, with an even row count and shifted XYZ origin."""
-    axes = tuple(np.linspace(-5, 5, 101) for _ in range(3))
-    z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-    return AnalyticalCameraField(
-        axes=freeze_metadata(axes),
-        field=freeze_metadata(100 + 2 * x + 3 * y + 5 * z),
-        shape=(7, 12, 9),
-        center=(0.03, -0.12, 0.21),
-    )
-
-
-@pytest.fixture(scope="session")
-def quadratic_camera_field():
-    """Share a quadratic irradiance with a known trilinear interpolation bound."""
-    axes = tuple(np.arange(-40, 41) * 0.0025 for _ in range(3))
-    z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-    return AnalyticalCameraField(
-        axes=freeze_metadata(axes),
-        field=freeze_metadata(10 + 2 * x**2 + y**2 + z**2),
-        shape=(1, 1, 1),
-        center=(0, 0, 0),
-    )
-
-
-@pytest.fixture
-def discrete_optical_case(factor, nonuniform):
-    """Blur a prescribed positive 3D object for full and tiled operator units."""
-    from scipy import ndimage
-
-    scan, row, column = np.indices((31, 24, 26), dtype=float)
-    truth = (
-        100 + 50 * np.cos(scan / 3) ** 2 + 30 * np.sin((row + column) / 4) ** 2
-    ).astype(np.float32)
-    psf = np.arange(1, 28, dtype=np.float32).reshape(3, 3, 3)
-    psf /= psf.sum()
-    response = (
-        np.broadcast_to(np.linspace(0.3, 2, truth.shape[-1]), truth.shape[-2:])
-        if nonuniform
-        else np.ones(truth.shape[-2:])
-    )
-    boundary = "reflect" if factor is None else "constant"
-    expectation = ndimage.convolve(truth, psf, mode=boundary) * response
-    measured = expectation if factor is None else expectation[::factor]
-    return SimpleNamespace(
-        measured=measured.astype(np.float32),
-        psf=psf,
-        response=response,
-        truth=truth,
-        expectation=expectation,
-    )
 
 
 @pytest.fixture

@@ -42,16 +42,6 @@ def cuda_cleanup(cupy_gpu):
 
 
 @pytest.fixture(scope="session")
-def torch_gpu(cupy_gpu):
-    """Require the actual BaSiC CUDA backend before building optical inputs."""
-    import torch
-
-    if not torch.cuda.is_available():
-        pytest.skip("PyTorch CUDA is unavailable for BaSiC fitting")
-    return torch
-
-
-@pytest.fixture(scope="session")
 def nvenc_gpu(cupy_gpu):
     """Require the installed encoder on the same qualified CUDA device."""
     import PyNvVideoCodec as nvc

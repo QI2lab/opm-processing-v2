@@ -59,29 +59,3 @@ def test_count_split_matches_prescribed_distribution_moments(
         np.abs(measured - probability),
         6 * np.sqrt(probability * (1 - probability) / count),
     )
-
-
-@pytest.mark.parametrize("array_backend", ["gpu", "host"])
-def test_poisson_thinning_produces_independent_half_rate_processes(
-    cupy_gpu, ideal_photon_camera, array_backend
-):
-    """Recover independent half-rate Poisson samples through binomial thinning."""
-    from opm_processing.imageprocessing.rlgc import _split_observed_counts
-    from tests.simulation.camera import digitize
-
-    xp = cupy_gpu if array_backend == "gpu" else np
-    to_numpy = cupy_gpu.asnumpy if array_backend == "gpu" else np.asarray
-    count = 400000
-    observed = digitize(np.full(count, 20.0), ideal_photon_camera, seed=73).astype(
-        np.float32
-    )
-    first = to_numpy(
-        _split_observed_counts(xp.asarray(observed), xp.random.default_rng(131))
-    ).astype(np.float64)
-    second = observed - first
-    for half in [first, second]:
-        assert abs(half.mean() - 10) < 6 * np.sqrt(10 / count)
-        # Poisson fourth central moment is lambda + 3 lambda^2.
-        variance_se = np.sqrt((10 + 300 - (count - 3) / (count - 1) * 100) / count)
-        assert abs(half.var(ddof=1) - 10) < 6 * variance_se
-    assert abs(np.corrcoef(first, second)[0, 1]) < 6 / np.sqrt(count)

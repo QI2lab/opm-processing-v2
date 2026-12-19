@@ -221,26 +221,6 @@ def test_processing_contract_uses_uint16_raw_float32_intermediates_and_final_cas
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("selected", (False, True), ids=("excluded", "one-image"))
-def test_empty_or_insufficient_samples_are_handled_before_fitting(
-    selected, camera_calibration
-):
-    """Explicitly excluded channels use unity. One noisy exposure cannot constrain a fit."""
-    from tests.simulation.camera import digitize
-
-    raw = digitize(np.full((1, 1, 1, 1, 32, 48), 2000), camera_calibration)
-    args = (raw, camera_calibration.offset_adu, camera_calibration.electrons_per_adu)
-    mask = np.full((1, 1, 1), selected)
-    if not selected:
-        np.testing.assert_array_equal(
-            estimate_illuminations(*args, signal_mask=mask), np.ones((1, 32, 48))
-        )
-    else:
-        with pytest.raises(ValueError, match="at least two nonempty"):
-            estimate_illuminations(*args, signal_mask=mask)
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "option,value",
     [

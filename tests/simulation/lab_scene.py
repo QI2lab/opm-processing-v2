@@ -134,20 +134,6 @@ def point_sources(axes_zyx, centers_xyz_um, photons=1.0):
     return density
 
 
-def point_reference(shape, scan_step_um):
-    """Express the three fixed recovery landmarks in centered oblique voxel units."""
-    from opm_processing.imageprocessing.opmpsf import centered_sensor_axes
-
-    centers = np.array([(-1.25, -3.1, -0.55), (1.0, 2.7, 0.65), (0.6, -0.65, -0.65)])
-    x, y, z = centers.T
-    angle = np.deg2rad(30)
-    column = x / 0.115
-    row = z / (0.115 * np.sin(angle))
-    scan = (y - z / np.tan(angle)) / scan_step_um
-    axes = centered_sensor_axes(shape, (1, 1, 1))
-    return point_sources(axes, np.column_stack((column, row, scan)), 10000), centers
-
-
 def centered_axis(half_extent: float, spacing: float) -> np.ndarray:
     """Cover a physical half extent with an odd grid centered on zero.
 
