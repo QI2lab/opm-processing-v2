@@ -179,14 +179,17 @@ def simulated_acquisition_metadata(
     )
 
 
-def write_simulated_acquisition(metadata: AcquisitionMetadata, raw: np.ndarray) -> None:
-    """Write prescribed camera metadata and pixels for isolated component units."""
-    index_sizes = dict(zip("tpc", raw.shape[:3], strict=True))
-    if raw.shape[3] > 1:
-        index_sizes["z"] = raw.shape[3]
+def write_simulated_acquisition(
+    metadata: AcquisitionMetadata, raw: np.ndarray | None
+) -> None:
+    """Write a component unit's geometry and only the pixels it actually supplies."""
+    shape = metadata.shape
+    index_sizes = dict(zip("tpc", shape[:3], strict=True))
+    if shape[3] > 1:
+        index_sizes["z"] = shape[3]
     collection = create_position_collection(
         metadata.path,
-        raw.shape,
+        shape,
         (1.0, metadata.pixel_size_um, metadata.pixel_size_um),
         stage_positions=metadata.stage_positions_zxy,
         channels=tuple(channel.name for channel in metadata.channels),
@@ -199,7 +202,7 @@ def write_simulated_acquisition(metadata: AcquisitionMetadata, raw: np.ndarray) 
                 "configuration": {"acq_config": {}},
             }
         },
-        chunks=(1, 1, 1, *raw.shape[-2:]),
+        chunks=(1, 1, 1, *shape[-2:]),
     )
     frame_count = 0
     for position, (stage_z, stage_x, stage_y) in enumerate(
@@ -258,7 +261,8 @@ def write_simulated_acquisition(metadata: AcquisitionMetadata, raw: np.ndarray) 
                         )
                     )
                     frame_count += 1
-        collection.arrays[position].write(raw[:, position]).result()
+        if raw is not None:
+            collection.arrays[position].write(raw[:, position]).result()
         update_group_attributes(
             metadata.path / str(position), {"ome_writers": {"frame_metadata": frames}}
         )
@@ -500,22 +504,21 @@ def opm_v2_acquisition_factory(tmp_path):
 def acquisition_factory(tmp_path):
     """Build synthetic acquisition layouts for isolated component tests.
 
-    The factory accepts a TPCZYX array, a dataset name, a scan mode and keyword
+    The factory accepts a TPCZYX array or a metadata-only shape, a name, a mode and
     overrides of AcquisitionMetadata fields. Defaults describe a 30 degree OPM
     with 115 nm detector pixels, 400 nm scans, 100 ADU offset and 0.25 photons/ADU.
     It returns the path, metadata and original pixels.
     This fixture does not establish compatibility with the actual opm-v2 writer.
     """
 
-    def create(raw_data, *, name="sample", mode="mirror", **overrides):
-        """Write one independent dataset with overrides of its physical calibration."""
+    def create(raw_data=None, *, name="sample", mode="mirror", **overrides):
+        """Allow geometry units to describe a source without writing fake frames."""
+        shape = raw_data.shape if raw_data is not None else overrides.pop("shape")
         metadata = replace(
-            simulated_acquisition_metadata(
-                tmp_path / f"{name}.ome.zarr", mode, raw_data.shape
-            ),
+            simulated_acquisition_metadata(tmp_path / f"{name}.ome.zarr", mode, shape),
             channels=tuple(
                 ChannelMetadata(index, f"{wavelength}nm", wavelength, 10.0, 10.0)
-                for index, wavelength in enumerate((488, 561, 637)[: raw_data.shape[2]])
+                for index, wavelength in enumerate((488, 561, 637)[: shape[2]])
             ),
             scan_axis_step_um=0.4,
             camera_conversion=0.25,
@@ -541,8 +544,8 @@ def acquisition_metadata():
 
 @pytest.fixture
 def deconvolution_acquisition(acquisition_factory):
-    """Provide a tiny raw store with independently variable calibration attributes."""
-    return acquisition_factory(np.zeros((1, 1, 1, 3, 4, 5), dtype=np.uint16))
+    """Provide calibration attributes for metadata-only tests."""
+    return acquisition_factory(shape=(1, 1, 1, 3, 4, 5))
 
 
 @pytest.fixture(params=("mirror", "stage"))

@@ -49,7 +49,7 @@ def test_flat_content_retains_geometric_weights_and_valid_dark_pixels(cupy_gpu):
     np.testing.assert_array_equal(numerator[..., 1:], 192)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "roi_depths", [False, True], ids=["footprints", "cropped-depths"]
 )
@@ -85,7 +85,7 @@ def test_content_fusion_preserves_direct_channels_and_block_boundaries(
     np.testing.assert_array_equal(fusion.fused_ts.read().result(), expected)
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_content_fusion_recovers_supported_mosaic(fusion_mosaic, block_fusion):
     """Recover shared object truth across wedges, absent channels and timepoints."""
     case = fusion_mosaic
@@ -108,7 +108,7 @@ def test_content_fusion_recovers_supported_mosaic(fusion_mosaic, block_fusion):
     )
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_content_fusion_subdivides_only_overlaps(block_fusion, monkeypatch):
     """Keep large storage blocks while bounding real DCT work to a narrow overlap."""
     z, y, x = np.indices((9, 96, 312))

@@ -15,7 +15,7 @@ from opm_processing.imageprocessing.tilefusion import (
 
 
 @pytest.fixture
-def tile_fusion(tmp_path, opm_v2_acquisition_factory):
+def tile_fusion(tmp_path, acquisition_factory):
     """Construct real fusion inputs with native geometry and durable ROI records."""
     from opm_processing.dataio.position_collection import (
         create_variable_position_collection,
@@ -59,21 +59,19 @@ def tile_fusion(tmp_path, opm_v2_acquisition_factory):
                     "deskew_crop_yx": (crop, crop + y, 0, x),
                 }
             )
-        native_shape = np.max(native_shapes, axis=0)
+        native_shape = np.max(native_shapes, axis=0).tolist()
         fullest_time = max(counts, key=counts.get)
         source_positions = [
             positions[index] for index, time in enumerate(times) if time == fullest_time
         ]
         stem = f"fusion_{next(identifiers)}"
-        source = opm_v2_acquisition_factory(
-            np.zeros(
-                (
-                    max(times) + 1,
-                    max(counts.values()),
-                    tiles[0].shape[0],
-                    *native_shape,
-                ),
-                np.uint16,
+        # The prescribed Cartesian tiles are the only pixel inputs to this operator.
+        source = acquisition_factory(
+            shape=(
+                max(times) + 1,
+                max(counts.values()),
+                tiles[0].shape[0],
+                *native_shape,
             ),
             name=stem,
             mode="projection" if projection else "mirror",

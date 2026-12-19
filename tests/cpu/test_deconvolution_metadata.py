@@ -200,7 +200,7 @@ def test_optical_calibration_round_trips_without_instrument_defaults(
     acquisition = inspect_acquisition(case.path)
     assert psf_parameters_from_metadata(acquisition) == parameters
     assert emission_wavelengths_from_metadata(acquisition) == (0.615,)
-    gain = detector_gain_from_metadata(acquisition, case.raw_data.shape[-1])
+    gain = detector_gain_from_metadata(acquisition, case.metadata.shape[-1])
     if profile is None:
         assert gain is None
     else:

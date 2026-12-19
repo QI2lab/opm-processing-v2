@@ -115,6 +115,7 @@ jobs:
           "tests/gpu/test_processing_pipeline.py::test_large_noisy_scene_acquisition_to_fusion[True-sphere-whole50-stage-sparse3-live]"
           tests/gpu/test_rlgc_physics.py::test_reconstruction_rejects_nonphysical_calibration
           "tests/gpu/test_processing_pipeline.py::test_extended_mosaic_acquisition_to_fusion[stage-native-whole]"
+          "tests/gpu/test_processing_pipeline.py::test_extended_mosaic_acquisition_to_fusion[stage-native-content]"
           "tests/gpu/test_processing_pipeline.py::test_extended_mosaic_acquisition_to_fusion[stage-sparse3-tiled]"
           "tests/gpu/test_processing_pipeline.py::test_qi2lab_acquisition_to_fused_ngff_v05[True-stage-0.4um-estimated-taper]"
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml

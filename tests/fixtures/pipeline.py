@@ -91,6 +91,7 @@ def pipeline_runner(
         output=None,
         fusion_chunk=None,
         blend=(0, 0, 0),
+        content_aware=False,
     ):
         """Persist calibrated tiles and registered multiscales using real algorithms."""
         options = dict(
@@ -210,6 +211,7 @@ def pipeline_runner(
                 "fuse",
                 processed,
                 blend_pixels=blend,
+                content_aware=content_aware,
                 registration_channel=dataset.raw_data.shape[2] - 1,
                 chunk_shape_yx=fusion_chunk,
                 max_workers=1,

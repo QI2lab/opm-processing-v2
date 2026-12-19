@@ -356,16 +356,20 @@ def test_large_noisy_scene_acquisition_to_fusion(
 
 
 @pytest.mark.parametrize(
-    ("mosaic_acquisition", "deconvolve"),
+    ("mosaic_acquisition", "deconvolve", "content_aware"),
     [
-        pytest.param(("stage", 0.4, 0, "whole"), False, id="stage-native-whole"),
-        pytest.param(("stage", 1.2, 0, "tiled"), True, id="stage-sparse3-tiled"),
+        pytest.param(("stage", 0.4, 0, "whole"), False, False, id="stage-native-whole"),
+        pytest.param(
+            ("stage", 0.4, 0, "whole"), False, True, id="stage-native-content"
+        ),
+        pytest.param(("stage", 1.2, 0, "tiled"), True, False, id="stage-sparse3-tiled"),
     ],
     indirect=["mosaic_acquisition"],
 )
 def test_extended_mosaic_acquisition_to_fusion(
     mosaic_acquisition,
     deconvolve,
+    content_aware,
     pipeline_runner,
     pipeline_geometry,
     pipeline_optical_data,
@@ -400,6 +404,7 @@ def test_extended_mosaic_acquisition_to_fusion(
             case.dataset,
             deconvolve=deconvolve,
             blend=tuple(parameters["blend_pixels_zyx"]),
+            content_aware=content_aware,
             crop_scan=shape[0] // 4 if case.tiled else None,
             output=tmp_path / "processed",
             fusion_chunk=tuple(parameters["fusion_chunk_shape_yx"]),
@@ -456,6 +461,7 @@ def test_extended_mosaic_acquisition_to_fusion(
     assert coverage.all()
     actual = assert_fused_ngff(result)
     fusion = result.fusion
+    assert fusion.content_aware == content_aware
     origins = np.asarray(fusion._tile_positions)
     np.testing.assert_allclose(
         origins[1] - origins[0],
@@ -483,12 +489,15 @@ def test_extended_mosaic_acquisition_to_fusion(
         ),
         (width + offset // 2, second[..., width - offset + offset // 2]),
     ):
-        np.testing.assert_allclose(
-            actual[(slice(None), slice(None), *zy, start[2] + column)],
-            expected,
-            rtol=5e-6,
-            atol=5e-6,
-        )
+        observed = actual[(slice(None), slice(None), *zy, start[2] + column)]
+        if content_aware and column == offset + midpoint:
+            # Content weights vary by location, but must give a convex blend.
+            left, right = first[..., column], second[..., midpoint]
+            lower, upper = np.minimum(left, right), np.maximum(left, right)
+            assert np.all(observed >= lower - 5e-6 * (1 + lower))
+            assert np.all(observed <= upper + 5e-6 * (1 + upper))
+        else:
+            np.testing.assert_allclose(observed, expected, rtol=5e-6, atol=5e-6)
     block_y, block_x = fusion._fusion_block_shape(
         fusion.write_block_shape[2], *fusion.padded_shape[-2:]
     )
@@ -502,6 +511,9 @@ def test_extended_mosaic_acquisition_to_fusion(
         downsample_factor=1,
     )
     foreground = signal > signal.max() / 2
+    if content_aware:
+        mosaic = actual[0, 0, *zy, start[2] : start[2] + signal.shape[-1]]
+        assert np.median(mosaic[foreground]) > np.median(mosaic[~foreground])
     block_shape = (fusion.write_block_shape[2], block_y, block_x)
     crossings = 0
     for axis, step in enumerate(block_shape):

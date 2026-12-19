@@ -26,6 +26,16 @@ and whole 50-plane or tiled 200-plane acquisitions. Illumination profiles and
 the two tiled core sizes are balanced across those cases. Eight noisy deskew
 cases retain whole/tiled layouts, specimen types and scan spacings.
 
+The camera and reconstruction tests share 120 full-sensor cases. They cross
+point sources and an 8 µm meridian sphere with the five channel PSFs (405, 488,
+561, 637 and 730 nm), uniform and edge-tapered excitation, 0.4, 0.8 and 1.2 µm
+scan steps and 0.5 and 10 ms exposures. The tests measure raw ADUs in fluorescent
+regions selected before camera noise. Both exposures use the same photon rate.
+The detector uses the recorded 100 ADU offset and 0.24 electrons/ADU conversion
+and the [ORCA-Fusion BT Fast scan specification](https://www.hamamatsu.com/us/en/product/cameras/cmos-cameras/C15440-20UP)
+of 1.6 electrons RMS. The 1900 × 256 frames span the complete source and PSF.
+The separate historical 10 µm sphere needs 384 rows to include both poles.
+
 Each behavior has one primary test family; integrations check the interaction
 of those components against the same original physical truth.
 
@@ -48,7 +58,7 @@ of those components against the same original physical truth.
 | Video pixels, frame order and calibrated color | CPU `test_encode_projections.py` and `test_cli_helpers.py`; GPU NVENC units and `test_cli_video.py` |
 | ROI AO coverage and recorded depths | CPU `test_roi_ao.py` |
 
-Five main writer-backed integrations exercise representative processing routes:
+The main writer-backed integrations exercise representative processing routes.
 
 | Route | Time × position × channel | Reconstruction |
 | --- | --- | --- |
@@ -56,6 +66,7 @@ Five main writer-backed integrations exercise representative processing routes:
 | Native mirror with lines and a known placement error | 1 × 2 × 1 | Explicit scan chunks |
 | Live sparse stage with a sphere and supplied illumination | 1 × 1 × 1 | Whole |
 | Native stage adjacent mosaic | 1 × 2 × 1 | Disabled |
+| Native stage adjacent mosaic with content-aware fusion | 1 × 2 × 1 | Disabled |
 | Sparse stage adjacent mosaic | 1 × 2 × 1 | Automatically planned chunks |
 
 The calibrated route owns time/channel reconstruction routing. The native tiled
