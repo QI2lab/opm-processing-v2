@@ -242,7 +242,10 @@ def pipeline_illumination_calibration(
         acquisition_stem,
         open_acquisition_datastore,
     )
-    from opm_processing.process import call_estimate_illuminations, write_flatfield
+    from opm_processing.process import (
+        call_estimate_illuminations,
+        read_current_flatfield,
+    )
 
     def calibrate(dataset, microscope, shape, mode):
         """Fit the acquired uniform source without processing unused image volumes."""
@@ -278,19 +281,19 @@ def pipeline_illumination_calibration(
             stage_positions_zxy=((0, 0, 0),) * len(levels),
         )
         metadata = calibration.metadata
-        field = call_estimate_illuminations(
+        path = dataset.path.parent / f"{stem}_flatfield.ome.tif"
+        call_estimate_illuminations(
             open_acquisition_datastore(metadata),
             metadata.camera_offset,
             metadata.camera_conversion,
             np.asarray(metadata.stage_positions_zxy),
             None,
             None,
+            output_path=path,
+            pixel_size_um=microscope.pixel_size_um,
         )
-        write_flatfield(
-            dataset.path.parent / f"{stem}_flatfield.ome.tif",
-            field,
-            microscope.pixel_size_um,
-        )
+        field = read_current_flatfield(path, (1, channels, *shape[-2:]))
+        assert field is not None
         return field
 
     return calibrate

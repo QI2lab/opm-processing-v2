@@ -149,7 +149,9 @@ def test_live_wait_estimates_illumination_after_acquisition_completes(
     estimates = []
     estimate_in_worker = processing.call_estimate_illuminations
 
-    def estimate_after_completion(store, offset, conversion, positions, gain, mask):
+    def estimate_after_completion(
+        store, offset, conversion, positions, gain, mask, **options
+    ):
         """Estimate illumination only after the recorded acquisition completes."""
         assert (
             read_lifecycle_event(case.dataset.log, case.dataset.manifest.acquisition_id)
@@ -164,6 +166,7 @@ def test_live_wait_estimates_illumination_after_acquisition_completes(
             positions,
             gain,
             mask,
+            **options,
         )
 
     monkeypatch.setattr(

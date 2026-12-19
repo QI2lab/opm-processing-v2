@@ -18,6 +18,7 @@ from functools import partial
 from multiprocessing.connection import wait as wait_for_worker
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
+from uuid import uuid4
 
 import numpy as np
 import psutil
@@ -980,7 +981,7 @@ def load_or_estimate_flatfield(
             per_mirror_position=per_mirror_position,
         )
 
-    flatfields = call_estimate_illuminations(
+    call_estimate_illuminations(
         datastore,
         camera_offset,
         camera_conversion,
@@ -988,13 +989,13 @@ def load_or_estimate_flatfield(
         detector_gain_x,
         None if signal_mask is None else signal_mask == 1,
         per_mirror_position=per_mirror_position,
-    )
-    write_flatfield(
-        path,
-        flatfields,
-        pixel_size_um,
+        output_path=path,
+        pixel_size_um=pixel_size_um,
         software=software,
     )
+    flatfields = read_current_flatfield(path, expected_shape, software=software)
+    if flatfields is None:
+        raise ValueError(f"Invalid flatfield written by estimation worker: {path}")
     return flatfields
 
 
@@ -3231,6 +3232,9 @@ def run_estimate_illuminations(
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
     conn: Connection,
+    output_path: Path,
+    pixel_size_um: float,
+    software: str = FLATFIELD_SOFTWARE,
     gpu_id: int | None = None,
     per_mirror_position: bool = False,
 ) -> None:
@@ -3252,8 +3256,13 @@ def run_estimate_illuminations(
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
     conn : multiprocessing.connection.Connection
-        Child pipe endpoint sending either fitted fields or an exception to the
-        parent.
+        Child pipe endpoint for completion or an exception.
+    output_path : pathlib.Path
+        Destination for the fitted OME-TIFF.
+    pixel_size_um : float
+        Camera pixel pitch in micrometers.
+    software : str
+        Estimator identifier including any detector gain calibration.
     gpu_id : int or None
         Require this CUDA device for BaSiCPy. None keeps automatic selection.
     per_mirror_position : bool
@@ -3262,8 +3271,7 @@ def run_estimate_illuminations(
     Returns
     -------
     None
-        The result or annotated exception is sent through the pipe, which is then
-        closed.
+        The worker saves the fields before reporting completion.
 
     Notes
     -----
@@ -3297,7 +3305,14 @@ def run_estimate_illuminations(
             signal_mask=signal_mask,
             per_mirror_position=per_mirror_position,
         )
-        conn.send(flatfields)
+        # A mirror stack can exceed the size of a single Windows pipe write.
+        temporary = output_path.with_name(f".{output_path.stem}.{uuid4().hex}.ome.tif")
+        try:
+            write_flatfield(temporary, flatfields, pixel_size_um, software=software)
+            temporary.replace(output_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        conn.send(None)
     except Exception as e:
         e.add_note("Flatfield worker traceback:\n" + traceback.format_exc())
         conn.send(e)
@@ -3313,9 +3328,12 @@ def call_estimate_illuminations(
     detector_gain_x: np.ndarray | None,
     signal_mask: np.ndarray | None,
     *,
+    output_path: Path,
+    pixel_size_um: float,
+    software: str = FLATFIELD_SOFTWARE,
     gpu_id: int | None = None,
     per_mirror_position: bool = False,
-) -> np.ndarray:
+) -> None:
     """Call ``estimate_illuminations`` in an isolated subprocess.
 
     Parameters
@@ -3333,6 +3351,12 @@ def call_estimate_illuminations(
     signal_mask : numpy.ndarray or None
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
+    output_path : pathlib.Path
+        Destination for the fitted OME-TIFF.
+    pixel_size_um : float
+        Camera pixel pitch in micrometers.
+    software : str
+        Estimator identifier including any detector gain calibration.
     gpu_id : int or None
         Require this CUDA device in the isolated fitting process.
     per_mirror_position : bool
@@ -3340,8 +3364,8 @@ def call_estimate_illuminations(
 
     Returns
     -------
-    numpy.ndarray
-        Per-channel fields after the isolated worker exits successfully.
+    None
+        The fitted fields are available at output_path after the worker exits.
 
     Notes
     -----
@@ -3362,6 +3386,9 @@ def call_estimate_illuminations(
             detector_gain_x,
             signal_mask,
             child_conn,
+            output_path,
+            pixel_size_um,
+            software,
             gpu_id,
             per_mirror_position,
         ),
@@ -3389,8 +3416,6 @@ def call_estimate_illuminations(
 
     if isinstance(result, Exception):
         raise result
-
-    return result
 
 
 # entry for point for CLI

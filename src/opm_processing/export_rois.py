@@ -44,7 +44,6 @@ from opm_processing.process import (
     call_estimate_illuminations,
     flatfield_shape,
     read_current_flatfield,
-    write_flatfield,
 )
 from opm_processing.process_roi import process_roi
 
@@ -703,7 +702,10 @@ def export_rois(
             f"Fitting BaSiC on CUDA device {decon_gpu_id} from the full acquisition "
             f"({datastore.shape[1]} positions) without fixed gain."
         )
-        flatfields = call_estimate_illuminations(
+        flatfield_without_fixed_gain = (
+            destination / f"{stem}_flatfield_no_fixed_gain.ome.tif"
+        )
+        call_estimate_illuminations(
             datastore,
             acquisition.camera_offset,
             acquisition.camera_conversion,
@@ -712,14 +714,9 @@ def export_rois(
             signal_mask=None,
             gpu_id=decon_gpu_id,
             per_mirror_position=flatfield_shape(acquisition)[0] > 1,
+            output_path=flatfield_without_fixed_gain,
+            pixel_size_um=acquisition.pixel_size_um,
         )
-        flatfield_without_fixed_gain = (
-            destination / f"{stem}_flatfield_no_fixed_gain.ome.tif"
-        )
-        write_flatfield(
-            flatfield_without_fixed_gain, flatfields, acquisition.pixel_size_um
-        )
-        del flatfields
 
     from opm_processing.dataio.ao_results import read_ao_layers
     from opm_processing.export_roi_ao import export_roi_ao
