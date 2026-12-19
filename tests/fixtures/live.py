@@ -271,7 +271,6 @@ def resume_acquisition(
             "positions": 2,
             "channels": exposures.shape[-1],
             "exposures": exposures,
-            "read_noise_e": 0 if live else 1.6,
         }
         scene = uniform_camera_scene(**parameters)
         changed_exposures = exposures.copy()
@@ -280,19 +279,22 @@ def resume_acquisition(
             **dict(parameters, positions=1, exposures=changed_exposures[:, :1])
         )
         raw = scene.pixels[..., ::-1, :, :].copy()
+        camera = scene.microscope.camera
         name = "live_resume" if live else "offline_resume"
         if live:
             dataset = opm_v2_live_acquisition_factory(
                 raw,
                 name=name,
-                camera_conversion=scene.microscope.camera.electrons_per_adu,
+                camera_conversion=camera.electrons_per_adu,
+                camera_read_noise_e=camera.read_noise_e,
             )
         else:
             dataset = opm_v2_acquisition_factory(
                 raw,
                 name=name,
                 mode="stage",
-                camera_conversion=scene.microscope.camera.electrons_per_adu,
+                camera_conversion=camera.electrons_per_adu,
+                camera_read_noise_e=camera.read_noise_e,
                 stage_positions_zxy=((30.0, 100.0, 200.0), (30.0, 100.0, 202.0)),
             )
         return SimpleNamespace(

@@ -447,6 +447,9 @@ def test_live_processing_resumes_completed_output_tiles(
     """Process the first tile before acquisition completes, then resume on arrival."""
     case = resume_acquisition(live=True)
     dataset = case.dataset
+    camera = case.scene.microscope.camera
+    dark = dataset.raw_data[0, 0]
+    assert dark.min() < camera.offset_adu < dark.max()
     log_path = tmp_path / "live_resume.log.jsonl"
     lifecycle = log_path.read_bytes()
     acquisition, manifest, _ = open_live_acquisition(tmp_path)
@@ -469,6 +472,8 @@ def test_live_processing_resumes_completed_output_tiles(
         "max_projection": True,
         "create_fused_max_projection": False,
         "z_downsample_level": 1,
+        "skip_empty_below": 6 * camera.read_noise_e,
+        "skip_empty_min_signal_fraction": 0.1,
     }
     with interrupt_completed_tile(case.maximum), pytest.raises(KeyboardInterrupt):
         process(root_path=tmp_path, live=dataset.illumination_path, **options)
@@ -513,6 +518,7 @@ def test_live_processing_resumes_completed_output_tiles(
     )
     assert (root / log_path.name).read_bytes() == lifecycle
     state = ProcessingState.read(processing_state_path(root, "live_resume"))
+    assert state.zero_channels(root / case.output.name) == {(0, 0, 0), (0, 0, 1)}
     assert state.completed_tiles(root / case.output.name) == {(0, 0), (0, 1)}
     assert state.completed_tiles(root / case.maximum.name) == {(0, 0), (0, 1)}
     for before, after in ((output, resumed), (maximum, projection)):

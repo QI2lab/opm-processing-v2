@@ -16,8 +16,6 @@ from opm_processing.imageprocessing.opmtools import (
 @pytest.fixture
 def uniform_camera_scene(uniform_detector_scene):
     """Share real optical uniform phantoms before independent camera draws."""
-    from dataclasses import replace
-
     from tests.simulation.camera import digitize
 
     def create(
@@ -29,16 +27,10 @@ def uniform_camera_scene(uniform_detector_scene):
         fields=None,
         exposures=None,
         detector_artifacts=False,
-        read_noise_e=None,
     ):
         """Declare emitted dose and detector response before sampling photons."""
         optical = uniform_detector_scene(projection)
         microscope = optical.microscope
-        if read_noise_e is not None:
-            microscope = replace(
-                microscope,
-                camera=replace(microscope.camera, read_noise_e=read_noise_e),
-            )
         shape = (times, positions, channels, *optical.shape)
         response = np.broadcast_to(
             np.ones((channels, *optical.shape[-2:])) if fields is None else fields,
