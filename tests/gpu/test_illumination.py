@@ -14,6 +14,31 @@ pytestmark = pytest.mark.usefixtures("torch_gpu")
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("topology,storage", [("tiles", True)])
+def test_mirror_fit_uses_one_plane_across_all_rois(illumination_fit_case):
+    """Every BaSiC call sees the same mirror position in every acquisition ROI."""
+    case = illumination_fit_case
+    fields = estimate_illuminations(
+        case.datastore,
+        100,
+        0.5,
+        case.coordinates,
+        detector_gain_x=case.gain,
+        per_mirror_position=True,
+    )
+    assert fields.shape == (3, 2, 5, 7)
+    for (scan, channel), images in zip(np.ndindex(3, 2), case.calls, strict=True):
+        expected = case.levels[:, channel, scan, None, None]
+        np.testing.assert_allclose(
+            images,
+            np.broadcast_to(expected, images.shape),
+            rtol=4 * np.finfo(np.float32).eps,
+            atol=0,
+        )
+    np.testing.assert_allclose(fields, 1, rtol=4 * np.finfo(np.float32).eps, atol=0)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "topology,decision,storage",
     [

@@ -641,8 +641,9 @@ def build_illumination_signal_decisions(
     min_signal_fraction: float,
     *,
     detector_gain_x: np.ndarray | None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray | None:
-    """Find nonempty illumination candidates without pre-scanning every tile.
+    """Find nonempty illumination candidates at time zero.
 
     Parameters
     ----------
@@ -661,6 +662,8 @@ def build_illumination_signal_decisions(
         Required fraction of volume pixels at or above the signal threshold.
     detector_gain_x : numpy.ndarray or None
         Apply the recorded detector-X response during camera calibration.
+    per_mirror_position : bool
+        Check every acquisition ROI for mirror-plane fits.
 
     Returns
     -------
@@ -680,8 +683,9 @@ def build_illumination_signal_decisions(
         tuple(int(value) for value in np.flatnonzero(stage_z_indices == stage_level))
         for stage_level in range(int(stage_z_indices.max()) + 1)
     )
+    limit = decisions.shape[1] if per_mirror_position else 32
     target_total = sum(
-        min(32, len(positions)) * decisions.shape[2] for positions in position_groups
+        min(limit, len(positions)) * decisions.shape[2] for positions in position_groups
     )
     progress = tqdm(
         total=target_total,
@@ -695,7 +699,7 @@ def build_illumination_signal_decisions(
     tile_pixels = math.prod(datastore.shape[-3:])
     try:
         for _stage_level, positions in enumerate(position_groups):
-            target_count = min(32, len(positions))
+            target_count = min(limit, len(positions))
             candidates = positions
             if len(positions) > target_count:
                 # Try evenly spaced tiles first, then replace empty candidates.
@@ -785,6 +789,13 @@ def tile_is_empty(
     return is_empty
 
 
+def flatfield_shape(acquisition: AcquisitionMetadata) -> tuple[int, int, int, int]:
+    """Return raw ZCYX field dimensions, sharing a field for non-mirror or single-ROI scans."""
+    per_mirror = "mirror" in acquisition.mode.casefold() and acquisition.tile_count > 1
+    scans = acquisition.scan_position_count if per_mirror else 1
+    return (scans, len(acquisition.channels), *acquisition.shape[-2:])
+
+
 def read_current_flatfield(
     path: Path,
     expected_shape: tuple[int, int, int, int],
@@ -798,23 +809,30 @@ def read_current_flatfield(
     path : pathlib.Path
         Filesystem path of the artifact to read or write.
     expected_shape : tuple[int, int, int, int]
-        Required singleton depth, channel, Y, X dimensions.
+        Required raw mirror position (one for shared fields), channel, Y, X dimensions.
     software : str
         Estimator identifier, including the detector calibration when applicable.
 
     Returns
     -------
     numpy.ndarray or None
-        Shared 1CYX fields, or None when the estimator version or acquisition
+        ZCYX fields, or None when the estimator version or acquisition
         dimensions differ from this run.
     """
+    if expected_shape[0] > 1:
+        software += "; per_mirror_position"
     with TiffFile(path) as tif:
         tag = tif.pages[0].tags.get("Software")
         if tag is None or tag.value != software:
             return None
-        flatfields = tif.asarray().astype(np.float32)
+        flatfields = tif.asarray().astype(np.float32, copy=False)
     if expected_shape[0] == 1 and flatfields.shape == expected_shape[1:]:
         flatfields = flatfields[np.newaxis, ...]
+    elif expected_shape[1] == 1 and flatfields.shape == (
+        expected_shape[0],
+        *expected_shape[2:],
+    ):
+        flatfields = flatfields[:, np.newaxis]
     elif expected_shape[:2] == (1, 1) and flatfields.shape == expected_shape[2:]:
         flatfields = flatfields[np.newaxis, np.newaxis, ...]
     if flatfields.shape != expected_shape or not np.all(
@@ -831,14 +849,14 @@ def write_flatfield(
     *,
     software: str = FLATFIELD_SOFTWARE,
 ) -> None:
-    """Write one reusable illumination field per channel, shared across depth.
+    """Write reusable channel fields in raw mirror order or with a singleton Z.
 
     Parameters
     ----------
     path : pathlib.Path
         Filesystem path of the artifact to read or write.
     flatfields : numpy.ndarray
-        Positive float32 illumination fields in singleton-depth, channel, Y, X order.
+        Positive float32 illumination fields in ZCYX order.
     pixel_size_um : float
         Camera pixel pitch in micrometers.
     software : str
@@ -851,10 +869,12 @@ def write_flatfield(
         identifier.
     """
     flatfields = np.asarray(flatfields, dtype=np.float32)
-    if flatfields.ndim != 4 or flatfields.shape[0] != 1 or min(flatfields.shape) < 1:
-        raise ValueError("Shared flatfields must have shape (1, channels, Y, X)")
+    if flatfields.ndim != 4 or min(flatfields.shape) < 1:
+        raise ValueError("Flatfields must have shape (scans, channels, Y, X)")
     if not np.all(np.isfinite(flatfields) & (flatfields > 0)):
-        raise ValueError("Shared flatfields must be finite and positive")
+        raise ValueError("Flatfields must be finite and positive")
+    if flatfields.shape[0] > 1:
+        software += "; per_mirror_position"
     with TiffWriter(path, bigtiff=True) as tif:
         metadata = {
             "axes": "ZCYX",
@@ -886,6 +906,7 @@ def load_or_estimate_flatfield(
     signal_threshold: float | None,
     minimum_signal_fraction: float,
     signal_mask: np.ndarray | None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray:
     """Reuse a current flatfield or replace an obsolete estimator artifact.
 
@@ -913,15 +934,17 @@ def load_or_estimate_flatfield(
     signal_mask : numpy.ndarray or None
         TPC mask selecting nonempty estimation tiles; None allows automatic
         selection.
+    per_mirror_position : bool
+        Require a field per raw mirror position and channel.
 
     Returns
     -------
     numpy.ndarray
-        Shared 1CYX illumination fields reused from disk or estimated and saved.
+        ZCYX illumination fields reused from disk or estimated and saved.
     """
     stage_z_indices = stage_z_level_indices(stage_positions_zxy)
     expected_shape = (
-        1,
+        datastore.shape[-3] if per_mirror_position else 1,
         datastore.shape[2],
         datastore.shape[-2],
         datastore.shape[-1],
@@ -954,6 +977,7 @@ def load_or_estimate_flatfield(
             signal_threshold,
             minimum_signal_fraction,
             detector_gain_x=detector_gain_x,
+            per_mirror_position=per_mirror_position,
         )
 
     flatfields = call_estimate_illuminations(
@@ -963,6 +987,7 @@ def load_or_estimate_flatfield(
         np.asarray(stage_positions_zxy, dtype=float),
         detector_gain_x,
         None if signal_mask is None else signal_mask == 1,
+        per_mirror_position=per_mirror_position,
     )
     write_flatfield(
         path,
@@ -1458,7 +1483,8 @@ def process(
             "--live",
             help=(
                 "Process complete tiles while acquisition is running, using this "
-                "CYX illumination OME-TIFF. Illumination is never estimated."
+                "illumination OME-TIFF (ZCYX for multi-ROI mirror sweeps, CYX otherwise). "
+                "Illumination is never estimated."
             ),
         ),
     ] = None,
@@ -1547,7 +1573,7 @@ def process(
     output : Path or None
         Output directory to create; None uses the acquisition directory.
     live : Path or None
-        Supplied CYX illumination TIFF enabling live processing; None processes
+        Supplied illumination TIFF enabling live processing; None processes
         offline.
     live_wait : bool
         Wait for successful live acquisition completion and all expected raw
@@ -1798,7 +1824,7 @@ def process_skewed(
     output_dir : Path or None
         Directory for processed images and state; None uses the source directory.
     illumination_path : Path or None
-        Supplied CYX illumination TIFF; None uses the offline flatfield setting.
+        Supplied illumination TIFF; None uses the offline flatfield setting.
     live_manifest : LiveManifest or None
         Acquisition plan enabling live tile discovery; None processes offline.
     live_log_path : Path or None
@@ -1994,10 +2020,10 @@ def process_skewed(
             flatfield_path = flatfield_root / flatfield_path.name
         elif not flatfield_path.exists() and source_flatfield.exists():
             flatfield_path = source_flatfield
+    field_shape = flatfield_shape(acquisition)
+    per_mirror_position = field_shape[0] > 1
     provided_flatfields = (
-        np.asarray(imread(flatfield_path), dtype=np.float32).reshape(
-            datastore.shape[2], datastore.shape[-2], datastore.shape[-1]
-        )
+        np.asarray(imread(flatfield_path), dtype=np.float32).reshape(field_shape)
         if illumination_path is not None
         else None
     )
@@ -2017,6 +2043,7 @@ def process_skewed(
             skip_empty_below,
             skip_empty_min_signal_fraction,
             detector_gain_x=detector_gain_x,
+            per_mirror_position=per_mirror_position,
         )
     )
     output_kind = "deconvolved_deskewed" if deconvolve else "deskewed"
@@ -2244,7 +2271,7 @@ def process_skewed(
 
     if flatfield_correction:
         if provided_flatfields is not None:
-            flatfields = provided_flatfields[np.newaxis, ...]
+            flatfields = provided_flatfields
         else:
             flatfields = load_or_estimate_flatfield(
                 flatfield_path,
@@ -2257,6 +2284,7 @@ def process_skewed(
                 signal_threshold=skip_empty_below,
                 minimum_signal_fraction=skip_empty_min_signal_fraction,
                 signal_mask=signal_mask,
+                per_mirror_position=per_mirror_position,
             )
     else:
         flatfields = np.ones(
@@ -2444,8 +2472,7 @@ def process_skewed(
                         )
                     continue
                 if skewed_roi is None:
-                    raw_selection = datastore[t_idx, pos_idx, chan_idx, :]
-                    illumination = flatfields[0, chan_idx, :]
+                    scan_slice = x_slice = slice(None)
                     detector_x_offset = 0
                 else:
                     useful_start = int(skewed_roi.scan_start)
@@ -2460,21 +2487,17 @@ def process_skewed(
                     else:
                         raw_start = excess_scan_positions + useful_start
                         raw_stop = excess_scan_positions + useful_stop
-                    raw_selection = datastore[
-                        t_idx,
-                        pos_idx,
-                        chan_idx,
-                        raw_start:raw_stop,
-                        :,
-                        skewed_roi.x_start : skewed_roi.x_stop,
-                    ]
-                    illumination = flatfields[
-                        0,
-                        chan_idx,
-                        :,
-                        skewed_roi.x_start : skewed_roi.x_stop,
-                    ]
+                    scan_slice = slice(raw_start, raw_stop)
+                    x_slice = slice(skewed_roi.x_start, skewed_roi.x_stop)
                     detector_x_offset = int(skewed_roi.x_start)
+                raw_selection = datastore[
+                    t_idx, pos_idx, chan_idx, scan_slice, :, x_slice
+                ]
+                illumination = (
+                    flatfields[0, chan_idx, :, x_slice]
+                    if flatfields.shape[0] == 1
+                    else flatfields[scan_slice, chan_idx, :, x_slice]
+                )
                 raw_data = np.asarray(raw_selection.read().result())
                 if skewed_roi is not None:
                     raw_data = raw_data.reshape(
@@ -2491,8 +2514,6 @@ def process_skewed(
                     detector_x_offset=detector_x_offset,
                     detector_gain_x=None if deconvolve else detector_gain_x,
                 )
-                if skewed_roi is not None and scan_axis_reversed:
-                    camera_calibrated_data = np.flip(camera_calibrated_data, axis=0)
                 if tile_is_empty(
                     signal_mask,
                     t_idx,
@@ -2539,8 +2560,10 @@ def process_skewed(
                         camera_calibrated_data,
                         illumination,
                     )
-                if skewed_roi is None and scan_axis_reversed:
+                if scan_axis_reversed:
                     camera_corrected_data = np.flip(camera_corrected_data, axis=0)
+                    if deconvolve and decon_response.ndim == 3:
+                        decon_response = decon_response[::-1]
 
                 stop = -flyback_crop if flyback_crop is not None else None
                 deskew_input = (
@@ -2548,6 +2571,8 @@ def process_skewed(
                     if skewed_roi is not None
                     else camera_corrected_data[excess_scan_positions:stop]
                 )
+                if skewed_roi is None and deconvolve and decon_response.ndim == 3:
+                    decon_response = decon_response[excess_scan_positions:stop]
                 factor = decon_scan_upsample if deconvolve else 1
                 fine_shape = (
                     (deskew_input.shape[0] - 1) * factor + 1,
@@ -2618,7 +2643,7 @@ def process_skewed(
                             on_reconstructed_chunk=submit_reconstruction,
                         )
                         has_signal = pending.result() if pending is not None else False
-                    del submit_reconstruction, pending
+                    del submit_reconstruction, pending, decon_response
                 else:
                     has_signal = consume_reconstruction(deskew_input, 0, fine_shape[0])
                 if crop_yx is not None and crop_yx[1] - crop_yx[0] < target.shape[1]:
@@ -3207,6 +3232,7 @@ def run_estimate_illuminations(
     signal_mask: np.ndarray | None,
     conn: Connection,
     gpu_id: int | None = None,
+    per_mirror_position: bool = False,
 ) -> None:
     """Run ``estimate_illuminations`` in a subprocess.
 
@@ -3230,6 +3256,8 @@ def run_estimate_illuminations(
         parent.
     gpu_id : int or None
         Require this CUDA device for BaSiCPy. None keeps automatic selection.
+    per_mirror_position : bool
+        Fit each raw mirror position separately across acquisition ROIs.
 
     Returns
     -------
@@ -3267,6 +3295,7 @@ def run_estimate_illuminations(
             stage_positions_zxy,
             detector_gain_x=detector_gain_x,
             signal_mask=signal_mask,
+            per_mirror_position=per_mirror_position,
         )
         conn.send(flatfields)
     except Exception as e:
@@ -3285,6 +3314,7 @@ def call_estimate_illuminations(
     signal_mask: np.ndarray | None,
     *,
     gpu_id: int | None = None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray:
     """Call ``estimate_illuminations`` in an isolated subprocess.
 
@@ -3305,11 +3335,13 @@ def call_estimate_illuminations(
         selection.
     gpu_id : int or None
         Require this CUDA device in the isolated fitting process.
+    per_mirror_position : bool
+        Fit each raw mirror position separately across acquisition ROIs.
 
     Returns
     -------
     numpy.ndarray
-        Shared per-channel fields after the isolated worker exits successfully.
+        Per-channel fields after the isolated worker exits successfully.
 
     Notes
     -----
@@ -3331,6 +3363,7 @@ def call_estimate_illuminations(
             signal_mask,
             child_conn,
             gpu_id,
+            per_mirror_position,
         ),
     )
     p.start()

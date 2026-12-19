@@ -11,17 +11,15 @@ intensity = max((camera_counts - camera_offset) * camera_conversion, 0)
 A recorded detector-X response can additionally correct camera sensitivity.
 Cropping retains the original detector-column offset so that this correction
 uses the matching calibration columns. Optional illumination correction divides
-the calibrated data by a CYX illumination field. Empty-channel decisions occur
-after camera calibration and before illumination division.
+the calibrated data by the matching illumination field. Empty-channel
+decisions occur after camera calibration and before illumination division.
 
-Illumination fitting samples tiles separately at each stage-Z level. The final
-field for each channel is the pixelwise maximum over those depth estimates,
-shared by every stage position and timepoint. Each fitted depth field has unit
-spatial mean; the maximum retains its resulting scale. Empty depth/channel groups are
-excluded from the maximum; a channel with no selected signal uses unity. Fitting
-uses distributed time-zero samples with recorded camera calibration. Saved fields
-must be finite and positive; incompatible or invalid cached fields are estimated
-again.
+For multi-ROI mirror sweeps, each BaSiC fit uses a single raw mirror position
+and channel across all eligible acquisition ROIs at time zero. The pipeline
+crops the saved ZCYX stack using the same scan and detector-X bounds as the
+raw data. Other acquisitions share one field per channel fitted across sampled
+stage depths. All timepoints reuse the
+[saved calibration](../guides/processing.md#choose-corrections-and-output).
 
 These calculations are separate from deconvolution and interpolation. See
 [camera_correct](../reference/python/imageprocessing.md#opm_processing.imageprocessing.camera.camera_correct)

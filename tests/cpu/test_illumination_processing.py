@@ -105,6 +105,59 @@ def test_shared_flatfield_round_trips_and_is_reused_at_multiple_depths(
     np.testing.assert_array_equal(actual, flatfields)
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("channels", [1, 2])
+def test_mirror_fields_follow_raw_planes_and_channels(
+    tmp_path, acquisition_factory, channels
+):
+    """Correct two ROIs with distinct plane responses before reversing and trimming."""
+    from opm_processing.imageprocessing.opmtools import deskew_coverage
+    from opm_processing.process import process, read_current_flatfield, write_flatfield
+
+    fields = np.arange(1, 8 * channels + 1, dtype=np.float32).reshape(8, channels, 1, 1)
+    fields = np.broadcast_to(fields, (8, channels, 12, 16))
+    levels = np.array([20, 40])[:, None, None, None, None]
+    raw = (100 + 4 * levels * fields.swapaxes(0, 1)).astype(np.uint16)[None]
+    dataset = acquisition_factory(
+        raw,
+        mode="mirror",
+        orientations=(("camera_mirror_orientation", "negative"),),
+        excess_scan_start_positions=1,
+        excess_scan_end_positions=2,
+    )
+    path = tmp_path / "sample_flatfield.ome.tif"
+    write_flatfield(path, fields, dataset.metadata.pixel_size_um)
+    np.testing.assert_array_equal(read_current_flatfield(path, fields.shape), fields)
+    assert read_current_flatfield(path, (1, *fields.shape[1:])) is None
+    process(
+        root_path=dataset.path,
+        flatfield_correction=True,
+        deconvolve=False,
+        save_float32=True,
+        z_downsample_level=1,
+        max_projection=False,
+        create_fused_max_projection=False,
+    )
+    corrected = open_position_collection(tmp_path / "sample_deskewed.ome.zarr")
+    assert len(corrected.arrays) == 2
+    meta = dataset.metadata
+    gain = 2 * meta.pixel_size_um / meta.scan_axis_step_um
+    coverage = deskew_coverage(
+        (5, 12, 16),
+        corrected.arrays[0].shape[-3:],
+        meta.angle_deg,
+        meta.scan_axis_step_um,
+        meta.pixel_size_um,
+    )
+    assert np.any(coverage)
+    for position, array in enumerate(corrected.arrays):
+        data = array.read().result()
+        expected = levels[position].item() * gain * coverage[..., None]
+        np.testing.assert_allclose(
+            data, np.broadcast_to(expected, data.shape), rtol=1e-6
+        )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "software,depths",

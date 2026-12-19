@@ -148,6 +148,18 @@ def test_illumination_signal_check_stops_after_32_nonempty_candidates():
     )
     assert decisions[0, unchecked_position, 0] == 1
 
+    mirror_decisions = process_module.build_illumination_signal_decisions(
+        ts.array(raw),
+        np.zeros(40, dtype=np.int64),
+        100,
+        1,
+        20,
+        0.01,
+        detector_gain_x=None,
+        per_mirror_position=True,
+    )
+    np.testing.assert_array_equal(mirror_decisions, np.ones(raw.shape[:3], np.int8))
+
 
 @pytest.mark.unit
 def test_disabled_empty_check_does_not_prescan_tiles():

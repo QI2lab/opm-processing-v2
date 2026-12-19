@@ -73,10 +73,11 @@ ROIs in place, run
 uv run export-rois "/path/to/processed" --registration-channel 1 --deconvolve --tiff --fit-flatfield-without-fixed-gain --overwrite
 ```
 
-This runs BaSiC once per channel on the CUDA device selected by
-`--decon-gpu-id` (default 0). It samples full camera frames from the first
-timepoint across all acquisition depths before any ROI processing. The
-estimator samples up to 32 positions per depth and 10 planes per position.
+This runs BaSiC on the CUDA device selected by `--decon-gpu-id` (default 0)
+using full camera frames from the first timepoint before any ROI processing.
+For multi-ROI mirror sweeps it fits each mirror position and channel across
+all acquisition ROIs. Other acquisitions use one fit per channel with up to
+32 positions per depth and 10 planes per position.
 It fits the combined response with the automatic camera gain disabled.
 The resulting `<stem>_flatfield_no_fixed_gain.ome.tif` in the export directory
 is cropped for each raw tile. This mode ignores existing flatfields and
@@ -84,9 +85,10 @@ leaves the acquisition's shared TIFF untouched.
 
 When a full-acquisition BaSiC field already includes the camera response, use
 `--flatfield-without-fixed-gain PATH` to apply that TIFF directly. It must have
-the current estimator tag without a gain hash and one positive, finite field
-per channel at the full detector dimensions. The exporter crops this field
-to each ROI and disables the automatic stage-camera gain for this run. It
+the current estimator tag without a gain hash and positive, finite fields
+in the [acquisition's flatfield layout](processing.md#choose-corrections-and-output).
+The exporter crops each field to the ROI and disables the automatic
+stage-camera gain for this run. It
 rejects an explicitly recorded detector gain and leaves the shared TIFF and
 raw metadata unchanged. Both options enable correction automatically.
 Deconvolution is disabled unless `--deconvolve` is supplied.

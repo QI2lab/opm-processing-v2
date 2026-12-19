@@ -42,6 +42,7 @@ from opm_processing.dataio.roi import (
 )
 from opm_processing.process import (
     call_estimate_illuminations,
+    flatfield_shape,
     read_current_flatfield,
     write_flatfield,
 )
@@ -558,7 +559,7 @@ def export_rois(
             acquisition, deconvolution={**calibration, "detector_gain_x": None}
         )
     if flatfield_without_fixed_gain is not None:
-        expected_shape = (1, len(acquisition.channels), *acquisition.shape[-2:])
+        expected_shape = flatfield_shape(acquisition)
         if read_current_flatfield(flatfield_without_fixed_gain, expected_shape) is None:
             raise ValueError(
                 "Expected a current BaSiC flatfield fitted without detector gain "
@@ -710,6 +711,7 @@ def export_rois(
             detector_gain_x=None,
             signal_mask=None,
             gpu_id=decon_gpu_id,
+            per_mirror_position=flatfield_shape(acquisition)[0] > 1,
         )
         flatfield_without_fixed_gain = (
             destination / f"{stem}_flatfield_no_fixed_gain.ome.tif"
@@ -717,6 +719,7 @@ def export_rois(
         write_flatfield(
             flatfield_without_fixed_gain, flatfields, acquisition.pixel_size_um
         )
+        del flatfields
 
     from opm_processing.dataio.ao_results import read_ao_layers
     from opm_processing.export_roi_ao import export_roi_ao

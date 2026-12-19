@@ -111,8 +111,9 @@ def estimate_illuminations(
     *,
     detector_gain_x: np.ndarray | None = None,
     signal_mask: np.ndarray | None = None,
+    per_mirror_position: bool = False,
 ) -> np.ndarray:
-    """Fit shared per-channel illumination using samples from every stage depth.
+    """Fit per-channel illumination, optionally at each raw mirror position.
 
     Parameters
     ----------
@@ -130,13 +131,14 @@ def estimate_illuminations(
     signal_mask : numpy.ndarray or None
         TPC decisions: 1 selects a tile, zero excludes it and -1 is
         unchecked and excluded. Boolean masks are also accepted.
+    per_mirror_position : bool
+        Fit each scan plane using that plane from every eligible acquisition ROI.
 
     Returns
     -------
     numpy.ndarray
-        Dimensionless fields in CYX order without stage positions, or 1CYX order
-        when stage positions are supplied. One BaSiC fit per channel uses all
-        selected depths and is applied at every depth.
+        Mirror fields in raw ZCYX order. Shared fields have shape 1CYX with
+        stage positions or CYX without them.
 
     Raises
     ------
@@ -170,19 +172,11 @@ def estimate_illuminations(
         tuple(int(value) for value in np.flatnonzero(depth_indices == level))
         for level in range(int(depth_indices.max()) + 1)
     )
-    # Retain one shared camera correction per channel, irrespective of depth.
-    flatfields = np.zeros(
-        (
-            1,
-            datastore.shape[2],
-            datastore.shape[-2],
-            datastore.shape[-1],
-        ),
-        dtype=np.float32,
-    )
     camera_shape = (datastore.shape[-2], datastore.shape[-1])
     working_shape = tuple(max(1, int(size) // 2) for size in camera_shape)
     n_channels = int(datastore.shape[2])
+    n_fields = int(datastore.shape[-3]) if per_mirror_position else 1
+    flatfields = np.zeros((n_fields, n_channels, *camera_shape), dtype=np.float32)
     if signal_mask is not None:
         signal_mask = np.asarray(signal_mask)
         if (
@@ -195,12 +189,12 @@ def estimate_illuminations(
         signal_mask = signal_mask > 0
 
     with tqdm(
-        total=n_channels,
+        total=n_fields * n_channels,
         desc="illumination fitting",
-        unit="channel",
+        unit="field",
         leave=False,
     ) as progress:
-        for chan_idx in range(n_channels):
+        for scan_idx, chan_idx in np.ndindex(n_fields, n_channels):
             progress.set_postfix(channel=chan_idx)
             sample_indices = []
             for positions in position_groups:
@@ -213,11 +207,18 @@ def estimate_illuminations(
                         if signal_mask[0, position, chan_idx]
                     )
                 )
-                sample_indices.extend(
-                    _flatfield_sample_indices(eligible_positions, datastore.shape[-3])
-                )
+                if per_mirror_position:
+                    sample_indices.extend(
+                        (position, [scan_idx]) for position in eligible_positions
+                    )
+                else:
+                    sample_indices.extend(
+                        _flatfield_sample_indices(
+                            eligible_positions, datastore.shape[-3]
+                        )
+                    )
             if not sample_indices:
-                flatfields[0, chan_idx] = 1.0
+                flatfields[scan_idx, chan_idx] = 1.0
                 progress.update()
                 continue
             # A lone tile must retain its scan frames as independent observations.
@@ -244,14 +245,16 @@ def estimate_illuminations(
                         "Illumination samples must contain finite calibrated intensities"
                     )
                 resized = _resize_image_stack(temp_images, working_shape)
-                if single_tile:
+                if per_mirror_position:
+                    fit_images[image_index] = resized[0]
+                elif single_tile:
                     fit_images[:] = resized
                 else:
                     fit_images[image_index] = np.median(resized, axis=0)
 
             fit_images = fit_images[np.any(fit_images > 0, axis=(1, 2))]
             if not len(fit_images):
-                flatfields[0, chan_idx] = 1.0
+                flatfields[scan_idx, chan_idx] = 1.0
                 progress.update()
                 continue
             if len(fit_images) < 2:
@@ -270,7 +273,7 @@ def estimate_illuminations(
                 np.isfinite(fitted) & (fitted > 0)
             ):
                 raise ValueError("BaSiC returned an invalid illumination field")
-            flatfields[0, chan_idx] = _resize_image_stack(
+            flatfields[scan_idx, chan_idx] = _resize_image_stack(
                 fitted[np.newaxis, :, :], camera_shape
             )[0]
             del basic, fitted, fit_images
@@ -282,4 +285,8 @@ def estimate_illuminations(
         raise ValueError(
             "Illumination could not be estimated over the complete detector"
         )
-    return flatfields[0] if stage_positions_zxy is None else flatfields
+    return (
+        flatfields
+        if per_mirror_position or stage_positions_zxy is not None
+        else flatfields[0]
+    )

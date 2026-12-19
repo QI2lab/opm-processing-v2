@@ -11,6 +11,30 @@ from scipy import ndimage
 from scipy.special import kl_div
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("use_kl,factor", [(True, 1), (False, 1), (True, 2)])
+def test_mirror_response_tracks_haloed_chunks(cupy_gpu, use_kl, factor):
+    """Varying sensitivity must recover uniform fluorescence across chunk boundaries."""
+    from opm_processing.imageprocessing.rlgc import rlgc
+
+    response = np.broadcast_to(
+        np.arange(1, 18, dtype=np.float32)[:, None, None], (17, 8, 9)
+    )
+    result = rlgc(
+        100 * response,
+        np.ones((1, 1, 1), np.float32),
+        detector_response=response,
+        crop_scan=4,
+        use_kl=use_kl,
+        scan_upsample_factor=factor,
+        boundary="reflect" if factor == 1 else "zero",
+        max_iterations=2,
+        verbose=0,
+    )
+    assert result[::factor].shape == response.shape
+    np.testing.assert_allclose(result[::factor], 100, rtol=1e-5)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "mosaic_acquisition",

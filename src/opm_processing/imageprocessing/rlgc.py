@@ -618,12 +618,12 @@ def _calibrated_observations(image: np.ndarray) -> np.ndarray:
 def _detector_response(
     response: np.ndarray | None, image_shape: tuple[int, ...]
 ) -> np.ndarray | None:
-    """Validate a positive detector-YX response, retaining compact storage.
+    """Validate a positive detector response, retaining compact storage.
 
     Parameters
     ----------
     response : array-like or None
-        Positive detector-YX response; None selects uniform sensitivity.
+        Positive YX or acquired scan-YX response. None selects uniform sensitivity.
     image_shape : tuple of int
         Acquired image dimensions ending in YX.
 
@@ -637,7 +637,7 @@ def _detector_response(
     field = np.asarray(response, dtype=np.float32)
     if field.ndim == 3 and field.shape[0] == 1:
         field = field[0]
-    field = np.broadcast_to(field, image_shape[-2:])
+    field = np.broadcast_to(field, image_shape if field.ndim == 3 else image_shape[-2:])
     if not np.isfinite(field).all() or np.any(field <= 0):
         raise ValueError("Detector response must be finite and strictly positive")
     return None if np.all(field == 1) else field
@@ -1042,6 +1042,7 @@ def _rlgc_once(
     _checkpoint: _RlgcCheckpoint | None = None,
     _finalize: bool = False,
     _optical_state: dict | None = None,
+    _acquired_scan: slice = slice(None),
 ) -> np.ndarray:
     """Deconvolve calibrated data with the paper's RL and consensus equations.
 
@@ -1070,7 +1071,7 @@ def _rlgc_once(
     rng_seed : int or None
         Seed for the reference random halves, shared across all FFT tiles.
     detector_response : numpy.ndarray or None
-        Positive YX sensitivity in the measurement operator, not input division.
+        Positive YX or acquired scan-YX sensitivity in the measurement operator.
     use_kl : bool
         Enable the notebook's both-halves KL stopping and rollback on the
         acquired camera prediction.
@@ -1092,6 +1093,8 @@ def _rlgc_once(
         Return owned output instead of parking another continuation.
     _optical_state : dict or None
         Convolution and sensitivity reused for one chunk geometry within a channel.
+    _acquired_scan : slice
+        Raw planes of the detector response used by this chunk, including halos.
     gpu_id, safe_mode, pad_yx, normalize_psf, release_memory, logger, log_prefix
         Device, compatibility, padding, normalization and execution diagnostics.
         safe_mode is retained for compatibility; KL always requires both halves.
@@ -1154,6 +1157,11 @@ def _rlgc_once(
     if storage not in ("gpu", "host"):
         raise ValueError("storage must be gpu or host")
     xp = cp if storage == "gpu" else np
+    if np.ndim(detector_response) == 3 and detector_response.shape[0] > 1:
+        detector_response = detector_response[_acquired_scan]
+        # Equal-sized chunks can have different mirror fields and sensitivities.
+        if _optical_state is not None:
+            _optical_state.pop("sensitivity", None)
     response = _detector_response(detector_response, image.shape)
     image = _calibrated_observations(image)
     factor = int(scan_upsample_factor)
@@ -1210,18 +1218,21 @@ def _rlgc_once(
                     storage,
                     math.prod(padded_shape) * np.dtype(np.float32).itemsize / 1024**3,
                 )
-            field = None if response is None else xp.asarray(response)
             reflected = boundary == "reflect"
             if reflected:
                 observed = xp.asarray(np.pad(image, pads, mode="symmetric"))
                 if response is not None:
-                    field = xp.asarray(np.pad(response, pads[-2:], mode="symmetric"))
+                    response = np.pad(
+                        response, pads[-response.ndim :], mode="symmetric"
+                    )
                 shape = padded_shape
                 region = core
             else:
                 observed = xp.asarray(image)
                 shape = fine_shape
                 region = np.s_[:, :, :]
+            field = None if response is None else xp.asarray(response)
+            del response
 
             unsupported_scan = None
             if not reflected and factor > 1:
@@ -1628,6 +1639,7 @@ def _chunked_rlgc_once(
         reconstructed = _rlgc_once(
             work[source_start:source_stop],
             psf,
+            _acquired_scan=slice(source_start, source_stop),
             rng_seed=None if rng_seed is None else rng_seed + tile_index,
             logger=logger,
             log_prefix=prefix,
@@ -1757,6 +1769,7 @@ def _shared_kl_chunks(
         _rlgc_once(
             crop,
             psf,
+            _acquired_scan=slice(start, stop),
             rng_seed=None if rng_seed is None else rng_seed + tile,
             logger=logger,
             log_prefix=prefix,
@@ -1809,6 +1822,7 @@ def _shared_kl_chunks(
                 result = _rlgc_once(
                     work[start:stop],
                     psf,
+                    _acquired_scan=slice(start, stop),
                     rng_seed=None if rng_seed is None else rng_seed + tile,
                     logger=logger,
                     log_prefix=prefix,
@@ -1912,8 +1926,8 @@ def rlgc(
         Number of retained scan planes removed after each allocation failure.
         If None, reduce the current crop by one quarter.
     detector_response : numpy.ndarray or None
-        Positive detector-YX illumination and gain response retained for every
-        scan chunk. Supply camera-calibrated counts without dividing by it.
+        Positive YX or acquired scan-YX illumination and gain response.
+        Supply camera-calibrated counts without dividing by it.
 
     read_noise : float, default=0
         RMS read noise in the same calibrated units as image. Zero selects
@@ -1957,6 +1971,11 @@ def rlgc(
         image_scan = image_arr.shape[0]
     else:
         raise ValueError(f"Expected a 2D or 3D image, got shape {image_arr.shape}")
+    if np.ndim(detector_response) == 3 and detector_response.shape[0] not in (
+        1,
+        image_scan,
+    ):
+        raise ValueError("Detector response must match the acquired scan count")
     if crop_scan is not None and (
         isinstance(crop_scan, bool)
         or not isinstance(crop_scan, (int, np.integer))

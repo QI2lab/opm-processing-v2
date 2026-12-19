@@ -105,7 +105,7 @@ Here `acquisition` is returned by `inspect_acquisition`; `calibrated_data` and
 | `image` | Nonnegative calibrated floating-point YX or scan-YX data, after subtracting the recorded camera offset and multiplying by its recorded conversion. Exclude T, position and C axes; process each volume separately. |
 | `psf` | Nonnegative finite YX or scan-YX kernel, centered and sampled on the reconstruction grid. Normalized to unit sum by default. A planar image uses the central plane of a 3D kernel. |
 | `read_noise` | RMS in the same units as `image`; default `0` selects no read noise. |
-| `detector_response` | Optional positive YX illumination/sensitivity response, broadcast over scan planes. Pass the image before dividing by this response; default `None`. |
+| `detector_response` | Optional positive YX response shared across planes or a scan-YX response in acquired plane order. Pass the image before dividing by this response. Defaults to `None`. |
 | `gpu_id` | CUDA device index; default `0`. |
 | `crop_scan` | Retained scan-chunk length in reconstruction planes; default `None` attempts the full scan and reduces it only after an actual allocation failure. Successful sizes are reused across a tile's channels. KL-enabled tiling parks chunks in RAM and continues them to one shared iteration budget. |
 | `fallback_step_scan` | Tile reduction after allocation failure; default reduces the length by one quarter. Failed attempts release their state and retry until a size succeeds or the minimum is exhausted. Once finalized chunks have been delivered to the output consumer, failures are reported without replaying writes. |

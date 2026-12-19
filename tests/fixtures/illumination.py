@@ -421,4 +421,5 @@ def constant_illumination_acquisition(
         camera_conversion=scene.microscope.camera.electrons_per_adu,
         camera_read_noise_e=scene.microscope.camera.read_noise_e,
     )
-    return SimpleNamespace(dataset=dataset, fields=fields[None], scene=scene)
+    fields = np.broadcast_to(fields, (scene.pixels.shape[3], *fields.shape))
+    return SimpleNamespace(dataset=dataset, fields=fields, scene=scene)
