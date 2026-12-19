@@ -4,13 +4,35 @@ import numpy as np
 import pytest
 
 from opm_processing.imageprocessing.opmpsf import (
+    camera_grid_center,
     create_psf_silicone_100x,
     generate_proj_psf,
     generate_skewed_psf,
+    get_skewed_coords,
     get_skewed_roi_size,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("step_um", (0.4, 1.2))
+def test_camera_grid_center_matches_oblique_landmarks(microscope_parameters, step_um):
+    """Anchor the emitter coordinates used by ROI tests to physical sensor corners."""
+    pitch = microscope_parameters.pixel_size_um
+    shape = (4, 3, 5)
+    # Two row intervals at 30 degrees span one pitch in Z and sqrt(3) pitches in Y.
+    far_xyz = (4 * pitch, 3 * step_um + np.sqrt(3) * pitch, pitch)
+    axes = get_skewed_coords(shape, pitch, step_um, np.pi / 6)
+    # The longest mean combines 12 scan-row coordinates and their projections.
+    roundoff = 16 * np.finfo(np.float64).eps
+    np.testing.assert_array_equal([axis.flat[0] for axis in axes], 0)
+    np.testing.assert_allclose(
+        [axis.flat[-1] for axis in axes], far_xyz, rtol=roundoff, atol=0
+    )
+    center_zyx = camera_grid_center(shape, pitch, step_um, 30)
+    np.testing.assert_allclose(
+        center_zyx, np.array(far_xyz[::-1]) / 2, rtol=roundoff, atol=0
+    )
 
 
 def test_oblique_psf_refinement_against_independent_acquisition(
