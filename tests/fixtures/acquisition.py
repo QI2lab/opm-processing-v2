@@ -298,8 +298,9 @@ def opm_v2_acquisition_factory(tmp_path):
     callable
         Write TPCZYX camera pixels with explicitly supplied acquisition settings.
     """
-    from opm_v2.handlers.opm_data_handler import OpmDataHandler
-    from useq import MDAEvent, MDASequence
+    from useq import MDAEvent
+
+    from tests.simulation.saving import save_acquisition
 
     def create(
         raw_data,
@@ -390,30 +391,19 @@ def opm_v2_acquisition_factory(tmp_path):
                         ]
                     }
                 )
-        writer = OpmDataHandler(
-            path=metadata.path,
+        frames = (
+            raw_data[tuple(event.index[axis] for axis in "tpcz")] for event in events
+        )
+        save_acquisition(
+            metadata.path,
+            frames,
+            events=events,
             index_sizes=sizes,
             acquisition_order=order,
-            events=events,
+            pixel_size_um=metadata.pixel_size_um,
             acquisition_metadata={"acq_config": {"opm_mode": mode}},
             live_manifest=live_manifest,
         )
-        sequence = MDASequence()
-        writer.sequenceStarted(
-            sequence, {"image_infos": [{"pixel_size_um": metadata.pixel_size_um}]}
-        )
-        try:
-            for event in events:
-                index = tuple(event.index[axis] for axis in "tpcz")
-                writer.frameReady(
-                    raw_data[index],
-                    event,
-                    {} if event.exposure is None else {"exposure_ms": event.exposure},
-                )
-            writer.sequenceFinished(sequence)
-        finally:
-            writer.close()
-        assert writer.is_finalized
         from opm_processing.dataio.acquisition import (
             inspect_acquisition,
             open_acquisition_datastore,

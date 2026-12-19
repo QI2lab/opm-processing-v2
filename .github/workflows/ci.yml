@@ -61,6 +61,7 @@ jobs:
           tests/cpu/test_camera.py
           tests/cpu/test_camera_likelihood.py
           tests/cpu/test_camera_simulation.py
+          tests/cpu/test_saving.py
           tests/cpu/test_cli_helpers.py
           tests/cpu/test_acquisition_deconvolution.py
           tests/cpu/test_coordinate_origins.py

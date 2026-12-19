@@ -11,8 +11,12 @@ import pytest
 
 from tests.simulation.camera import Camera
 
-CHANNELS_NM = (405, 488, 561, 637, 730)
+GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
+CHANNELS_NM = (488, 637)
+PROFILES = ("uniform", "edge-taper", "edge-taper-dip")
 SCAN_STEPS_UM = (0.4, 0.8, 1.2)
+EXPOSURES_MS = (0.5, 10.0)
+SCAN_MODES = ("mirror", "stage")
 
 
 @dataclass(frozen=True)
@@ -55,15 +59,18 @@ def simulation_parameters():
     )
 
 
-@pytest.fixture(
-    scope="session",
-    params=["points", "sphere", "spheres", "siemens-star", "line-pairs"],
-)
-def optical_scene(request, simulation_parameters):
+@pytest.fixture(scope="session", params=GEOMETRIES)
+def scene_name(request):
+    """Select the target independently of rendering or saving it."""
+    return request.param
+
+
+@pytest.fixture(scope="session")
+def optical_scene(scene_name, simulation_parameters):
     """Share one full-size, read-only Cartesian specimen across optical settings."""
     from tests.simulation.lab_scene import make_lab_scene
 
-    scene = make_lab_scene(request.param, simulation_parameters)
+    scene = make_lab_scene(scene_name, simulation_parameters)
     scene.density.setflags(write=False)
     return scene
 
@@ -73,17 +80,35 @@ def optical_scene(request, simulation_parameters):
     params=[
         pytest.param((step, profile, nm), id=f"{step}-{profile}-{nm}")
         for step in SCAN_STEPS_UM
-        for profile in ("uniform", "edge-taper", "edge-taper-dip")
+        for profile in PROFILES
         for nm in CHANNELS_NM
     ],
 )
-def optical_plane(request, optical_scene, simulation_parameters):
+def optical_settings(request):
+    """Use one wavelength for both excitation and emission in each scan."""
+    return request.param
+
+
+@pytest.fixture(scope="module", params=EXPOSURES_MS)
+def exposure_ms(request):
+    """Select the camera integration time."""
+    return request.param
+
+
+@pytest.fixture(params=SCAN_MODES)
+def scan_mode(request):
+    """Select the acquisition mode recorded by opm-v2."""
+    return request.param
+
+
+@pytest.fixture(scope="package")
+def optical_plane(optical_settings, optical_scene, simulation_parameters):
     """Share one full-field rate image across optical and camera tests."""
     from scipy.fft import set_workers
 
     from tests.simulation.optics import optical_scan
 
-    step, profile, nm = request.param
+    step, profile, nm = optical_settings
     with set_workers(4):
         plane = next(
             optical_scan(

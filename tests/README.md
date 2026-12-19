@@ -11,7 +11,7 @@
 | Optical setting | Values |
 | --- | --- |
 | Grid and field | 50 nm pitch, 1900 × 256 sensor at 115 nm per pixel |
-| Excitation and emission | 405, 488, 561, 637 and 730 nm |
+| Excitation and emission | 488 and 637 nm, acquired separately |
 | Moving Gaussian sheet | 30°, NA 0.3 |
 | Detection | Vectorial PSF, NA 1.35 |
 | Immersion and sample index | 1.4 |
@@ -25,9 +25,10 @@
 | Exposure | 0.5 and 10 ms |
 | Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
+| Saved acquisitions | Mirror and stage, opm-v2 OME-Zarr |
 
 ## Run tests
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py -q
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py -q
 ```

@@ -21,7 +21,7 @@ The existing GPU environment does not need to be synchronized to run tests.
 [Targets and optical settings](https://github.com/qi2lab/opm-processing-v2/blob/main/tests/README.md)
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py -q
+uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py -q
 ```
 
 ## Test ownership
@@ -31,6 +31,7 @@ uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_opt
 | Cartesian fluorescent targets and ROI layout | CPU `test_lab_scene.py` |
 | Light sheet, detection PSFs and fine-grid photon images | CPU `test_optics.py` |
 | Camera binning, exposure and digitization | CPU `test_camera_simulation.py` |
+| opm-v2 frame streaming and metadata | CPU `test_saving.py` |
 | Consensus, stopping criteria and KL divergence | GPU `test_rlgc_physics.py` and `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Calibrated reconstruction inputs | GPU `test_rlgc_detector_response.py` |
