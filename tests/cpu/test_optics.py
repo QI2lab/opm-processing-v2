@@ -1,16 +1,14 @@
-"""Fine-grid illumination, oblique detection and photon statistics."""
+"""Fine-grid illumination, oblique detection and complete optical scans."""
 
 import numpy as np
 import pytest
 
-from tests.fixtures.optics import CHANNELS_NM, SCAN_STEPS_UM
-from tests.simulation.lab_scene import make_lab_scene
+from tests.fixtures.optics import CHANNELS_NM
 from tests.simulation.optics import (
     detection_psf,
     illumination_profile,
     light_sheet,
     oblique_psf,
-    optical_scan,
 )
 
 pytestmark = pytest.mark.unit
@@ -61,37 +59,36 @@ def test_lateral_illumination(simulation_parameters):
     np.testing.assert_allclose((dip / taper)[1:4], [0.75, 0.5, 0.75])
 
 
-def test_optical_plane(optical_plane):
-    """Verify the full fine field one step off center and a standalone Poisson draw."""
-    step, plane = optical_plane
-    assert plane.scan_um == step
-    assert plane.photons_per_ms.shape == (589, 4370)
-    photons = plane.sample_photons(np.random.default_rng(51))
-    assert photons.any()
-    np.testing.assert_array_equal(
-        photons, np.random.default_rng(51).poisson(plane.photons_per_ms)
+def test_optical_volume(optical_volume, optical_settings, scene_roi, lab_scene_factory):
+    """Cover the full specimen and verify the fine-grid rates in every plane."""
+    step, _, _ = optical_settings
+    scans = np.asarray([plane.scan_um for plane in optical_volume])
+    np.testing.assert_allclose(np.diff(scans), step)
+    assert scans[len(scans) // 2 + 1] == step
+    assert scans[0] == -scans[-1]
+    name, _ = scene_roi
+    scene = lab_scene_factory(name)
+    assert (
+        scans[-1]
+        >= scene.axes_zyx_um[1][-1] + optical_volume[0].row_um[-1] * np.sqrt(3) / 2
     )
+    for plane in optical_volume:
+        rate = plane.photons_per_ms
+        assert rate.shape == (589, 4370)
+        assert np.isfinite(rate).all() and rate.min() >= 0
+    assert any(plane.photons_per_ms.any() for plane in optical_volume)
+    if name == "points":
+        _check_point_spread(scene, optical_volume, scans, step)
 
 
-@pytest.mark.parametrize("step", SCAN_STEPS_UM)
-def test_scan_of_distributed_points(simulation_parameters, step):
+def _check_point_spread(scene, planes, scans, step):
     """Locate the emitter nearest the central sheet and measure lateral spread."""
-    scene = make_lab_scene("points", simulation_parameters)
     _, y, z = scene.centers_xyz_um.T
     crossings = y - np.sqrt(3) * z
     nearest = np.argmin(abs(crossings))
     point = scene.centers_xyz_um[nearest]
-    scans, peaks = [], []
-    for plane in optical_scan(
-        scene,
-        simulation_parameters,
-        excitation_nm=488,
-        emission_nm=488,
-        profile="edge-taper-dip",
-        scan_step_um=step,
-        source_rate_per_ms=simulation_parameters["optics"]["source_rate_per_ms"],
-    ):
-        scans.append(plane.scan_um)
+    peaks = []
+    for plane in planes:
         # Isolate the point within the lateral PSF support.
         columns = abs(plane.x_um - point[0]) <= 1.2
         patch = plane.photons_per_ms[:, columns]
@@ -103,6 +100,5 @@ def test_scan_of_distributed_points(simulation_parameters, step):
             np.testing.assert_allclose(xyz, point, atol=0.05 / 2, rtol=0)
             # A point occupies at most two adjacent columns before optical blur.
             assert 0 < patch[i, j + 3] < patch[i, j]
-    np.testing.assert_allclose(np.diff(scans), step)
     assert scans[0] < crossings.min() and scans[-1] > crossings.max()
     assert scans[np.argmax(peaks)] == pytest.approx(crossings[nearest], abs=step / 2)

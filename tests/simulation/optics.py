@@ -23,10 +23,6 @@ class OpticalPlane:
     x_um: np.ndarray
     photons_per_ms: np.ndarray
 
-    def sample_photons(self, rng: np.random.Generator) -> np.ndarray:
-        """Draw a standalone fine-grid Poisson image for one rate unit."""
-        return rng.poisson(self.photons_per_ms)
-
 
 def detection_psf(config, emission_nm):
     """Evaluate the Cartesian detection PSF with unit focal-plane integral."""
@@ -111,7 +107,7 @@ def _source_blocks(scene, roi_zx, psf_axes, config, profile):
     """Keep only fluorescent regions that can contribute to this ROI.
 
     Split at dark X columns before convolution. Full PSF tails from neighboring
-    regions add on the same plane before the Poisson draw.
+    regions add on the same plane before camera sampling.
     """
     z, y, x = scene.axes_zyx_um
     z = z - scene.roi_z_um[roi_zx[0]]
@@ -132,6 +128,23 @@ def _source_blocks(scene, roi_zx, psf_axes, config, profile):
         yield axes, block[zi, yi] * lateral
 
 
+def scan_axes(scene: LabScene, config, scan_step_um):
+    """Return the full scan, tilted row and X coordinates in micrometers."""
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    rows, columns = (
+        round(size * p["pixel_size_um"] / pitch) for size in config["camera_shape_yx"]
+    )
+    _, row_um, x_um = centered_sensor_axes((1, rows, columns), (pitch,) * 3)
+    psf_y = centered_axis(p["psf_half_extent_zyx_um"][1], pitch)
+    half_scan = (
+        scene.axes_zyx_um[1][-1]
+        + psf_y[-1]
+        + row_um[-1] * np.cos(np.deg2rad(p["angle_deg"]))
+    )
+    return centered_axis(half_scan, scan_step_um), row_um, x_um
+
+
 def optical_scan(
     scene: LabScene,
     config,
@@ -142,40 +155,23 @@ def optical_scan(
     scan_step_um,
     source_rate_per_ms,
     roi_zx=(0, 0),
-    scan_indices=None,
+    reverse=False,
 ):
-    """Yield fine optical planes at successive scan positions in micrometers.
+    """Yield fine-grid photon rates for the full scan of one ROI.
 
     The source rate is detectable photons per millisecond per unit of scene
     mass at peak excitation. The sheet moves before each convolution.
-    Sample at (x, s + r cos θ, r sin θ). Signed scan indices select planes
-    relative to the center. By default scan the full specimen.
+    Sample at (x, s + r cos θ, r sin θ). Reverse changes only traversal order.
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     theta = np.deg2rad(p["angle_deg"])
     psf_axes, psf = detection_psf(config, emission_nm)
-    _, rows, columns = centered_sensor_axes(
-        (
-            1,
-            *(
-                round(size * p["pixel_size_um"] / pitch)
-                for size in config["camera_shape_yx"]
-            ),
-        ),
-        (pitch,) * 3,
-    )
+    scans, rows, columns = scan_axes(scene, config, scan_step_um)
     blocks = list(_source_blocks(scene, roi_zx, psf_axes, config, profile))
     row_z = rows * np.sin(theta)
     row_y = rows * np.cos(theta)
-    if scan_indices is None:
-        half_scan = (
-            scene.axes_zyx_um[1][-1] + psf_axes[1][-1] + rows[-1] * np.cos(theta)
-        )
-        scans = centered_axis(half_scan, scan_step_um)
-    else:
-        scans = np.asarray(scan_indices) * scan_step_um
-    for s in scans:
+    for s in scans[::-1] if reverse else scans:
         mean = np.zeros((len(rows), len(columns)), dtype=np.float32)
         for (z, y, x), density in blocks:
             # Only rows inside the convolution support can receive light.

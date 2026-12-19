@@ -12,6 +12,7 @@ pytest_plugins = (
     "tests.fixtures.roi",
     "tests.fixtures.live",
     "tests.fixtures.optics",
+    "tests.fixtures.simulation",
     "tests.fixtures.fusion",
     "tests.fixtures.storage",
     "tests.fixtures.export",
