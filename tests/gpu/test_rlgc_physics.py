@@ -416,13 +416,13 @@ def test_sparse_rl_matches_independent_cpu_updates(
     np.testing.assert_allclose(actual, expected, rtol=2e-4, atol=2e-4)
 
 
-@pytest.mark.parametrize("factor", [1, 3], ids=["native", "sparse3"])
+@pytest.mark.parametrize("factor", [1, 2, 3], ids=["native", "sparse2", "sparse3"])
 def test_physical_specimens_reconstruct_independent_camera_data(
     cupy_gpu,
     physical_camera_sample,
     factor,
 ):
-    """Reconstruct every historical specimen/dose/profile using its proper camera model."""
+    """Compare reconstruction and held-out data at each acquired scan step."""
     from opm_processing.imageprocessing.rlgc import rlgc
     from tests.simulation.camera_likelihood import camera_log_likelihood
     from tests.simulation.forward_model import camera_psf

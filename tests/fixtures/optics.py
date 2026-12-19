@@ -20,6 +20,9 @@ from tests.simulation.forward_model import (
 from tests.simulation.objects import deposit_point
 from tests.simulation.scenes import OpticalScene, freeze_metadata
 
+CHANNELS_NM = (405, 488, 561, 637, 730)
+ILLUMINATION_PROFILES = ("uniform", "edge-taper")
+
 
 @dataclass(frozen=True)
 class CameraObservation:
@@ -53,7 +56,7 @@ def simulation_parameters():
 
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
-    """Provide the camera calibration declared in the shared configuration."""
+    """Use the ORCA-Fusion BT Fast scan RMS and recorded offset and conversion."""
     from tests.simulation.camera import Camera
 
     return Camera(**simulation_parameters["microscope"]["camera"])
@@ -74,9 +77,29 @@ def independent_photon_scene_factory(microscope_parameters, simulation_parameter
 
     @lru_cache(maxsize=2)
     def build(
-        kind="points", *, large=False, integration_scan_planes=None, spacing=None
+        kind="points",
+        *,
+        large=False,
+        integration_scan_planes=None,
+        spacing=None,
+        wavelength_um=None,
     ):
         """Reuse physical scenes on the shared calibrated fine grid."""
+        microscope = microscope_parameters
+        if wavelength_um is not None:
+            microscope = replace(microscope, wavelength_um=wavelength_um)
+        if spacing is not None:
+            microscope = replace(microscope, fine_spacing_um=spacing)
+        if kind == "sensor-sphere":
+            # Leave room for the axial PSF at both poles on a 256-row sensor.
+            sphere = simulation_parameters["specimens"]["sphere"]
+            return prepare_scene(
+                "sphere",
+                microscope,
+                parameters=dict(
+                    sphere, features=dict(sphere["features"], diameter_um=8.0)
+                ),
+            )
         specimen = simulation_parameters["specimens"][kind]
         if large and kind == "line-pairs":
             z, _, x = specimen["half_extent_zyx_um"]
@@ -112,21 +135,13 @@ def independent_photon_scene_factory(microscope_parameters, simulation_parameter
                 ),
                 "features": dict(features, length_um=length),
             }
-        return prepare_scene(
-            kind,
-            microscope_parameters
-            if spacing is None
-            else replace(microscope_parameters, fine_spacing_um=spacing),
-            parameters=specimen,
-        )
+        return prepare_scene(kind, microscope, parameters=specimen)
 
     return build
 
 
 @pytest.fixture(scope="session")
-def optical_camera_data(
-    microscope_parameters, simulation_parameters, independent_photon_scene_factory
-):
+def optical_camera_data(simulation_parameters, independent_photon_scene_factory):
     """Share immutable optical means independently of detector realizations."""
 
     @lru_cache(maxsize=8)
@@ -137,6 +152,7 @@ def optical_camera_data(
         large=False,
         integration=False,
         illumination_profile="uniform",
+        wavelength_um=None,
         step=0.4,
         geometry="oblique",
         budget=None,
@@ -146,8 +162,9 @@ def optical_camera_data(
             kind,
             large=large,
             integration_scan_planes=shape[0] if integration else None,
+            wavelength_um=wavelength_um,
         )
-        microscope = replace(microscope_parameters, scan_step_um=step)
+        microscope = replace(scene.microscope, scan_step_um=step)
         expectation = forward_model(
             scene.density,
             Acquisition(
@@ -183,8 +200,9 @@ def simulated_camera(simulation_parameters, optical_camera_data):
         large=False,
         integration=False,
         illumination_profile="uniform",
+        wavelength_um=None,
         step=0.4,
-        conversion=0.25,
+        conversion=None,
         geometry="oblique",
         exposure=1.0,
         seed=42,
@@ -212,6 +230,7 @@ def simulated_camera(simulation_parameters, optical_camera_data):
                 large=large,
                 integration=integration,
                 illumination_profile=illumination_profile,
+                wavelength_um=wavelength_um,
                 step=native_step,
                 conversion=conversion,
                 geometry=geometry,
@@ -232,14 +251,16 @@ def simulated_camera(simulation_parameters, optical_camera_data):
             large=large,
             integration=integration,
             illumination_profile=illumination_profile,
+            wavelength_um=wavelength_um,
             step=step,
             geometry=geometry,
             budget=budget,
         )
-        microscope = replace(
-            microscope,
-            camera=replace(microscope.camera, electrons_per_adu=conversion),
-        )
+        if conversion is not None:
+            microscope = replace(
+                microscope,
+                camera=replace(microscope.camera, electrons_per_adu=conversion),
+            )
         if exposure != 1:
             expectation = freeze_metadata(expectation * exposure)
         if detector_gain_x is not None:
@@ -764,9 +785,21 @@ def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
 @pytest.fixture(
     scope="session",
     params=[
-        pytest.param((kind, profile, budget), id=f"{kind}-{profile}-dose{budget}")
+        pytest.param(
+            (kind, profile, wavelength, 0, exposure_ms),
+            id=f"{kind}-{wavelength}nm-{profile}-{exposure_ms}ms",
+        )
+        for kind in ("points", "sensor-sphere")
+        for wavelength in CHANNELS_NM
+        for profile in ILLUMINATION_PROFILES
+        for exposure_ms in (0.5, 10)
+    ]
+    + [
+        pytest.param(
+            (kind, profile, 637, budget, None), id=f"{kind}-{profile}-dose{budget}"
+        )
         for kind in ("points", "line-pairs", "sphere", "siemens-star")
-        for profile in ("uniform", "edge-taper")
+        for profile in ILLUMINATION_PROFILES
         for budget in range(3)
     ],
 )
@@ -777,19 +810,29 @@ def physical_camera_sample(
     simulated_camera,
     noisy_scene_masks,
 ):
-    """Share the historical four-specimen, illumination and photon-dose matrix."""
+    """Expose the same native optical field at two durations and retain dose controls."""
     from tests.simulation.scenes import acquisition_shape
 
-    kind, profile, budget_index = request.param
-    scene = independent_photon_scene_factory(kind)
-    shape = acquisition_shape(scene, include_psf=True)
+    kind, profile, wavelength_nm, budget_index, exposure_ms = request.param
+    wavelength_um = wavelength_nm / 1000
+    scene = independent_photon_scene_factory(kind, wavelength_um=wavelength_um)
+    scans, _, _ = acquisition_shape(scene, include_psf=True)
+    height, width = simulation_parameters["camera_shape_yx"]
+    # The archived 10-um sphere needs the wider 384-row camera crop.
+    shape = (scans, 384 if kind == "sphere" else height, width)
     budget = tuple(simulation_parameters["photon_budgets"][budget_index])
     seed = simulation_parameters["camera_seed"]
+    # The nominal photon budget is per 10 ms, before shot and read noise.
+    exposure = 1.0 if exposure_ms is None else exposure_ms / 10
+    if exposure_ms is not None:
+        # Independent exposures, with seed + 1 reserved for held-out measurements.
+        seed += 1000 * wavelength_nm + round(10 * exposure_ms)
     observation = simulated_camera(
         shape,
         kind=kind,
         illumination_profile=profile,
-        conversion=scene.microscope.camera.electrons_per_adu,
+        wavelength_um=wavelength_um,
+        exposure=exposure,
         budget=budget,
         seed=seed,
     )
@@ -797,6 +840,9 @@ def physical_camera_sample(
     assert source.any() and dark.any()
     return SimpleNamespace(
         observation=observation,
+        kind=kind,
+        exposure=exposure,
+        exposure_ms=exposure_ms,
         source=source,
         dark=dark,
         profile=profile,

@@ -11,6 +11,7 @@ from opm_processing.imageprocessing.opmpsf import (
     centered_sensor_axes,
     integrate_camera_pixels,
 )
+from tests.fixtures.optics import CHANNELS_NM
 from tests.simulation.forward_model import (
     Acquisition,
     camera_psf,
@@ -22,29 +23,54 @@ from tests.simulation.scenes import acquisition_shape
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("step", (0.4, 0.8, 1.2))
 def test_physical_specimen_camera_statistics_and_sampling(
     physical_camera_sample,
     simulated_camera,
+    step,
 ):
-    """Check complete optical context and physical noise for all archived specimen types."""
+    """Check optical margins, signal, and noise on the actual acquired planes."""
     case = physical_camera_sample
-    observation = case.observation
+    native = case.observation
+    factor = round(step / native.microscope.scan_step_um)
+    observation = simulated_camera(
+        native.raw.shape,
+        kind=case.kind,
+        step=step,
+        illumination_profile=case.profile,
+        wavelength_um=native.microscope.wavelength_um,
+        exposure=case.exposure,
+        budget=case.budget,
+        seed=case.seed,
+    )
     scene, p = observation.ground_truth, observation.microscope
     expectation, raw = observation.expectation, observation.raw
+    np.testing.assert_array_equal(raw, native.raw[::factor])
+    np.testing.assert_array_equal(expectation, native.expectation[::factor])
+    assert (raw.shape[0] - 1) * factor + 1 == native.raw.shape[0]
+    assert p.scan_step_um == step
     assert raw.dtype == np.uint16 and raw.shape == expectation.shape
     assert raw.min() > 0 and raw.max() < 2**p.camera.bit_depth - 1
     assert np.isfinite(expectation).all() and expectation.min() >= 0
     assert not scene.density.flags.writeable
     assert not expectation.flags.writeable and not raw.flags.writeable
     # Every scored source has complete optical context on the actual sensor.
+    source = case.source[::factor]
     kernel, _ = camera_psf(p)
     for axis, (size, support) in enumerate(zip(raw.shape, kernel.shape, strict=True)):
         occupied = np.flatnonzero(
-            case.source.any(axis=tuple(i for i in range(3) if i != axis))
+            source.any(axis=tuple(i for i in range(3) if i != axis))
         )
         assert occupied.min() >= support // 2
         assert occupied.max() < size - support // 2
-    np.testing.assert_array_equal(expectation[case.dark], 0)
+    np.testing.assert_array_equal(expectation[case.dark[::factor]], 0)
+    if case.exposure_ms is not None:
+        assert raw.shape[1:] == (256, 1900)
+        # Select illuminated pixels from the object and optical mean before readout.
+        foreground = source & (expectation >= 0.5 * expectation[source].max())
+        signal = np.median(raw[foreground])
+        low, high = (150, 400) if case.exposure_ms == 0.5 else (1000, 10000)
+        assert low <= signal < high
 
     residual = (
         raw.astype(np.float64) - p.camera.offset_adu
@@ -62,19 +88,6 @@ def test_physical_specimen_camera_statistics_and_sampling(
         + quantization**2
     )
     assert abs(np.mean(residual**2) - variance.mean()) < second_bound
-
-    coarse = simulated_camera(
-        raw.shape,
-        kind=scene.kind,
-        step=3 * p.scan_step_um,
-        illumination_profile=case.profile,
-        conversion=p.camera.electrons_per_adu,
-        budget=case.budget,
-        seed=case.seed,
-    )
-    np.testing.assert_array_equal(coarse.raw, raw[::3])
-    np.testing.assert_array_equal(coarse.expectation, expectation[::3])
-    assert (coarse.raw.shape[0] - 1) * 3 + 1 == raw.shape[0]
 
 
 def test_line_pairs_have_declared_spacing_and_equal_emitted_photons(
@@ -308,8 +321,8 @@ def test_point_illumination_precedes_emission_blur(
     )
 
 
-@pytest.mark.parametrize("wavelength_um", (0.561, 0.637))
-@pytest.mark.parametrize("step", (0.4, 1.2))
+@pytest.mark.parametrize("wavelength_um", [nm / 1000 for nm in CHANNELS_NM])
+@pytest.mark.parametrize("step", (0.4, 0.8, 1.2))
 def test_inverse_psf_matches_full_camera_response(
     independent_photon_scene_factory, step, wavelength_um
 ):
