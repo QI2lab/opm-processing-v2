@@ -1106,20 +1106,21 @@ def planar_camera_acquisition(
     request,
     planar_point_model,
     acquisition_metadata,
-    camera_calibration,
+    microscope_parameters,
     simulation_parameters,
     opm_v2_acquisition_factory,
 ):
-    """Persist known planar sources with actual production optics and camera readout."""
-    from scipy.ndimage import convolve
-
+    """Image focal-plane emitters through the optical model and record raw ADUs."""
     from opm_processing.dataio.acquisition import ChannelMetadata
     from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
     from opm_processing.imageprocessing.camera import camera_correct
     from opm_processing.imageprocessing.opmpsf import generate_proj_psf
     from tests.simulation.camera import digitize
+    from tests.simulation.objects import centered_axis
 
     mode = request.param
+    microscope = microscope_parameters
+    camera = microscope.camera
     original, _, _ = planar_point_model
     padding = []
     for size, target in zip(
@@ -1131,22 +1132,41 @@ def planar_camera_acquisition(
     point_truth = np.pad(original, padding)
     points_yx = np.argwhere(point_truth > 0)
     kernel = generate_proj_psf(
-        0.637, 0.115, parameters=psf_parameters_from_metadata(acquisition_metadata)
-    )[0].copy()
-    kernel /= kernel.sum()
+        microscope.wavelength_um,
+        microscope.pixel_size_um,
+        parameters=psf_parameters_from_metadata(acquisition_metadata),
+    )[0]
     for coordinates, size, support in zip(
         points_yx.T, point_truth.shape, kernel.shape, strict=True
     ):
         assert coordinates.min() >= support // 2
         assert coordinates.max() < size - support // 2
-    camera = replace(camera_calibration, read_noise_e=0)
+    # Optical blur acts on the physical emitter density before pixel integration.
+    shape = (1, *point_truth.shape)
+    pixel = microscope.pixel_size_um
+    _, y, x = centered_sensor_axes(shape, (microscope.scan_step_um, pixel, pixel))
+    axes = tuple(
+        centered_axis(extent, microscope.fine_spacing_um)
+        for extent in simulation_parameters["specimens"]["points"]["half_extent_zyx_um"]
+    )
+    density = np.zeros(tuple(map(len, axes)), np.float32)
+    efficiency = microscope.detection_efficiency * microscope.quantum_efficiency
+    for row, column in points_yx:
+        deposit_point(
+            density, axes, (x[column], y[row], 0), point_truth[row, column] / efficiency
+        )
+    signal = forward_model(
+        density,
+        Acquisition(axes, shape, geometry="cartesian", output="expectation"),
+        microscope,
+    )[0]
     truth = np.empty((2, 2, 2, 1, *point_truth.shape), np.float32)
     raw = np.empty(truth.shape, np.uint16)
     for time, position, channel in np.ndindex(2, 2, 2):
         dose = 1 + time / 4 + channel / 2 + position / 8
         obj = point_truth * dose
         truth[time, position, channel, 0] = obj
-        expectation = convolve(obj, kernel, mode="reflect") + 0.25
+        expectation = dose * signal + 0.25
         raw[time, position, channel, 0] = digitize(
             expectation, camera, seed=31 + 100 * time + 10 * position + channel
         )
@@ -1158,7 +1178,7 @@ def planar_camera_acquisition(
         channels=tuple(ChannelMetadata(c, "637nm", None, 10.0, 10.0) for c in range(2)),
         camera_offset=camera.offset_adu,
         camera_conversion=camera.electrons_per_adu,
-        camera_read_noise_e=0,
+        camera_read_noise_e=camera.read_noise_e,
         stage_positions_zxy=((0.0, 0.0, 0.0), (0.0, 20.0, 0.0)),
     )
     return SimpleNamespace(
