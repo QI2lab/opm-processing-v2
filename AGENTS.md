@@ -24,8 +24,8 @@ to report, not permission to rewrite the algorithm.
 - Keep ROI registration limited to the required overlaps and context. Preserve
   working GPU uploads and GPU downsampling. Memory fixes must consider both the
   peak within an operation and release between operations.
-- Keep GPU diagnostics small and enforce an explicit CUDA memory-pool limit.
-  Do not replay full production ROIs or run large GPU workloads unless requested.
+- Keep GPU diagnostics small. Do not replay full production ROIs or run large
+  GPU workloads unless requested.
   Stop agent GPU work when the user needs the GPU for processing.
 - Do not delete or weaken tests, scientific tolerances, or checks to hide a
   failure. Do not substitute mocked numerical results. Report failed, skipped,
