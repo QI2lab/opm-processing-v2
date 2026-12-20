@@ -19,14 +19,16 @@ def _pixel_mode(samples: xp.ndarray) -> xp.ndarray:
 def camera_draw_statistics(
     observed: xp.ndarray, draws: xp.ndarray
 ) -> tuple[xp.ndarray, float, float, float]:
-    """Compare corrected pixels with independent exposures along the first axis.
+    """Compare pixels with independent exposures in the same units.
 
     Return the per-pixel mode, observed RMS distance to that mode, median
     simulated RMS distance and the observed distance's empirical percentile.
     """
     mode = xp.apply_along_axis(_pixel_mode, 0, draws)
-    rms = xp.sqrt(xp.mean((observed - mode) ** 2, dtype=xp.float64))
-    distances = xp.sqrt(xp.mean((draws - mode) ** 2, axis=1, dtype=xp.float64))
+    # Promote before arithmetic so raw ADC differences and squares cannot wrap.
+    center = mode.astype(xp.float64, copy=False)
+    rms = xp.sqrt(xp.mean((observed - center) ** 2))
+    distances = xp.sqrt(xp.mean((draws - center) ** 2, axis=1))
     percentile = 100 * xp.mean(distances <= rms)
     return mode, float(rms), float(xp.median(distances)), float(percentile)
 

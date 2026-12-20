@@ -35,7 +35,10 @@ def read_noise_moments(
         - camera.offset_adu
         - signal_e / camera.electrons_per_adu
     )
-    probability = ndtr((delta + 0.5) / sigma_adu) - ndtr((delta - 0.5) / sigma_adu)
+    # The ADC clips both tails into the first and last codes.
+    lower = xp.where(codes == 0, -xp.inf, delta - 0.5)
+    upper = xp.where(codes == 2**camera.bit_depth - 1, xp.inf, delta + 0.5)
+    probability = ndtr(upper / sigma_adu) - ndtr(lower / sigma_adu)
     adc_variance = xp.sum(delta**2 * probability)
     values = calibrated.astype(xp.float64)
     mean = xp.sum(values * probability)

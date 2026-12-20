@@ -39,6 +39,16 @@ def test_camera_log_likelihood(camera_calibration, camera_codes, photons, mean_a
     )
     probability = xp.exp(log_probability)
     xp.testing.assert_allclose(probability.sum(), 1, atol=tail_probability, rtol=0)
+    mean = xp.average(codes, weights=probability)
+    xp.testing.assert_allclose(mean, mean_adu, rtol=tail_probability)
+
+    # At these two levels the extra variance is shot noise in ADU².
+    _, _, _, read_variance = read_noise_moments(
+        codes, codes, photons, camera_calibration
+    )
+    variance = xp.average((codes - mean) ** 2, weights=probability)
     xp.testing.assert_allclose(
-        xp.average(codes, weights=probability), mean_adu, rtol=tail_probability
+        variance - read_variance,
+        photons / camera_calibration.electrons_per_adu**2,
+        rtol=tail_probability,
     )
