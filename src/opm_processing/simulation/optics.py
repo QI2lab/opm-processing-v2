@@ -184,6 +184,20 @@ def point_photon_rates(
         yield (k[:, None], i[:, None], j), rate * scale
 
 
+def photon_origin_probabilities(
+    emitter_rate: xp.ndarray, total_rate: xp.ndarray
+) -> xp.ndarray:
+    """Return the probability that a photon at each sample came from one emitter.
+
+    Supply the emitter's rate and the sum of all emitters' rates at the same
+    oblique samples. Samples with no photons contribute zero weight.
+    """
+    probability = xp.zeros_like(emitter_rate, dtype=xp.float64)
+    illuminated = total_rate > 0
+    probability[illuminated] = emitter_rate[illuminated] / total_rate[illuminated]
+    return probability
+
+
 def _source_blocks(
     scene: LabScene,
     roi_zx: tuple[int, int],
