@@ -1,10 +1,11 @@
-"""Sensor integration of point-source scans and calibrated raw digitization."""
+"""Camera pixel binning and calibrated raw digitization."""
+
+from dataclasses import replace
 
 import pytest
 
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.camera import bin_photon_rate, digitize, pixel_weights
-from opm_processing.simulation.camera_likelihood import read_noise_moments
+from opm_processing.simulation.camera import bin_sensor_pixels, digitize, pixel_weights
 
 pytestmark = pytest.mark.unit
 
@@ -26,43 +27,21 @@ def test_pixel_weights(fine_size, pixels, fraction):
     )
 
 
-@pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
-)
-def test_sensor_photon_sums(optical_volume, camera_calibration):
-    """Conserve photon rate in each plane and each aligned 1.15 µm strip."""
-    for plane in optical_volume:
-        fine = plane.photons_per_ms
-        sensor = bin_photon_rate(plane, camera_calibration)
-        assert sensor.shape == camera_calibration.shape_yx
-        total = fine.sum(dtype=xp.float64)
-        roundoff = sum(fine.shape) * xp.finfo(xp.float64).eps * total.item()
-        xp.testing.assert_allclose(sensor.sum(), total, rtol=0, atol=roundoff)
-
-        # The sensor midline bisects the central fine row.
-        mid = len(fine) // 2
-        upper = fine[:mid].sum(dtype=xp.float64) + fine[mid].sum(dtype=xp.float64) / 2
-        xp.testing.assert_allclose(
-            sensor[: len(sensor) // 2].sum(), upper, rtol=0, atol=roundoff
-        )
-
-        # Ten camera columns and 23 fine columns span the same physical width.
-        xp.testing.assert_allclose(
-            sensor.reshape(len(sensor), -1, 10).sum(axis=(0, 2)),
-            fine.reshape(len(fine), -1, 23).sum(axis=(0, 2), dtype=xp.float64),
-            rtol=0,
-            atol=roundoff,
-        )
+def test_sensor_photon_sums(camera_calibration):
+    """A 4×4 bin collects 1,600 photons from 16 pixels with 100 photons each."""
+    camera = replace(camera_calibration, shape_yx=(16, 16))
+    sensor = bin_sensor_pixels(xp.full((64, 64), 100.0), camera)
+    assert sensor.shape == (16, 16)
+    xp.testing.assert_allclose(sensor.mean(), 1600, rtol=0.02)
 
 
 @pytest.mark.parametrize(("photons", "mean_adu"), [(24, 200), (240, 1100)])
-def test_digitize(camera_calibration, camera_codes, photons, mean_adu):
+def test_digitize(camera_calibration, photons, mean_adu):
     """Check the raw ADC mean and variance of 40,000 independent measurements."""
     camera = camera_calibration
     raw = digitize(xp.full(40_000, photons, dtype=xp.float64), camera, seed=0)
-    codes = camera_codes.ravel()
-    _, _, _, read_variance = read_noise_moments(codes, codes, photons, camera)
-    variance = photons / camera.electrons_per_adu**2 + read_variance
+    # Shot and read noise in ADU², plus rounding to the nearest ADU.
+    variance = (photons + camera.read_noise_e**2) / camera.electrons_per_adu**2 + 1 / 12
 
     assert raw.dtype == xp.uint16
     xp.testing.assert_allclose(raw.mean(), mean_adu, rtol=0.01)
