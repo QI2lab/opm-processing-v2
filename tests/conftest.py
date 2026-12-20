@@ -23,14 +23,16 @@ def pytest_collection_modifyitems(items):
     """
     for item in items:
         execution = item.path.relative_to(Path(__file__).parent).parts[0]
-        if execution not in ("cpu", "gpu"):
+        if execution not in ("cpu", "gpu", "simulator"):
             raise pytest.UsageError(
-                f"{item.nodeid}: tests must be in tests/cpu or tests/gpu"
+                f"{item.nodeid}: tests must be in tests/cpu, tests/gpu or tests/simulator"
             )
         # Shared simulation tests run on whichever array backend is available.
         xp = getattr(item.module, "xp", None)
         if xp is not None and xp.__name__ == "cupy":
             execution = "gpu"
+        elif execution == "simulator":
+            execution = "cpu"
         opposite = "gpu" if execution == "cpu" else "cpu"
         if item.get_closest_marker(opposite):
             raise pytest.UsageError(
