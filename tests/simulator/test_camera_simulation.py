@@ -1,30 +1,14 @@
-"""Camera pixel binning and calibrated raw digitization."""
+"""Camera pixel binning and capture at known photon rates."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.camera import bin_sensor_pixels, digitize, pixel_weights
+from opm_processing.simulation.camera import bin_sensor_pixels, capture
 
 pytestmark = pytest.mark.unit
-
-
-@pytest.mark.parametrize(
-    ("fine_size", "pixels", "fraction"),
-    [(589, 256, 77 / 256), (4370, 1900, 3 / 10)],
-    ids=["row", "x"],
-)
-def test_pixel_weights(fine_size, pixels, fraction):
-    """The first sensor boundary splits cell 2. Every fine cell contributes once."""
-    weights = pixel_weights(fine_size, pixels)
-    xp.testing.assert_array_equal(xp.asarray(weights.sum(axis=0)), 1)
-    xp.testing.assert_allclose(
-        weights[:2, 2:3].toarray().ravel(),
-        [fraction, 1 - fraction],
-        rtol=0,
-        atol=xp.finfo(xp.float64).eps,
-    )
 
 
 def test_sensor_photon_sums(camera_calibration):
@@ -36,13 +20,16 @@ def test_sensor_photon_sums(camera_calibration):
 
 
 @pytest.mark.parametrize(("photons", "mean_adu"), [(24, 200), (240, 1100)])
-def test_digitize(camera_calibration, photons, mean_adu):
-    """Check the raw ADC mean and variance of 40,000 independent measurements."""
-    camera = camera_calibration
-    raw = digitize(xp.full(40_000, photons, dtype=xp.float64), camera, seed=0)
+def test_capture(camera_calibration, exposure_ms, photons, mean_adu):
+    """Check the raw ADC mean and variance of a uniformly exposed 200×200 sensor."""
+    camera = replace(camera_calibration, shape_yx=(200, 200))
+    rates = xp.full(camera.shape_yx, photons / exposure_ms)
+    plane = SimpleNamespace(photons_per_ms=rates)
+    raw = capture(plane, camera, exposure_ms=exposure_ms, rng=xp.random.default_rng(0))
     # Shot and read noise in ADU², plus rounding to the nearest ADU.
     variance = (photons + camera.read_noise_e**2) / camera.electrons_per_adu**2 + 1 / 12
 
+    assert raw.shape == camera.shape_yx
     assert raw.dtype == xp.uint16
     xp.testing.assert_allclose(raw.mean(), mean_adu, rtol=0.01)
     xp.testing.assert_allclose(raw.var(), variance, rtol=0.05)
