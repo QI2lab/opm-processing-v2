@@ -39,3 +39,22 @@ to report, not permission to rewrite the algorithm.
 - Review the complete diff against these requirements before committing. Report
   the commit hash, actual changes, and validation limits. Do not modify these
   requirements to justify an implementation.
+
+## Scope and authorization
+
+- Perform only explicitly requested work.
+- Interpret instructions within the module currently under discussion.
+- Never expand "all", "only", "remove", or "clean up" beyond that scope.
+- Audits, reviews, and questions are read-only.
+- Never delete tests without explicit authorization covering those tests.
+- Never modify production behavior to accommodate a test.
+- Never introduce scientific assumptions without approval.
+- Before editing, state the intended changes and affected files.
+- If an instruction is ambiguous, ask before acting.
+- Mandatory repository rules remain in effect until explicitly changed.
+
+## Module boundaries
+
+Simulation, camera correction, illumination correction, deconvolution, deskew,
+registration, and fusion are separate scopes. Authorization to modify one grants
+no implicit authorization to modify another.
