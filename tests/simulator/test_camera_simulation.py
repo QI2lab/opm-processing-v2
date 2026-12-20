@@ -1,10 +1,10 @@
-"""Sensor integration and raw digitization of point-source scans."""
+"""Sensor integration of point-source scans and calibrated raw digitization."""
 
 import pytest
 
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.camera import bin_photon_rate, pixel_weights
-from opm_processing.simulation.metrics import camera_draw_statistics
+from opm_processing.simulation.camera import bin_photon_rate, digitize, pixel_weights
+from opm_processing.simulation.camera_likelihood import read_noise_moments
 
 pytestmark = pytest.mark.unit
 
@@ -39,6 +39,13 @@ def test_sensor_photon_sums(optical_volume, camera_calibration):
         roundoff = sum(fine.shape) * xp.finfo(xp.float64).eps * total.item()
         xp.testing.assert_allclose(sensor.sum(), total, rtol=0, atol=roundoff)
 
+        # The sensor midline bisects the central fine row.
+        mid = len(fine) // 2
+        upper = fine[:mid].sum(dtype=xp.float64) + fine[mid].sum(dtype=xp.float64) / 2
+        xp.testing.assert_allclose(
+            sensor[: len(sensor) // 2].sum(), upper, rtol=0, atol=roundoff
+        )
+
         # Ten camera columns and 23 fine columns span the same physical width.
         xp.testing.assert_allclose(
             sensor.reshape(len(sensor), -1, 10).sum(axis=(0, 2)),
@@ -48,27 +55,15 @@ def test_sensor_photon_sums(optical_volume, camera_calibration):
         )
 
 
-@pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
-)
-def test_camera_simulation(
-    camera_volume,
-    camera_draws,
-    fluorescent_pixels,
-    exposure_ms,
-    rms_by_exposure,
-    request,
-):
-    """Measure RMS distances to the pixelwise mode in raw ADU."""
-    mask, rates = fluorescent_pixels
-    assert rates.size
-    assert camera_volume.shape == mask.shape
-    assert camera_volume.dtype == xp.uint16
+@pytest.mark.parametrize(("photons", "mean_adu"), [(24, 200), (240, 1100)])
+def test_digitize(camera_calibration, camera_codes, photons, mean_adu):
+    """Check the raw ADC mean and variance of 40,000 independent measurements."""
+    camera = camera_calibration
+    raw = digitize(xp.full(40_000, photons, dtype=xp.float64), camera, seed=0)
+    codes = camera_codes.ravel()
+    _, _, _, read_variance = read_noise_moments(codes, codes, photons, camera)
+    variance = photons / camera.electrons_per_adu**2 + read_variance
 
-    observed = camera_volume[mask].astype(xp.float64)
-    draws = camera_draws.astype(xp.float64)
-    _, rms, simulated_rms, _ = camera_draw_statistics(observed, draws)
-    rms_by_exposure["ADU", exposure_ms].append((rms, simulated_rms))
-    request.node.user_properties.extend(
-        [("rms_adu", rms), ("median_rms_adu", simulated_rms)]
-    )
+    assert raw.dtype == xp.uint16
+    xp.testing.assert_allclose(raw.mean(), mean_adu, rtol=0.01)
+    xp.testing.assert_allclose(raw.var(), variance, rtol=0.05)
