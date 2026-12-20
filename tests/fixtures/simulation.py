@@ -1,5 +1,6 @@
 """Share saved simulations and verify their original camera bytes."""
 
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -47,9 +48,18 @@ def _stored_scan(directory, filename):
     return matches[0]
 
 
-@pytest.fixture(scope="module")
-def simulated_scan_pair(request, simulation_filename):
-    """Read each draw from disk, generating only the draws with no supplied run."""
+@pytest.fixture
+def simulated_scan_pair(
+    request, simulation_filename, scene_name, optical_settings, exposure_ms, scan_mode
+):
+    """Check the saved settings and supply both camera draws one ROI at a time."""
+    from yaozarrs import open_group
+
+    from opm_processing.dataio.acquisition import (
+        inspect_acquisition,
+        open_acquisition_datastore,
+    )
+
     first = request.config.getoption("--simulation-dir")
     second = request.config.getoption("--repeat-dir")
     original = (
@@ -62,7 +72,25 @@ def simulated_scan_pair(request, simulation_filename):
         if second is not None
         else request.getfixturevalue("repeat_acquisition")
     )
-    return original, repeat
+    root, repeat_root = open_group(original), open_group(repeat)
+    metadata = inspect_acquisition(original, root=root)
+    repeat_metadata = inspect_acquisition(repeat, root=repeat_root)
+    assert replace(repeat_metadata, path=metadata.path) == metadata
+    step, profile, nm = optical_settings
+    config = root.attrs["opm_v2"]["configuration"]
+    assert repeat_root.attrs["opm_v2"]["configuration"] == config
+    assert (config["target"], config["profile"]) == (scene_name, profile)
+    assert (metadata.mode, metadata.scan_axis_step_um) == (scan_mode, step)
+    (channel,) = metadata.channels
+    assert (channel.wavelength_nm, channel.exposure_ms) == (nm, exposure_ms)
+
+    source = open_acquisition_datastore(metadata)
+    repeat_source = open_acquisition_datastore(repeat_metadata)
+    pairs = (
+        (source[0, i, 0].read().result(), repeat_source[0, i, 0].read().result())
+        for i in range(metadata.tile_count)
+    )
+    return metadata, pairs
 
 
 @pytest.fixture(scope="session")

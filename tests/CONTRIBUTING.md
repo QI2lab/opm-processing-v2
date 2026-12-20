@@ -70,9 +70,9 @@ accuracy to match a failure. Geometry and photon-volume checks use the supported
 
 Use one oblique deconvolution test for every target and both camera draws.
 Sample the unblurred object at 0.4 µm and use the camera's pixel sums to select
-its nonzero voxels. Report the fraction of total signal in those voxels for the
-camera-corrected 0.4 µm acquisition and each RLGC reconstruction on the same grid,
-including inferred planes. Keep production split-KL stopping independent of truth.
+its nonzero voxels. Measure the fraction there after camera and illumination
+correction of the native 0.4 µm scan and after RLGC on the same grid, including
+inferred planes. Keep production split-KL stopping independent of truth.
 Do not use raw camera-count variance as an acceptance distribution for nonlinear,
 correlated reconstruction estimates.
 

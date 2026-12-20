@@ -8,7 +8,7 @@ import pytest
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "scan_factor", [None, 1, 3], ids=["planar", "native", "refined"]
+    "scan_factor", [None, 1, 2, 3], ids=["planar", "native", "refined-2x", "refined-3x"]
 )
 @pytest.mark.parametrize("crop_scan", [None, 2], ids=["full", "chunked"])
 def test_calibrated_input_preserves_subcount_intensity(
