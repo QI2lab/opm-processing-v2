@@ -28,23 +28,37 @@ class OpticalPlane:
     photons_per_ms: xp.ndarray
 
 
-def detection_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
-    """Evaluate the Cartesian detection PSF with unit focal-plane integral."""
-    p = config["microscope"]
+def _vectorial_psf(p: Mapping, emission_nm: float, nxy: int, nz: int) -> xp.ndarray:
+    """Evaluate the unit-sum vectorial PSF at the laboratory pitch."""
     pitch = p["fine_spacing_um"]
-    axes = tuple(centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
     lens = dict(p["psf_parameters"], NA=p["numerical_aperture"], sf=1, mode=1)
     psf = create_psf_silicone_100x(
         pitch,
         pitch,
-        len(axes[2]),
-        len(axes[0]),
+        nxy,
+        nz,
         emission_nm / 1000,
         p["psf_depth_um"],
         parameters={"lens": lens, "taper_sigma_px_3d": xp.inf},
     )
-    psf = xp.asarray(psf)
-    psf /= psf[len(axes[0]) // 2].sum() * pitch**2
+    return xp.asarray(psf)
+
+
+def detection_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
+    """Return the Cartesian PSF in inverse µm², preserving light lost outside the field."""
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    axes = tuple(centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
+    nxy, nz = len(axes[2]), len(axes[0])
+    psf = _vectorial_psf(p, emission_nm, nxy, nz)
+
+    # MicroSim uses a focal plane extending to 64 Airy radii for collected light.
+    airy_px = 0.61 * (emission_nm / 1000) / p["numerical_aperture"] / pitch
+    width = max(nxy, int(2 * 64 * airy_px) | 1)
+    reference = _vectorial_psf(p, emission_nm, width, 1)
+    # The generator normalizes each volume separately. Match their on-axis values.
+    center = psf[nz // 2, nxy // 2, nxy // 2]
+    psf *= reference[0, width // 2, width // 2] / (center * pitch**2)
     return axes, psf.astype(xp.float32)
 
 
