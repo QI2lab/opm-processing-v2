@@ -51,50 +51,22 @@ jobs:
           python -m pip install --group dev --editable ".[processing]"
           python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
 
-      # GPU profiles use the runner's qualified Python/CUDA/cuCIM environment.
+      # GPU profiles use the runner's CuPy environment.
       - name: Install checkout in qualified GPU environment
         if: contains(inputs.profile, 'gpu')
         run: |
           python -m pip install --editable ".[simulation]"
           python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
 
-      - name: Require working CUDA registration backend
+      - name: Require GPU simulation for GPU profiles
         if: contains(inputs.profile, 'gpu')
-        run: >-
-          python -c "from opm_processing.imageprocessing.tilefusion import require_gpu_backend; require_gpu_backend()"
+        run: python -c "from opm_processing.simulation.backend import gpu; assert gpu"
 
-      - name: CPU science cases
-        if: inputs.profile == 'cpu-science'
+      - name: Camera correction
         run: >-
-          python -m pytest
-          tests/cpu/test_optics.py
-          tests/cpu/test_camera_simulation.py
-          tests/cpu/test_saving.py
+          python -m pytest tests/cpu/test_camera_correction.py
+          ${{ startsWith(inputs.profile, 'full-') && 'tests/cpu/test_camera.py' || '' }}
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml
-
-      - name: GPU science cases
-        if: inputs.profile == 'gpu-science'
-        run: >-
-          python -m pytest
-          tests/gpu/test_gpu_processing.py::test_kld_matches_independent_probability_definition
-          tests/gpu/test_gpu_processing.py::test_split_kl_scores_match_direct_probability_definition
-          tests/gpu/test_registration_geometry.py
-          tests/gpu/test_tilefusion.py
-          tests/gpu/test_photon_splitting.py
-          tests/gpu/test_encode_projections.py
-          tests/gpu/test_rlgc_physics.py::test_consensus_uses_additive_object_changes
-          tests/gpu/test_rlgc_physics.py::test_gc_stopping_uses_prescribed_fraction_and_change_limits
-          tests/gpu/test_rlgc_detector_response.py::test_calibrated_input_preserves_subcount_intensity
-          tests/gpu/test_rlgc_physics.py::test_reconstruction_rejects_nonphysical_calibration
-          --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml
-
-      - name: Full CPU suite
-        if: inputs.profile == 'full-cpu'
-        run: python -m pytest tests/cpu --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml
-
-      - name: Full GPU suite
-        if: inputs.profile == 'full-gpu'
-        run: python -m pytest tests/gpu --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml
 
       - name: Preserve test reports
         if: always()

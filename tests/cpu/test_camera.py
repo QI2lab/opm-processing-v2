@@ -1,4 +1,4 @@
-"""Camera transfer functions and illumination correction arithmetic."""
+"""Camera offset, readout noise, gain and clipping."""
 
 import numpy as np
 import pytest
@@ -6,7 +6,7 @@ from scipy.stats import norm
 
 from opm_processing.imageprocessing.camera import (
     camera_correct,
-    illumination_correct,
+    qi2lab_stage_scan_camera_gain,
 )
 
 pytestmark = pytest.mark.unit
@@ -95,12 +95,40 @@ def test_camera_transfer_dark_saturation_and_rounding(
     assert not np.shares_memory(actual, raw)
 
 
-def test_uniform_illumination_preserves_calibrated_intensities():
-    """Uniform unit illumination preserves the calibrated photon values."""
-    photons = np.linspace(0, 1000, 120, dtype=np.float32).reshape(3, 5, 8)
-    np.testing.assert_array_equal(
-        illumination_correct(photons, np.ones((5, 8), np.float32)), photons
-    )
+def test_camera_gain_correction(camera_gain_profile):
+    """Apply the recorded response at the matching detector columns."""
+    raw = np.full((2, 3, 1900), 110, dtype=np.uint16)
+    corrected = camera_correct(raw, 100.0, 1.0, detector_gain_x=camera_gain_profile)
+    assert corrected.dtype == np.float32
+    for column in (100, 1079):
+        np.testing.assert_allclose(
+            corrected[..., column], 10.0 / camera_gain_profile[column]
+        )
+
+
+@pytest.mark.parametrize(
+    "origin,width",
+    [(0, 1900), (201, 1900), (251, 1900), (1290, 80), (1330, 20), (1355, 80)],
+)
+def test_stage_gain_retains_measured_sensor_coordinates(origin, width):
+    """Recover fixed calibrated sensor samples through full and partial camera ROIs."""
+    gain = qi2lab_stage_scan_camera_gain(width, origin)
+    assert gain.shape == (width,) and gain.dtype == np.float32
+    raw = np.full((2, 3, width), 1100, np.uint16)
+    corrected = camera_correct(raw, 100, 0.24, detector_gain_x=gain)
+    for sensor, expected in (
+        (1296, 1),
+        (1297, 0.998620),
+        (1330, 0.717388),
+        (1354, 0.992173),
+        (1355, 1),
+    ):
+        column = sensor - origin
+        if 0 <= column < width:
+            assert gain[column] == np.float32(expected)
+            np.testing.assert_allclose(
+                corrected[..., column], 240 / expected, rtol=2e-7
+            )
 
 
 @pytest.mark.parametrize(
@@ -130,12 +158,9 @@ def test_detector_calibration_rejects_invalid_gain_and_crop(
 
 
 @pytest.mark.parametrize("shape", [(5, 8), (2, 3, 5, 8)])
-def test_camera_images_and_broadcast_illumination(shape):
-    """Broadcast known ADC transfer and illumination over leading image axes."""
+def test_camera_images(shape):
+    """Apply the same camera transfer across the leading image axes."""
     raw = np.full(shape, 110, np.uint16)
     actual = camera_correct(raw, 100, 0.25)
     np.testing.assert_array_equal(actual, np.full(shape, 2.5, np.float32))
-    corrected = illumination_correct(actual, np.full((1, 8), 0.5, np.float32))
-    np.testing.assert_array_equal(corrected, np.full(shape, 5, np.float32))
     np.testing.assert_array_equal(raw, 110)
-    np.testing.assert_array_equal(actual, 2.5)

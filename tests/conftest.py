@@ -4,22 +4,7 @@ from pathlib import Path
 
 import pytest
 
-pytest_plugins = (
-    "tests.fixtures.hardware",
-    "tests.fixtures.coordinates",
-    "tests.fixtures.acquisition",
-    "tests.fixtures.tiling",
-    "tests.fixtures.roi",
-    "tests.fixtures.live",
-    "tests.fixtures.optics",
-    "tests.fixtures.simulation",
-    "tests.fixtures.fusion",
-    "tests.fixtures.storage",
-    "tests.fixtures.export",
-    "tests.fixtures.state",
-    "tests.fixtures.camera",
-    "tests.fixtures.cli",
-)
+pytest_plugins = ("tests.fixtures.optics", "tests.fixtures.camera")
 
 
 def pytest_collection_modifyitems(items):

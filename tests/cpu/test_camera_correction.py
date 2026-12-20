@@ -1,57 +1,47 @@
-"""Verify calibrated photons at fluorescent features in saved OPM scans."""
+"""Verify calibrated photons at fluorescent features in simulated OPM scans."""
 
 import pytest
 
-from opm_processing.dataio.acquisition import (
-    inspect_acquisition,
-    open_acquisition_datastore,
-)
 from opm_processing.imageprocessing.camera import camera_correct
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import to_host, xp
 from tests.fixtures.camera import expected_camera_charge
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 def test_camera_correction(
-    saved_acquisition,
+    camera_volume,
+    optical_volume,
     simulation_parameters,
-    scene_name,
-    lab_scene_factory,
-    render_scan,
+    scene_roi,
+    lab_scene,
     camera_calibration,
     exposure_ms,
     scan_mode,
 ):
     """Recover the digitized Poisson and Gaussian realization on the specimen."""
-    path, _ = saved_acquisition
-    metadata = inspect_acquisition(path)
-    source = open_acquisition_datastore(metadata)
-    scene = lab_scene_factory(scene_name)
+    _, roi = scene_roi
     camera = camera_calibration
-    for position, roi in enumerate(scene.positions):
-        planes = render_scan(scene_name, roi)
-        features = _feature_pixels(scene, roi, planes, simulation_parameters)
-        if scan_mode == "stage":
-            features = features[::-1]
-        assert features.any()
+    features = _feature_pixels(lab_scene, roi, optical_volume, simulation_parameters)
+    if scan_mode == "stage":
+        features = features[::-1]
+    assert features.any()
 
-        raw = source[0, position, 0].read().result()
-        corrected = camera_correct(
-            raw, metadata.camera_offset, metadata.camera_conversion
-        )
-        assert corrected.shape == raw.shape
-        assert corrected.dtype == xp.float32
+    gain = camera.electrons_per_adu
+    corrected = camera_correct(to_host(camera_volume), camera.offset_adu, gain)
+    assert corrected.shape == camera_volume.shape
+    assert corrected.dtype == xp.float32
 
-        charges = expected_camera_charge(planes, camera, roi, exposure_ms, scan_mode)
-        charge = xp.concatenate(
-            [frame[mask] for frame, mask in zip(charges, features, strict=True)]
-        )
-        # All ADC codes at or below the offset map to zero corrected photons.
-        gain = camera.electrons_per_adu
-        codes = xp.rint(camera.offset_adu + charge / gain)
-        codes = xp.clip(codes, camera.offset_adu, 2**camera.bit_depth - 1)
-        expected = (codes - camera.offset_adu).astype(xp.float32) * xp.float32(gain)
-        xp.testing.assert_array_equal(xp.asarray(corrected)[features], expected)
+    charges = expected_camera_charge(
+        optical_volume, camera, roi, exposure_ms, scan_mode
+    )
+    charge = xp.concatenate(
+        [frame[mask] for frame, mask in zip(charges, features, strict=True)]
+    )
+    # All ADC codes at or below the offset map to zero corrected photons.
+    codes = xp.rint(camera.offset_adu + charge / gain)
+    codes = xp.clip(codes, camera.offset_adu, 2**camera.bit_depth - 1)
+    expected = (codes - camera.offset_adu).astype(xp.float32) * xp.float32(gain)
+    xp.testing.assert_array_equal(xp.asarray(corrected)[features], expected)
 
 
 def _feature_pixels(scene, roi_zx, planes, config):

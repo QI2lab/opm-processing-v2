@@ -1,1 +1,1 @@
-"""Reusable acquisition, storage, optical and workflow fixtures."""
+"""Camera calibration and simulated scan fixtures."""

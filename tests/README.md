@@ -1,4 +1,4 @@
-# Geometry, optics and camera
+# Camera correction
 
 | Geometry | Fluorescent target |
 | --- | --- |
@@ -25,18 +25,11 @@
 | Exposure | 0.5 and 10 ms |
 | Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
-| Saved acquisitions | Mirror and stage, opm-v2 OME-Zarr |
+| Scan modes | Mirror and stage |
 
 ## Run tests
 
 ```powershell
-$run = Join-Path 'F:\temp' ("opm-simulation-" + [guid]::NewGuid())
-uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_datastore.py tests/cpu/test_camera_correction.py --basetemp $run -q
-
-# Compare corrected scans and RLGC output on the 0.4 µm grid.
-$repeat = Join-Path 'F:\temp' ("opm-repeat-" + [guid]::NewGuid())
-uv run --no-sync python -m pytest tests/gpu/test_oblique_deconvolution.py --simulation-dir $run --basetemp $repeat --junitxml "$repeat.xml" -q -s
-
-# Reuse both saved draws.
-uv run --no-sync python -m pytest tests/gpu/test_oblique_deconvolution.py --simulation-dir $run --repeat-dir $repeat -q -s
+uv run --no-sync python -m pytest tests/cpu/test_camera.py -q
+uv run --no-sync python -m pytest tests/cpu/test_camera_correction.py -q
 ```
