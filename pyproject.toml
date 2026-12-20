@@ -119,6 +119,7 @@ gpu = ["opm-processing-v2[gpu]; sys_platform == 'win32' or sys_platform == 'linu
 dev = [
     "opm-processing-v2[simulation]",
     "ipython",
+    "numba",
     "pdbpp",  # https://github.com/pdbpp/pdbpp
     "pytest",
     "pytest-cov",

@@ -13,6 +13,12 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
 
+def _pixel_mode(samples: xp.ndarray) -> xp.ndarray:
+    """Return the most frequent value, choosing the smallest in a tie."""
+    values, counts = xp.unique(samples, return_counts=True)
+    return values[xp.argmax(counts)]
+
+
 def camera_draw_statistics(
     observed: xp.ndarray, draws: xp.ndarray
 ) -> tuple[xp.ndarray, float, float, float]:
@@ -21,10 +27,7 @@ def camera_draw_statistics(
     Return the per-pixel mode, observed RMS distance to that mode, median
     simulated RMS distance and the observed distance's empirical percentile.
     """
-    import torch
-
-    # NumPy and CuPy lack mode. DLPack keeps the samples on the selected device.
-    mode = xp.from_dlpack(torch.mode(torch.from_dlpack(draws), dim=0).values)
+    mode = xp.apply_along_axis(_pixel_mode, 0, draws)
     rms = xp.sqrt(xp.mean((observed - mode) ** 2, dtype=xp.float64))
     distances = xp.sqrt(xp.mean((draws - mode) ** 2, axis=1, dtype=xp.float64))
     percentile = 100 * xp.mean(distances <= rms)
