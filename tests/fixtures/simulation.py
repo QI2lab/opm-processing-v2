@@ -21,9 +21,14 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(scope="module")
-def simulation_filename(scene_name, optical_settings, exposure_ms, scan_mode):
+def simulation_filename(
+    scene_name, optical_settings, exposure_ms, scan_mode, simulation_parameters
+):
     """Identify the acquisition by its complete simulation settings."""
     step, profile, nm = optical_settings
+    if scene_name == "siemens-star":
+        features = simulation_parameters["specimens"][scene_name]["features"]
+        scene_name = f"{scene_name}-{features['thickness_um'] * 1000:g}nm"
     return (
         f"{scene_name}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{scan_mode}.ome.zarr"
     )

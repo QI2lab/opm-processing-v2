@@ -96,7 +96,10 @@ def test_siemens_target_matches_matlab_angular_pattern(
     scene = lab_scene_factory("siemens-star")
     assert _density_at(scene, 0, 0, 0).item() == pytest.approx(0.5, abs=2e-7)
     assert _density_at(scene, 4, 0, 0).item() == pytest.approx(1, abs=2e-7)
-    assert _density_at(scene, 4, 0, 0.05).item() == pytest.approx(0, abs=2e-7)
+    z = scene.axes_zyx_um[0]
+    occupied = scene.density.any(axis=(1, 2))
+    xp.testing.assert_array_equal(z[occupied], xp.arange(-3, 4) * 0.05)
+    assert _density_at(scene, 4, 0, 0.20).item() == pytest.approx(0, abs=2e-7)
 
     # The exact angular minimum and midpoint fall between Cartesian voxels.
     features = simulation_parameters["specimens"]["siemens-star"]["features"]

@@ -117,7 +117,7 @@
       ],
       "features": {
         "radius_um": 12.8,
-        "thickness_um": 0.05,
+        "thickness_um": 0.35,
         "cycles": 100,
         "center_radius_fraction": 0.16572815184059708
       }
