@@ -1,7 +1,5 @@
 """Camera calibration inputs and independent simulated exposures."""
 
-from collections import defaultdict
-
 import pytest
 
 from opm_processing.simulation.backend import xp
@@ -39,18 +37,6 @@ def camera_draws(fluorescent_pixels, camera_calibration, exposure_ms):
     for i in range(len(draws)):
         draws[i] = digitize(expected, camera_calibration, seed=1024 + i)
     return draws
-
-
-@pytest.fixture(scope="session")
-def rms_by_exposure():
-    """Compare medians across optical settings separately by unit and exposure."""
-    results = defaultdict(list)
-    yield results
-    for (unit, exposure_ms), pairs in results.items():
-        observed, simulated = xp.median(xp.asarray(pairs), axis=0)
-        xp.testing.assert_allclose(
-            observed, simulated, rtol=0.10, atol=0, err_msg=f"{unit}, {exposure_ms} ms"
-        )
 
 
 @pytest.fixture

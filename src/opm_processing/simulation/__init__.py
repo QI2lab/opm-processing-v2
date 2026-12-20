@@ -78,9 +78,7 @@ def simulate_acquisition(
             scan_step_um=scan_step_um,
             roi_zx=roi,
         )
-        return capture_scan(
-            planes, camera, exposure_ms=exposure_ms, mode=mode, roi_zx=roi
-        )
+        return capture_scan(planes, camera, exposure_ms=exposure_ms, roi_zx=roi)
 
     frames = (to_host(frame) for roi in scene.positions for frame in capture_roi(roi))
     return save_simulation(

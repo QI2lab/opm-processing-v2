@@ -80,7 +80,6 @@ def capture_scan(
     camera: Camera,
     *,
     exposure_ms: float,
-    mode: ScanMode,
     roi_zx: tuple[int, int] = (0, 0),
     seed: int | None = None,
 ) -> xp.ndarray:

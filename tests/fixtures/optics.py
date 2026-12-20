@@ -120,7 +120,6 @@ def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
         optical_volume,
         camera_calibration,
         exposure_ms=exposure_ms,
-        mode="mirror",
         roi_zx=scene_roi[1],
     )
 

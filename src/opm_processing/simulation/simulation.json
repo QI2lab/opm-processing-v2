@@ -4,9 +4,7 @@
     "pixel_size_um": 0.115,
     "scan_step_um": 0.4,
     "angle_deg": 30.0,
-    "wavelength_um": 0.637,
     "numerical_aperture": 1.35,
-    "pixel_samples": 3,
     "psf_half_extent_zyx_um": [
       2.4,
       1.2,
@@ -61,20 +59,7 @@
         2.5,
         2.5
       ],
-      "features": {
-        "centers_xyz_um": [
-          [
-            -0.65,
-            -0.6,
-            -0.35
-          ],
-          [
-            0.7,
-            0.65,
-            0.4
-          ]
-        ]
-      }
+      "features": {}
     },
     "line-pairs": {
       "half_extent_zyx_um": [

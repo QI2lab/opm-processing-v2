@@ -70,7 +70,6 @@ def test_capture_order_and_seed(
         optical_volume,
         camera_calibration,
         exposure_ms=exposure_ms,
-        mode="mirror",
         roi_zx=roi,
         seed=0,
     )
