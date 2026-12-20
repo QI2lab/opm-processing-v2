@@ -27,6 +27,9 @@ to report, not permission to rewrite the algorithm.
 - Keep GPU diagnostics small. Do not replay full production ROIs or run large
   GPU workloads unless requested.
   Stop agent GPU work when the user needs the GPU for processing.
+- Every test must run the production code for the behavior under test. Limit
+  new test code to setup and assertions. Do not reimplement processing in
+  tests or change production code to support a test.
 - Do not delete or weaken tests, scientific tolerances, or checks to hide a
   failure. Do not substitute mocked numerical results. Report failed, skipped,
   interrupted, and incomplete validation accurately; lint/import checks do not
