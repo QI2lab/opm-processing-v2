@@ -1,4 +1,4 @@
-"""Illumination correction units against known detector response."""
+"""Check flatfield sampling, cache reuse, calibration inputs and correction arithmetic."""
 
 import hashlib
 
