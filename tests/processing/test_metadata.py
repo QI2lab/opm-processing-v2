@@ -3,9 +3,14 @@
 from itertools import product, repeat
 from pathlib import Path
 
+# Load the writer once before pyfakefs intercepts its imports in every case.
+import opm_v2.handlers.opm_data_handler  # noqa: F401
 import pytest
 import tensorstore as ts
 from fsspec.implementations.local import LocalFileSystem
+from opm_v2.handlers.iterative_data_handler import ITERATIVE_METADATA_KEY
+from opm_v2.utils.ao_policy import SEQUENTIAL_CORRECTIONS
+from opm_v2.utils.fluidics_program import FluidicsStep
 from tests.fixtures.optics import CHANNELS_NM, EXPOSURES_MS, SCAN_STEPS_UM
 from useq import MDAEvent
 
@@ -18,6 +23,30 @@ pytestmark = pytest.mark.unit
 
 POSITIONS_YZ = ((0, 0), (12, -3))
 LASER_POWERS = {488: 10.0, 637: 25.0}
+AO_SCHEDULES = (
+    "none",
+    "once at start",
+    "grid at start",
+    "at xyz position",
+    "at timepoints",
+    "grid at timepoints",
+)
+STARTING_CORRECTIONS = ("system flat", "last optimized", "factory flat", "zeros")
+AO_CHOICES = {
+    "metric": ("DCT", "localize_gauss_2d", "gauss_2d", "brightness", "fourier_ratio"),
+    "metric_acceptance": ("optimal", "zero", "accept all"),
+    "modes_to_optimize": (
+        "spherical first",
+        "all modes",
+        "focusing only",
+        "spherical only",
+        "stationary only",
+        "high order first",
+    ),
+    "daq_mode": ("confocal projection", "projection", "2d"),
+    "active_channel_id": ("488nm", "405nm", "561nm", "637nm", "730nm"),
+}
+CONFOCAL_AO = {"width_rows": 256, "offset_rows": 0.0}
 
 
 @pytest.fixture(scope="session")
@@ -27,7 +56,7 @@ def uniform_frame(camera_calibration):
 
 
 @pytest.fixture
-def acquisition_path(fs_module, monkeypatch, request):
+def acquisition_path(fs_module, monkeypatch, request, experiment):
     """Keep Python metadata and native TensorStore arrays in memory."""
     open_store = ts.open
 
@@ -45,7 +74,10 @@ def acquisition_path(fs_module, monkeypatch, request):
     monkeypatch.setattr(
         LocalFileSystem, "cat_file", lambda _, path, **_kwargs: Path(path).read_bytes()
     )
-    return Path(f"{request.node.callspec.id}.ome.zarr").resolve()
+    directory = Path(request.node.callspec.id).resolve()
+    if experiment is not None:
+        directory /= f"round_{experiment['round']:04}"
+    return directory / "images.ome.zarr"
 
 
 def acquisition_plans():
@@ -68,8 +100,110 @@ def acquisition_plans():
         labels = "-".join(f"{nm}nm-{ms}ms" for nm, ms in plan)
         name = f"{mode}-{step}um" if step is not None else mode
         yield pytest.param(
-            mode, step, sizes, plan, id=f"{name}-t{times}-p{positions}-{labels}"
+            mode,
+            step,
+            sizes,
+            plan,
+            None,
+            None,
+            None,
+            id=f"{name}-t{times}-p{positions}-{labels}",
         )
+
+
+def iterative_layouts():
+    """Describe each saved IMAGE/RUN with its original program and segment bounds."""
+    yield "standard", None, None
+    image = FluidicsStep(1, "IMAGE")
+    run = FluidicsStep(2, "RUN")
+    setup = FluidicsStep(2, "SETUP")
+    preamble = (FluidicsStep(1, "B01", time=0.5, pump=100), FluidicsStep(1, "PAUSE"))
+    for layout, program, row, start, end in (
+        ("single", (image,), 0, 0, 1),
+        ("consecutive", (image, run), 0, 0, 2),
+        ("consecutive", (image, run), 1, 0, 2),
+        ("initial-labeling", (*preamble, image), 2, 2, 3),
+        ("initial-setup", (setup, run), 1, 1, 2),
+        ("checkpoint", (image, setup, run), 0, 0, 2),
+        ("checkpoint", (image, setup, run), 2, 2, 3),
+    ):
+        tag = {
+            "round": program[row].round,
+            "pump_units": "uL/min",
+            "time_units": "minutes",
+        }
+        experiment = {
+            **tag,
+            "program": [step.to_dict() for step in program],
+            "segment_start": start,
+            "segment_end": end,
+        }
+        yield f"{layout}-row{row}", experiment, {**tag, "program_row": row}
+
+
+def ao_plans():
+    """Cross acquisition policies and vary the remaining AO choices individually."""
+    defaults = {
+        **{key: choices[0] for key, choices in AO_CHOICES.items()},
+        "ao_mode": "once at start",
+        "starting_correction": "system flat",
+        "sequential_correction": SEQUENTIAL_CORRECTIONS[0],
+        "num_iterations": 2,
+        "num_mode_samples": 3,
+        "num_averaged_frames": 3,
+        "mode_delta": 0.3,
+        "mode_alpha": 0.5,
+        "metric_precision": 10,
+        "num_scan_positions": 3,
+        "num_tile_positions": 3,
+        "time_interval": 6,
+        "exposure_ms": 250.0,
+        "image_mirror_range_um": 100.0,
+        "active_channel_power": 10.0,
+        "alignment_refocus_every_n_modes": 0,
+    }
+    channels = tuple(zip(CHANNELS_NM, EXPOSURES_MS, strict=True))
+    for mode, schedule, start, policy, (layout, experiment, event) in product(
+        ("mirror", "stage", "projection"),
+        AO_SCHEDULES,
+        STARTING_CORRECTIONS,
+        SEQUENTIAL_CORRECTIONS,
+        iterative_layouts(),
+    ):
+        ao = {
+            **defaults,
+            "ao_mode": schedule,
+            "starting_correction": start,
+            "sequential_correction": policy,
+        }
+        sizes = {"t": 2, "p": 2}
+        step = None
+        if mode != "projection":
+            sizes["z"] = 3
+            step = SCAN_STEPS_UM[0]
+        sizes["c"] = len(channels)
+        yield pytest.param(
+            mode,
+            step,
+            sizes,
+            channels,
+            ao,
+            experiment,
+            event,
+            id=f"{mode}-{layout}-{schedule}-{start}-{policy}".replace(" ", "-"),
+        )
+    for key, choices in AO_CHOICES.items():
+        for value in choices[1:]:
+            yield pytest.param(
+                "projection",
+                None,
+                {"t": 1, "p": 1, "c": 2},
+                channels,
+                {**defaults, key: value},
+                None,
+                None,
+                id=f"ao-{key}-{value}".replace(" ", "-"),
+            )
 
 
 @pytest.fixture
@@ -82,6 +216,9 @@ def saved_acquisition(
     step,
     sizes,
     channels,
+    ao,
+    experiment,
+    event,
 ):
     """Write a uniform frame for each exposure in acquisition order."""
     camera = camera_calibration
@@ -97,6 +234,11 @@ def saved_acquisition(
         )
     elif mode == "mirror":
         daq["image_mirror_step_um"] = step
+    configuration = {}
+    event_metadata = {}
+    if experiment is not None:
+        configuration["iterative_experiment"] = experiment
+        event_metadata[ITERATIVE_METADATA_KEY] = event
     events = []
     for indices in product(*map(range, sizes.values())):
         index = dict(zip(sizes, indices, strict=True))
@@ -108,6 +250,7 @@ def saved_acquisition(
                 index=index,
                 exposure=ms,
                 metadata={
+                    **event_metadata,
                     "DAQ": {**daq, "current_channel": f"{nm}nm"},
                     "Stage": {"x_pos": x, "y_pos": y, "z_pos": z},
                     "Camera": {
@@ -130,6 +273,8 @@ def saved_acquisition(
             "channel_powers": [LASER_POWERS[nm] for nm in CHANNELS_NM],
         },
     }
+    if ao is not None:
+        config.update(AO=ao, confocal_ao=CONFOCAL_AO)
     if sizes["p"] > 1:
         depth, lateral = simulation_parameters["lab_scenes"]["overlap_zx"]
         config["Positions"] = {"z_axis_overlap": depth, "tile_axis_overlap": lateral}
@@ -140,11 +285,13 @@ def saved_acquisition(
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
         pixel_size_um=microscope["pixel_size_um"],
-        acquisition_metadata={"acq_config": config},
+        acquisition_metadata={"acq_config": config, **configuration},
     )
 
 
-@pytest.mark.parametrize("mode,step,sizes,channels", list(acquisition_plans()))
+@pytest.mark.parametrize(
+    "mode,step,sizes,channels,ao,experiment,event", [*acquisition_plans(), *ao_plans()]
+)
 def test_acquisition_metadata(
     saved_acquisition,
     camera_calibration,
@@ -153,8 +300,11 @@ def test_acquisition_metadata(
     step,
     sizes,
     channels,
+    ao,
+    experiment,
+    event,
 ):
-    """Round-trip scan geometry, timing, channel settings and detector calibration."""
+    """Round-trip scan, detector, channel, AO and iterative settings for each store."""
     metadata = load_acquisition_metadata(saved_acquisition)
     camera = camera_calibration
     microscope = simulation_parameters["microscope"]
@@ -162,6 +312,10 @@ def test_acquisition_metadata(
     assert metadata.path == saved_acquisition
     assert metadata.storage_format == "opm-v2-ome-zarr-v3"
     assert metadata.mode == mode
+    assert metadata.ao_config == ao
+    assert metadata.confocal_ao == (CONFOCAL_AO if ao is not None else None)
+    assert metadata.iterative_experiment == experiment
+    assert metadata.iterative_event == event
     assert metadata.is_2d == (mode == "projection")
     assert metadata.acquisition_order == tuple(sizes)
     assert metadata.axes == tuple("tpcyx" if mode == "projection" else "tpczyx")
