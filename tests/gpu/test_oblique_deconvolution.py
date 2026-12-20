@@ -1,5 +1,7 @@
 """Compare oblique RLGC output with unblurred fluorescence on the 0.4 µm grid."""
 
+from dataclasses import replace
+
 import pytest
 from yaozarrs import open_group
 
@@ -101,20 +103,28 @@ def _reconstruct(raw, metadata, kernel, response, n_scans):
     return xp.asarray(result[start : start + n_scans], dtype=xp.float64)
 
 
-def _total_variation(recovered, truth):
-    """Compare the two normalized spatial distributions over every voxel."""
-    assert recovered.shape == truth.shape
-    for volume in (recovered, truth):
+def _distances(first, repeat, truth):
+    """Measure both recovery errors and their paired full-volume total variation."""
+    assert first.shape == repeat.shape == truth.shape
+    for volume in (first, repeat, truth):
         total = volume.sum()
         assert xp.isfinite(total) and total > 0
         assert (volume >= 0).all()
         volume /= total
-    return float(xp.abs(recovered - truth).sum() / 2)
+
+    def tv(a, b):
+        return float(xp.abs(a - b).sum() / 2)
+
+    return {
+        "first_truth": tv(first, truth),
+        "repeat_truth": tv(repeat, truth),
+        "first_repeat": tv(first, repeat),
+    }
 
 
 @pytest.mark.integration
 def test_oblique_deconvolution(
-    simulated_scan_path,
+    simulated_scan_pair,
     scene_name,
     optical_settings,
     exposure_ms,
@@ -124,11 +134,16 @@ def test_oblique_deconvolution(
     oblique_psf,
     request,
 ):
-    """Report full-volume total variation against the object for every position."""
-    root = open_group(simulated_scan_path)
-    metadata = inspect_acquisition(simulated_scan_path, root=root)
+    """Compare two camera draws with the same unblurred object at each position."""
+    path, repeat_path = simulated_scan_pair
+    root = open_group(path)
+    repeat_root = open_group(repeat_path)
+    metadata = inspect_acquisition(path, root=root)
+    repeat_metadata = inspect_acquisition(repeat_path, root=repeat_root)
+    assert replace(repeat_metadata, path=metadata.path) == metadata
     step, profile, nm = optical_settings
     config = root.attrs["opm_v2"]["configuration"]
+    assert repeat_root.attrs["opm_v2"]["configuration"] == config
     assert (config["target"], config["profile"]) == (scene_name, profile)
     assert (metadata.mode, metadata.scan_axis_step_um) == (scan_mode, step)
     (channel,) = metadata.channels
@@ -146,11 +161,16 @@ def test_oblique_deconvolution(
     response = to_host((columns * width / len(x)).astype(xp.float32))
     kernel = oblique_psf(metadata)
     source = open_acquisition_datastore(metadata)
+    repeat_source = open_acquisition_datastore(repeat_metadata)
     for position, roi in enumerate(scene.positions):
         raw = source[0, position, 0].read().result()
-        recovered = _reconstruct(raw, metadata, kernel, response, len(scans))
+        new_raw = repeat_source[0, position, 0].read().result()
+        assert memoryview(raw) != memoryview(new_raw)
+        first = _reconstruct(raw, metadata, kernel, response, len(scans))
+        repeat = _reconstruct(new_raw, repeat_metadata, kernel, response, len(scans))
         truth = _oblique_truth(scene, roi, axes, simulation_parameters)
-        distance = _total_variation(recovered, truth)
-        del raw, recovered, truth
-        request.node.user_properties.append((f"tv_position_{position}", distance))
-        print(f"{simulated_scan_path.name}  position={position}  TV={distance:.8g}")
+        distances = _distances(first, repeat, truth)
+        del raw, new_raw, first, repeat, truth
+        for key, value in distances.items():
+            request.node.user_properties.append((f"tv_{key}_{position}", value))
+        print(f"{path.name}  position={position}  TV={distances}")

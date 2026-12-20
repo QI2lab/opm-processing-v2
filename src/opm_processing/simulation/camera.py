@@ -77,11 +77,14 @@ def capture_scan(
     exposure_ms: float,
     mode: ScanMode,
     roi_zx: tuple[int, int] = (0, 0),
+    seed: int | None = None,
 ) -> xp.ndarray:
-    """Digitize a full ROI in raw scan order with a reproducible per-ROI noise stream."""
+    """Digitize in raw order, using the exposure-based seed unless a draw is specified."""
     if mode == "stage":
         planes = planes[::-1]
-    rng = xp.random.default_rng((round(exposure_ms * 1000), *roi_zx))
+    if seed is None:
+        seed = round(exposure_ms * 1000)
+    rng = xp.random.default_rng((seed, *roi_zx))
     return xp.stack(
         [capture(plane, camera, exposure_ms=exposure_ms, rng=rng) for plane in planes]
     )
