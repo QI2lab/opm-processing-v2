@@ -1023,6 +1023,24 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def load_acquisition_metadata(
+    root_path: Path,
+    *,
+    plane_period_ms: float | None = None,
+    manifest: LiveManifest | None = None,
+) -> AcquisitionMetadata:
+    """Read OME-Zarr metadata without opening the pixel arrays.
+
+    After a live wait, apply the controller's geometry and calibration before
+    checking any supplied plane period against the recorded camera timing.
+    """
+    acquisition = inspect_acquisition(root_path)
+    if manifest is not None:
+        acquisition = manifest.apply(acquisition)
+    period_s = None if plane_period_ms is None else plane_period_ms / 1000
+    return acquisition.with_plane_period(period_s)
+
+
 def open_live_acquisition(
     root_path: Path,
 ) -> tuple[AcquisitionMetadata, LiveManifest, Path]:
@@ -1692,15 +1710,14 @@ def process(
             ZarrTileReadiness(acquisition), manifest, log_path, sleeper=time.sleep
         ):
             pass
-        # Refresh metadata after the controller has finished writing, then keep
-        # its manifest geometry and calibration for the ordinary offline path.
-        acquisition = manifest.apply(inspect_acquisition(acquisition.path))
+        acquisition = load_acquisition_metadata(
+            acquisition.path, plane_period_ms=plane_period_ms, manifest=manifest
+        )
         print("Live acquisition completed; starting offline processing.")
     else:
-        acquisition = inspect_acquisition(root_path)
-    acquisition = acquisition.with_plane_period(
-        None if plane_period_ms is None else plane_period_ms / 1000
-    )
+        acquisition = load_acquisition_metadata(
+            root_path, plane_period_ms=plane_period_ms
+        )
     root_path = acquisition.path
     opm_mode = acquisition.mode.casefold()
     sizes = acquisition.index_sizes
