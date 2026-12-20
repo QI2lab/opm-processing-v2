@@ -33,7 +33,7 @@
 $run = Join-Path 'F:\temp' ("opm-simulation-" + [guid]::NewGuid())
 uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_optics.py tests/cpu/test_camera_simulation.py tests/cpu/test_saving.py tests/cpu/test_datastore.py tests/cpu/test_camera_correction.py --basetemp $run -q
 
-# GPU deconvolution at 0.4 µm. Save one independent camera repeat and report NRMSE on fluorescent voxels.
+# Report the in-object signal fraction for both draws at 0.4 µm, before and after RLGC.
 $repeat = Join-Path 'F:\temp' ("opm-repeat-" + [guid]::NewGuid())
 uv run --no-sync python -m pytest tests/gpu/test_oblique_deconvolution.py --simulation-dir $run --basetemp $repeat --junitxml "$repeat.xml" -q -s
 

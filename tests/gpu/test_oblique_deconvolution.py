@@ -75,13 +75,10 @@ def _oblique_truth(scene, roi, axes, config, camera):
     return truth
 
 
-def _reconstruct(raw, metadata, kernel, response, n_scans):
-    """Restore scan direction and retain the common centered 0.4 µm extent."""
+def _reconstruct(image, metadata, kernel, response, n_scans):
+    """Deconvolve the calibrated scan and retain the centered 0.4 µm extent."""
     from opm_processing.imageprocessing.rlgc import rlgc
 
-    image = camera_correct(raw, metadata.camera_offset, metadata.camera_conversion)
-    if metadata.scan_axis_reversed:
-        image = image[::-1]
     factor = scan_upsample_from_metadata(metadata)
     assert metadata.scan_axis_step_um / factor == pytest.approx(0.4)
     result = rlgc(
@@ -92,39 +89,25 @@ def _reconstruct(raw, metadata, kernel, response, n_scans):
         scan_upsample_factor=factor,
         boundary="reflect" if factor == 1 else "zero",
     )
-    assert result.shape == ((len(raw) - 1) * factor + 1, *raw.shape[1:])
+    assert result.shape == ((len(image) - 1) * factor + 1, *image.shape[1:])
     # The simulator rounds each half-scan out to a whole acquired interval.
     extra = len(result) - n_scans
     assert extra >= 0 and extra % 2 == 0
     start = extra // 2
-    return xp.asarray(result[start : start + n_scans], dtype=xp.float64)
+    return result[start : start + n_scans]
 
 
-def _distances(first, repeat, truth):
-    """Measure normalized RMSE on the unblurred object's fluorescent pixels."""
-    assert first.shape == repeat.shape == truth.shape
-    features = truth > 0
-
-    def distribution(volume):
-        assert xp.isfinite(volume).all()
-        assert (volume >= 0).all()
-        values = volume[features]
-        total = values.sum()
-        assert xp.isfinite(total) and total > 0
-        return values / total
-
-    first, repeat, truth = map(distribution, (first, repeat, truth))
-    # The common sqrt(pixel count) cancels in RMSE / RMS(truth).
-    scale = xp.linalg.norm(truth)
-
-    def nrmse(a, b):
-        return float(xp.linalg.norm(a - b) / scale)
-
-    return {
-        "first_truth": nrmse(first, truth),
-        "repeat_truth": nrmse(repeat, truth),
-        "first_repeat": nrmse(first, repeat),
-    }
+def _in_object_fraction(volume, features):
+    """Return the fraction of the entire volume's signal on the known object."""
+    assert volume.shape == features.shape
+    volume = xp.asarray(volume)
+    assert xp.isfinite(volume).all()
+    assert (volume >= 0).all()
+    total = volume.sum(dtype=xp.float64)
+    inside = volume[features].sum(dtype=xp.float64)
+    assert xp.isfinite(total) and total > 0
+    assert inside > 0
+    return float(inside / total)
 
 
 @pytest.mark.integration
@@ -140,7 +123,7 @@ def test_oblique_deconvolution(
     oblique_psf,
     request,
 ):
-    """Compare two camera draws with the same unblurred object at each position."""
+    """Measure both draws on the same object, using only native 0.4 µm camera baselines."""
     path, repeat_path = simulated_scan_pair
     root = open_group(path)
     repeat_root = open_group(repeat_path)
@@ -172,13 +155,24 @@ def test_oblique_deconvolution(
         raw = source[0, position, 0].read().result()
         new_raw = repeat_source[0, position, 0].read().result()
         assert memoryview(raw) != memoryview(new_raw)
-        first = _reconstruct(raw, metadata, kernel, response, len(scans))
-        repeat = _reconstruct(new_raw, repeat_metadata, kernel, response, len(scans))
         truth = _oblique_truth(
             scene, roi, axes, simulation_parameters, camera_calibration
         )
-        distances = _distances(first, repeat, truth)
-        del raw, new_raw, first, repeat, truth
-        for key, value in distances.items():
-            request.node.user_properties.append((f"nrmse_{key}_{position}", value))
-        print(f"{path.name}  position={position}  NRMSE={distances}")
+        assert xp.isfinite(truth).all() and (truth >= 0).all()
+        features = truth > 0
+        del truth
+        fractions = {}
+        for draw, data in (("first", raw), ("repeat", new_raw)):
+            image = camera_correct(
+                data, metadata.camera_offset, metadata.camera_conversion
+            )
+            if metadata.scan_axis_reversed:
+                image = image[::-1]
+            if step == TARGET_SCAN_STEP_UM:
+                fractions[f"camera_{draw}"] = _in_object_fraction(image, features)
+            result = _reconstruct(image, metadata, kernel, response, len(scans))
+            fractions[f"rlgc_{draw}"] = _in_object_fraction(result, features)
+            del image, result
+        for key, value in fractions.items():
+            request.node.user_properties.append((f"fraction_{key}_{position}", value))
+        print(f"{path.name}  position={position}  in_object={fractions}")
