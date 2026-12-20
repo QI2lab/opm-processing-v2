@@ -15,7 +15,6 @@ CHANNELS_NM = (488, 637)
 PROFILES = ("uniform", "edge-taper", "edge-taper-dip")
 SCAN_STEPS_UM = (0.4, 0.8, 1.2)
 EXPOSURES_MS = (0.5, 10.0)
-SCAN_MODES = ("mirror", "stage")
 
 
 def freeze_metadata(value):
@@ -90,12 +89,6 @@ def exposure_ms(request):
     return request.param
 
 
-@pytest.fixture(scope="module", params=SCAN_MODES)
-def scan_mode(request):
-    """Select the acquisition mode recorded by opm-v2."""
-    return request.param
-
-
 @pytest.fixture(scope="package")
 def lab_scene(lab_scene_factory, scene_roi):
     """Use the same specimen for the camera scan and the feature mask."""
@@ -104,7 +97,7 @@ def lab_scene(lab_scene_factory, scene_roi):
 
 @pytest.fixture(scope="package")
 def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
-    """Reuse one full fine-grid ROI across both exposures and scan directions."""
+    """Reuse one full fine-grid ROI across both exposures."""
     from opm_processing.simulation.optics import render_scan
 
     step, profile, nm = optical_settings
@@ -119,17 +112,15 @@ def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters
 
 
 @pytest.fixture(scope="module")
-def camera_volume(
-    optical_volume, camera_calibration, scene_roi, exposure_ms, scan_mode
-):
-    """Digitize the complete ROI in raw acquisition order."""
+def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
+    """Digitize the complete ROI in optical plane order."""
     from opm_processing.simulation.camera import capture_scan
 
     return capture_scan(
         optical_volume,
         camera_calibration,
         exposure_ms=exposure_ms,
-        mode=scan_mode,
+        mode="mirror",
         roi_zx=scene_roi[1],
     )
 

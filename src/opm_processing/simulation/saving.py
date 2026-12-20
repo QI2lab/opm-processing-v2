@@ -27,7 +27,7 @@ def _camera_events(
     camera: Camera,
     angle: float,
 ) -> list[MDAEvent]:
-    """Record positive stage X motion opposite image Y and fixed mirror-stage positions."""
+    """Record stage X opposite image Y or a fixed stage for mirror scans."""
     from useq import MDAEvent
 
     step_key = "scan_axis_step_um" if mode == "stage" else "image_mirror_step_um"
@@ -54,7 +54,7 @@ def _camera_events(
                         },
                         "OPM": {"angle_deg": angle},
                         "Stage": {
-                            "x_pos": float(scan) if mode == "stage" else 0.0,
+                            "x_pos": -float(scan) if mode == "stage" else 0.0,
                             "y_pos": float(scene.roi_x_um[x]),
                             "z_pos": -float(scene.roi_z_um[z]),
                         },

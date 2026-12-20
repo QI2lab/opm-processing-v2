@@ -84,9 +84,7 @@ def capture_scan(
     roi_zx: tuple[int, int] = (0, 0),
     seed: int | None = None,
 ) -> xp.ndarray:
-    """Digitize in raw order, using the exposure-based seed unless a draw is specified."""
-    if mode == "stage":
-        planes = planes[::-1]
+    """Digitize a complete scan with a reproducible noise stream per ROI."""
     if seed is None:
         seed = round(exposure_ms * 1000)
     rng = xp.random.default_rng((seed, *roi_zx))

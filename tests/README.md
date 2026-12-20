@@ -25,7 +25,7 @@
 | Exposure | 0.5 and 10 ms |
 | Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
-| Scan modes | Mirror and stage |
+| Camera correction | Point sources, 1,024 independent camera draws per setting |
 
 ## Run tests
 

@@ -49,7 +49,7 @@ def simulate_acquisition(
     exposure_ms
         Camera integration time in milliseconds.
     mode
-        Mirror or stage acquisition order, specified as "mirror" or "stage".
+        Acquisition mode, "mirror" or "stage".
     config
         Physical settings. Defaults to the packaged configuration.
 

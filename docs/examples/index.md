@@ -10,7 +10,7 @@ uv pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209
 ```
 
 Run the following with `uv run --no-sync python` to write one complete 3D scan.
-Use `"spheres"` for the 4 × 4 mosaic and `"stage"` for stage acquisition order.
+Use `"spheres"` for the 4 × 4 mosaic and `"stage"` for a stage acquisition.
 
 ```python
 from pathlib import Path
