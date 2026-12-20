@@ -58,8 +58,8 @@ Stage acquisitions recorded with the qi2lab OrcaFusionBT camera use the stored
 58-column gain measurement at sensor columns `1297:1355`. The recorded camera ROI
 origin places it within the raw image: an origin of 201 gives raw columns
 `1096:1154`. Subsequent software ROI crops retain those detector coordinates.
-Other cameras require an explicit response. Ordinary processing divides out the
-gain; deconvolution includes it once in the existing detector-response operator.
+Other cameras require an explicit response. Camera correction divides out the
+gain before illumination correction and deconvolution.
 Flatfields are reusable only with the same detector gain, so enabling or changing
 the correction requires a new BaSiC fit. Previously completed channels retain
 their recorded calibration and must be reprocessed to acquire the correction.
@@ -188,12 +188,9 @@ normalized to unit sum. Supplying measured `--decon-psf-paths` bypasses theoreti
 generation. Explicit optical calibration takes precedence over defaults. An
 unresolvable channel wavelength requires emission calibration or a measured PSF.
 
-Flatfield and measured detector-X response enter the forward model
-`A(x)=F*convolution(x)` and its sensitivity-normalized adjoint. They are not
-divided into noisy measurements before deconvolution or applied again afterward.
-This detector-response model approximates excitation flatfields, which physically
-act before emission blur. Without deconvolution, calibration and flatfield division
-retain their usual order.
+The processing pipeline passes the camera- and illumination-corrected image to
+RLGC with `detector_response=None`. Each mirror plane uses its matching flatfield
+in acquisition order before scan reversal.
 
 The single `rlgc` solver supports planar, native and undersampled reconstruction.
 Native observations use symmetric PSF halos and a free padded reconstruction,

@@ -47,10 +47,8 @@ estimating illumination or processing images. See the
 objective defaults and channel wavelengths; recorded PSF calibration overrides
 these defaults. Combined channels such as `561 + 637` use the longest wavelength
 for their single PSF. As-acquired stores need no processing-specific PSF metadata.
-With deconvolution, camera-calibrated detector estimates retain their precision
-during splitting, and flatfield and detector-gain responses enter the solver's
-measurement model. Without deconvolution, correction still divides the
-calibrated floating-point image by these responses before deskewing.
+Camera correction applies the detector gain. Illumination correction divides
+the calibrated image by the flatfield before optional RLGC and deskewing.
 
 The default saved pixels are clipped uint16 values. `--save-float32` retains
 fractional calibrated intensities. `--z-downsample-level` controls the integer

@@ -13,7 +13,7 @@ Measured PSFs must be sampled at the inferred reconstruction spacing.
 | --- | --- |
 | `--batch` | Recursively process raw acquisitions beneath the parent directory, in sorted folder order. Other options apply to every acquisition. Zarr contents and processed stores are excluded. |
 | `--deconvolve` | Apply RLGC deconvolution before deskewing. |
-| `--flatfield-correction` | Include illumination in the deconvolution measurement model, or divide calibrated data by it when deconvolution is disabled. |
+| `--flatfield-correction` | Divide the camera-corrected image by the flatfield before optional deconvolution. |
 | `--save-float32` | Preserve fractional intensities in float32 output. |
 | `--skip-empty-below VALUE` | Zero channel tiles with insufficient signal above this intensity. |
 | `--skip-empty-min-signal-fraction VALUE` | Required fraction above the cutoff; default 0.01. |
@@ -75,5 +75,3 @@ edge wraparound. This padding remains enabled even if the array solver's native
 The photon-GC solver revision is recorded with the processing configuration.
 Resume rejects incompatible solver configurations; start a fresh output or
 intentionally overwrite instead.
-Processing without deconvolution retains its existing calibration and flatfield
-behavior.

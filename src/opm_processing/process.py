@@ -2132,6 +2132,8 @@ def process_skewed(
             }
         ),
     }
+    if deconvolve and (flatfield_correction or detector_gain_x is not None):
+        processing_configuration["deconvolution"]["input"] = "corrected"
     if decon_scan_upsample > 1:
         processing_configuration["deconvolution"].update(
             scan_upsample_factor=int(decon_scan_upsample),
@@ -2520,7 +2522,7 @@ def process_skewed(
                     camera_offset,
                     camera_conversion,
                     detector_x_offset=detector_x_offset,
-                    detector_gain_x=None if deconvolve else detector_gain_x,
+                    detector_gain_x=detector_gain_x,
                 )
                 if tile_is_empty(
                     signal_mask,
@@ -2555,32 +2557,15 @@ def process_skewed(
                             )
                         )
                     continue
-                if deconvolve:
-                    camera_corrected_data = camera_calibrated_data
-                    decon_response = np.asarray(illumination, dtype=np.float32)
-                    if detector_gain_x is not None:
-                        gain = detector_gain_x[
-                            detector_x_offset : detector_x_offset + raw_data.shape[-1]
-                        ]
-                        decon_response = decon_response * gain
-                else:
-                    camera_corrected_data = illumination_correct(
-                        camera_calibrated_data,
-                        illumination,
-                    )
-                if scan_axis_reversed:
-                    camera_corrected_data = np.flip(camera_corrected_data, axis=0)
-                    if deconvolve and decon_response.ndim == 3:
-                        decon_response = decon_response[::-1]
-
-                stop = -flyback_crop if flyback_crop is not None else None
-                deskew_input = (
-                    camera_corrected_data
-                    if skewed_roi is not None
-                    else camera_corrected_data[excess_scan_positions:stop]
+                deskew_input = illumination_correct(
+                    camera_calibrated_data, illumination
                 )
-                if skewed_roi is None and deconvolve and decon_response.ndim == 3:
-                    decon_response = decon_response[excess_scan_positions:stop]
+                del raw_data, camera_calibrated_data
+                if scan_axis_reversed:
+                    deskew_input = np.flip(deskew_input, axis=0)
+                if skewed_roi is None:
+                    stop = -flyback_crop if flyback_crop is not None else None
+                    deskew_input = deskew_input[excess_scan_positions:stop]
                 factor = decon_scan_upsample if deconvolve else 1
                 fine_shape = (
                     (deskew_input.shape[0] - 1) * factor + 1,
@@ -2611,9 +2596,6 @@ def process_skewed(
                     crop_yx,
                     max_projection,
                 )
-                # Raw/calibration arrays no longer used independently can be
-                # released before allocating deskew output or parked RLGC state.
-                del raw_data, camera_calibrated_data, camera_corrected_data
                 if deconvolve:
                     # One pending CPU chunk overlaps the next GPU continuation.
                     # Waiting before submission bounds retained source buffers.
@@ -2644,14 +2626,13 @@ def process_skewed(
                             on_successful_crop_scan=partial(
                                 setattr, decon_chunk_state, "crop_scan"
                             ),
-                            detector_response=decon_response,
                             read_noise=decon_read_noise,
                             scan_upsample_factor=factor,
                             boundary="reflect" if decon_scan_upsample == 1 else "zero",
                             on_reconstructed_chunk=submit_reconstruction,
                         )
                         has_signal = pending.result() if pending is not None else False
-                    del submit_reconstruction, pending, decon_response
+                    del submit_reconstruction, pending
                 else:
                     has_signal = consume_reconstruction(deskew_input, 0, fine_shape[0])
                 if crop_yx is not None and crop_yx[1] - crop_yx[0] < target.shape[1]:
@@ -2990,6 +2971,8 @@ def process_projection(
             }
         ),
     }
+    if deconvolve and (flatfield_correction or detector_gain_x is not None):
+        processing_configuration["deconvolution"]["input"] = "corrected"
     if resume and output_path.exists():
         output_collection = open_resume_collection(
             output_path,
@@ -3096,7 +3079,7 @@ def process_projection(
                 raw_data,
                 camera_offset,
                 camera_conversion,
-                detector_gain_x=None if deconvolve else detector_gain_x,
+                detector_gain_x=detector_gain_x,
             )
 
             if tile_is_empty(
@@ -3113,27 +3096,20 @@ def process_projection(
                     ts_store[pos_idx][t_idx, chan_idx].write(output_dtype.type(0))
                 )
                 continue
+            image = illumination_correct(
+                camera_calibrated_data, flatfields[0, chan_idx]
+            )
+            del raw_data, camera_calibrated_data
             if deconvolve:
-                deconvolved_data = rlgc(
-                    image=camera_calibrated_data,
+                image = rlgc(
+                    image=image,
                     psf=np.asarray(psfs[chan_idx]),
                     gpu_id=decon_gpu_id,
                     verbose=decon_verbose,
                     safe_mode=not eager_deconvolution,
-                    detector_response=flatfields[0, chan_idx, :]
-                    * (1 if detector_gain_x is None else detector_gain_x),
                     read_noise=decon_read_noise,
                 )
-            else:
-                deconvolved_data = illumination_correct(
-                    camera_calibrated_data,
-                    flatfields[0, chan_idx, :],
-                )
-
-            formatted = format_processed_output(
-                deconvolved_data,
-                save_float32,
-            )
+            formatted = format_processed_output(image, save_float32)
             if not np.any(formatted):
                 zero_channels.add((int(t_idx), int(pos_idx), int(chan_idx)))
             tile_writes.append(ts_store[pos_idx][t_idx, chan_idx].write(formatted))
