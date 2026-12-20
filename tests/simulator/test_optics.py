@@ -3,18 +3,44 @@
 from dataclasses import replace
 
 import pytest
-from tests.fixtures.optics import CHANNELS_NM, SCAN_STEPS_UM
+from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
 
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.lab_scene import point_sources
 from opm_processing.simulation.optics import (
     detection_psf,
+    illumination_profile,
     light_sheet,
     oblique_psf,
+    point_photon_rates,
     render_scan,
+    sheet_geometry,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_lateral_illumination(simulation_parameters, profile):
+    """Check the field center, half-depth of the dip, quarter width and edge."""
+    config = simulation_parameters
+    width = config["camera_shape_yx"][1] * config["microscope"]["pixel_size_um"]
+    optics = config["optics"]
+    x = width * xp.asarray([0, optics["dip_fwhm_fraction"] / 2, 0.25, 0.5])
+    power = illumination_profile(x, width, profile, config)
+    xp.testing.assert_array_equal(
+        power, illumination_profile(-x, width, profile, config)
+    )
+
+    if profile == "uniform":
+        xp.testing.assert_array_equal(power, 1)
+    elif profile == "edge-taper":
+        edge = optics["edge_fraction"]
+        xp.testing.assert_allclose(power[[0, 2, 3]], [1, (1 + edge) / 2, edge])
+    else:
+        taper = illumination_profile(x, width, "edge-taper", config)
+        depth = optics["dip_depth"]
+        xp.testing.assert_allclose(power[:2] / taper[:2], [1 - depth, 1 - depth / 2])
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
@@ -107,3 +133,56 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
     expected = optics["source_rate_per_ms"] * power * response * pitch**2
     xp.testing.assert_allclose(central, expected, rtol=1e-3)
+
+
+@pytest.fixture(scope="session")
+def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings):
+    """Store the 30° projections and each isolated PSF peak before rendering."""
+    scene = lab_scene_factory("points")
+    x, y, z = scene.centers_xyz_um.T
+    positions = xp.column_stack((y - xp.sqrt(3.0) * z, 2 * z, x))
+    step, profile, nm = optical_settings
+    peaks = [
+        (indices, rate.argmax())
+        for indices, rate in point_photon_rates(
+            scene, simulation_parameters, step, profile, nm
+        )
+    ]
+    return positions, peaks
+
+
+@pytest.mark.parametrize(
+    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+)
+class TestDistributedPoints:
+    """Check the recorded grid and each sampled point in the same scan."""
+
+    def test_oblique_geometry(
+        self,
+        emitter_reference,
+        lab_scene,
+        optical_volume,
+        optical_settings,
+        simulation_parameters,
+    ):
+        """At 30°, the sheet crosses each point at s = y − √3 z."""
+        step, _, nm = optical_settings
+        scans = xp.stack([plane.scan_um for plane in optical_volume])
+        rows, x = optical_volume[0].row_um, optical_volume[0].x_um
+        pitch = simulation_parameters["microscope"]["fine_spacing_um"]
+        for axis, spacing in ((scans, step), (rows, pitch), (x, pitch)):
+            xp.testing.assert_allclose(xp.diff(axis), spacing)
+            xp.testing.assert_array_equal(axis, -axis[::-1])
+
+        positions, _ = emitter_reference
+        _, y, z = lab_scene.centers_xyz_um.T
+        distance, _, _ = sheet_geometry(y, z, scans[:, None], nm, simulation_parameters)
+        xp.testing.assert_allclose(distance, (scans[:, None] - positions[:, 0]) / 2)
+
+    def test_sampled_emitter_positions(self, emitter_reference, optical_volume):
+        """Locate each emitter in its own PSF window on the recorded grid."""
+        positions, peaks = emitter_reference
+        volume = xp.stack([plane.photons_per_ms for plane in optical_volume])
+        for center, (indices, expected) in zip(positions, peaks, strict=True):
+            observed = volume[indices]
+            assert observed.argmax() == expected, f"Emitter at {center} µm"
