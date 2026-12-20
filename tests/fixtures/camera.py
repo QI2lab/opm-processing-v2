@@ -1,7 +1,8 @@
 """Camera calibration inputs and independent simulated exposures."""
 
-import numpy as np
 import pytest
+
+from opm_processing.simulation.backend import to_host, xp
 
 
 @pytest.fixture(scope="package")
@@ -9,7 +10,6 @@ def fluorescent_pixels(
     lab_scene, simulation_parameters, optical_volume, camera_calibration
 ):
     """Select pixels covering the unblurred point sources before digitization."""
-    from opm_processing.simulation.backend import xp
     from opm_processing.simulation.camera import bin_photon_rate, bin_sensor_pixels
     from opm_processing.simulation.optics import _sample
 
@@ -28,7 +28,6 @@ def fluorescent_pixels(
 @pytest.fixture(scope="module")
 def camera_draws(fluorescent_pixels, camera_calibration, exposure_ms):
     """Draw independent exposures of the same features in optical scan order."""
-    from opm_processing.simulation.backend import to_host, xp
     from opm_processing.simulation.camera import digitize
 
     _, rates = fluorescent_pixels
@@ -43,10 +42,10 @@ def camera_draws(fluorescent_pixels, camera_calibration, exposure_ms):
 @pytest.fixture
 def camera_gain_profile():
     """Provide a prescribed nonuniform detector response for calibration tests."""
-    return np.linspace(0.7, 1.3, 1900, dtype=np.float32)
+    return xp.linspace(0.7, 1.3, 1900, dtype=xp.float32)
 
 
 @pytest.fixture
 def camera_codes():
     """All recorded uint16 values for physical gain, offset and saturation checks."""
-    return np.arange(65536, dtype=np.uint16).reshape(16, 16, 256)
+    return xp.arange(65536, dtype=xp.uint16).reshape(16, 16, 256)

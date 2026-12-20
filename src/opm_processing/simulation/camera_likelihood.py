@@ -13,10 +13,35 @@ import numpy as np
 from scipy.special import gammaln, log_ndtr, logsumexp, ndtri, xlogy
 from scipy.stats import poisson
 
+from opm_processing.simulation.backend import ndtr, xp
+
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
     from opm_processing.simulation.camera import Camera
+
+
+def read_noise_moments(
+    codes: xp.ndarray, calibrated: xp.ndarray, signal_e: float, camera: Camera
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray, xp.ndarray]:
+    """Integrate Gaussian read noise at a fixed charge over the ADC bins.
+
+    Supply all ADC codes and their calibrated values in matching order.
+    Return bin probabilities, mean squared ADC error in ADU², and the mean
+    and variance of the calibrated values. The charge excludes shot noise.
+    """
+    sigma_adu = camera.read_noise_e / camera.electrons_per_adu
+    delta = (
+        codes.astype(xp.float64)
+        - camera.offset_adu
+        - signal_e / camera.electrons_per_adu
+    )
+    probability = ndtr((delta + 0.5) / sigma_adu) - ndtr((delta - 0.5) / sigma_adu)
+    adc_variance = xp.sum(delta**2 * probability)
+    values = calibrated.astype(xp.float64)
+    mean = xp.sum(values * probability)
+    variance = xp.sum((values - mean) ** 2 * probability)
+    return probability, adc_variance, mean, variance
 
 
 def camera_log_likelihood(
