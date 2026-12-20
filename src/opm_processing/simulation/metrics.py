@@ -4,10 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
-from scipy.special import kl_div
-
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import special, xp
 
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
@@ -40,7 +37,7 @@ def poisson_log_ratio_moments(
     """Exact mean and variance of log p(N|lambda)/p(N|mu), N~Pois(lambda).
 
     Pixels are independent. Preserve impossible hypotheses and deterministic
-    dark pixels without introducing a photon floor. SciPy evaluates the KL loss.
+    dark pixels without introducing a photon floor.
 
     Parameters
     ----------
@@ -54,20 +51,22 @@ def poisson_log_ratio_moments(
     tuple[float, float]
         Expected total log-likelihood loss and its shot-noise variance.
     """
-    truth, predicted = np.broadcast_arrays(
-        np.asarray(expectation, dtype=np.float64),
-        np.asarray(prediction, dtype=np.float64),
+    truth, predicted = xp.broadcast_arrays(
+        xp.asarray(expectation, dtype=xp.float64),
+        xp.asarray(prediction, dtype=xp.float64),
     )
     if (
-        not np.isfinite(truth).all()
-        or not np.isfinite(predicted).all()
-        or np.any(truth < 0)
-        or np.any(predicted < 0)
+        not xp.isfinite(truth).all()
+        or not xp.isfinite(predicted).all()
+        or xp.any(truth < 0)
+        or xp.any(predicted < 0)
     ):
         raise ValueError("Photon rates must be finite and nonnegative")
-    if np.any((truth > 0) & (predicted == 0)):
+    if xp.any((truth > 0) & (predicted == 0)):
         return float("inf"), float("inf")
     positive = truth > 0
     rate, alternative = truth[positive], predicted[positive]
-    log_ratio = np.log(rate) - np.log(alternative)
-    return float(kl_div(truth, predicted).sum()), float(np.sum(rate * log_ratio**2))
+    log_ratio = xp.log(rate) - xp.log(alternative)
+    return float(special.kl_div(truth, predicted).sum()), float(
+        xp.sum(rate * log_ratio**2)
+    )
