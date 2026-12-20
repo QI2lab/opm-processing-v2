@@ -40,6 +40,7 @@ uv run --no-sync python -m pytest tests/cpu/test_lab_scene.py tests/cpu/test_opt
 | opm-v2 frame streaming and metadata | CPU `test_saving.py` |
 | Raw datastore integrity, acquisition metadata and saved camera bytes | `test_datastore.py` |
 | Corrected photon counts at known fluorescent features | `test_camera_correction.py` |
+| Fraction of signal inside the fluorescent object before and after RLGC | GPU `test_oblique_deconvolution.py` |
 | Consensus, stopping criteria and KL divergence | GPU `test_rlgc_physics.py` and `test_gpu_processing.py` |
 | Count splitting | GPU `test_photon_splitting.py` |
 | Calibrated reconstruction inputs | GPU `test_rlgc_detector_response.py` |

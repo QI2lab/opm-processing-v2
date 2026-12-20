@@ -49,8 +49,8 @@ def oblique_psf(simulation_parameters):
     return kernel
 
 
-def _oblique_truth(scene, roi, axes, config, camera):
-    """Sample the unblurred object at each scan and bin it like a camera plane."""
+def _object_mask(scene, roi, axes, config, camera):
+    """Select nonzero camera pixels from the unblurred object at each scan."""
     microscope = config["microscope"]
     pitch = microscope["fine_spacing_um"]
     scans, rows, columns = axes
@@ -64,15 +64,24 @@ def _oblique_truth(scene, roi, axes, config, camera):
     xs = slice(x.searchsorted(-x_limit), x.searchsorted(x_limit, side="right"))
     density = xp.ascontiguousarray(scene.density[zs, :, xs], dtype=xp.float32)
     local_axes = z[zs], y, x[xs]
-    truth = xp.empty((len(scans), *camera.shape_yx), dtype=xp.float64)
+    mask = xp.empty((len(scans), *camera.shape_yx), dtype=bool)
     for i, scan in enumerate(scans):
         plane = _sample(
             density, local_axes, (scan.reshape(1), rows, columns), microscope
         )
         # Match optical_scan's removal of negative interpolation roundoff.
         xp.maximum(plane, 0, out=plane)
-        truth[i] = bin_sensor_pixels(plane[0], camera)
-    return truth
+        binned = bin_sensor_pixels(plane[0], camera)
+        assert xp.isfinite(binned).all() and (binned >= 0).all()
+        mask[i] = binned > 0
+    return mask
+
+
+def _detector_response(x, width_um, width, profile, config):
+    """Average the known dimensionless illumination over each camera column."""
+    light = illumination_profile(x, width_um, profile, config)
+    columns = pixel_weights(len(x), width) @ light.astype(xp.float64)
+    return to_host((columns * width / len(x)).astype(xp.float32))
 
 
 def _reconstruct(image, metadata, kernel, response, n_scans):
@@ -141,13 +150,9 @@ def test_oblique_deconvolution(
     assert metadata.tile_count == len(scene.positions)
     axes = scan_axes(scene, simulation_parameters, TARGET_SCAN_STEP_UM)
     scans, _, x = axes
-    # Average the known dimensionless X response over each camera footprint.
-    light = illumination_profile(
-        x, scene.roi_size_zx_um[1], profile, simulation_parameters
+    response = _detector_response(
+        x, scene.roi_size_zx_um[1], metadata.shape[-1], profile, simulation_parameters
     )
-    width = metadata.shape[-1]
-    columns = pixel_weights(len(x), width) @ light.astype(xp.float64)
-    response = to_host((columns * width / len(x)).astype(xp.float32))
     kernel = oblique_psf(metadata)
     source = open_acquisition_datastore(metadata)
     repeat_source = open_acquisition_datastore(repeat_metadata)
@@ -155,12 +160,9 @@ def test_oblique_deconvolution(
         raw = source[0, position, 0].read().result()
         new_raw = repeat_source[0, position, 0].read().result()
         assert memoryview(raw) != memoryview(new_raw)
-        truth = _oblique_truth(
+        features = _object_mask(
             scene, roi, axes, simulation_parameters, camera_calibration
         )
-        assert xp.isfinite(truth).all() and (truth >= 0).all()
-        features = truth > 0
-        del truth
         fractions = {}
         for draw, data in (("first", raw), ("repeat", new_raw)):
             image = camera_correct(

@@ -65,16 +65,16 @@ filesystem/UI interaction and inject faults only in error-handling tests.
 
 Scientific assertions must not fit reconstruction gain or shifts, select regions
 from reconstructed intensities, substitute production output for truth, or relax
-accuracy to match a failure. Use independent camera realizations, fixed physical
-source/background apertures and camera-space recovery/noise measurements.
-Simulator-truth likelihood evaluates accuracy and never selects production stopping.
-Deconvolution also checks the known object, source fluorescence and localization,
-including missing scan planes. Reblurred predictions do not replace those checks.
-RLGC retains its held-out acquired-prediction KL stopping rule. Resolution uses
-directional PSF first minima (Rayleigh); tolerances follow precision, sampling or stated error
-bounds. Do not use raw camera-count variance as an acceptance distribution for
-nonlinear, correlated reconstruction estimates. Geometry and photon-volume
-checks use the supported 30-degree convention.
+accuracy to match a failure. Geometry and photon-volume checks use the supported
+30-degree convention.
+
+Use one oblique deconvolution test for every target and both camera draws.
+Sample the unblurred object at 0.4 µm and use the camera's pixel sums to select
+its nonzero voxels. Report the fraction of total signal in those voxels for the
+camera-corrected 0.4 µm acquisition and each RLGC reconstruction on the same grid,
+including inferred planes. Keep production split-KL stopping independent of truth.
+Do not use raw camera-count variance as an acceptance distribution for nonlinear,
+correlated reconstruction estimates.
 
 Core processing integrations check raw inputs, generated PSFs, haloed sequential
 scan chunks, deskew, registration, fusion and reopened outputs. Check bounded chunk
@@ -93,9 +93,7 @@ Require foreground across multiple observed tile borders and verify
 actual Ryomen execution, shifted final deskew crops and callback continuation
 without replay. Check dark-noise variance in known optical vacuum, excluding
 spatially varying fluorescent background. Noisy deskew samples use bounds from
-the original local camera samples. Reconstruction checks use independent optical truth,
-KL recovery and measured noise behavior, without unvalidated six-sigma photon
-totals or chi-square noise-floor gates.
+the original local camera samples.
 
 Build fluorescent targets in `opm_processing.simulation.lab_scene` on the 50 nm
 Cartesian grid. Keep the scene independent of scan sampling. Derive scientific
