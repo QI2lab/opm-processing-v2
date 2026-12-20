@@ -1,8 +1,41 @@
 """Share saved simulations and verify their original camera bytes."""
 
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
+
+
+def pytest_addoption(parser):
+    """Allow processing tests to reuse a completed simulation run."""
+    parser.addoption(
+        "--simulation-dir",
+        type=Path,
+        help="Pytest directory containing saved OPM scans",
+    )
+
+
+@pytest.fixture(scope="module")
+def simulation_filename(scene_name, optical_settings, exposure_ms, scan_mode):
+    """Identify the acquisition by its complete simulation settings."""
+    step, profile, nm = optical_settings
+    return (
+        f"{scene_name}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{scan_mode}.ome.zarr"
+    )
+
+
+@pytest.fixture(scope="module")
+def simulated_scan_path(request, simulation_filename):
+    """Open exactly one existing case or use this run's shared acquisition."""
+    directory = request.config.getoption("--simulation-dir")
+    if directory is None:
+        return request.getfixturevalue("saved_acquisition")[0]
+    matches = list(directory.glob(f"simulation[0-9]*/{simulation_filename}"))
+    if len(matches) != 1:
+        pytest.fail(
+            f"Expected one {simulation_filename} under {directory}, found {len(matches)}"
+        )
+    return matches[0]
 
 
 @pytest.fixture(scope="session")
@@ -14,6 +47,7 @@ def _saved_scans():
 @pytest.fixture(scope="module")
 def saved_acquisition(
     tmp_path_factory,
+    simulation_filename,
     _saved_scans,
     simulation_parameters,
     scene_name,
@@ -43,8 +77,7 @@ def saved_acquisition(
                 checksum.update(image)
                 yield image
 
-    name = f"{scene_name}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{scan_mode}"
-    path = tmp_path_factory.mktemp("simulation") / f"{name}.ome.zarr"
+    path = tmp_path_factory.mktemp("simulation") / simulation_filename
     save_simulation(
         path,
         frames(),
