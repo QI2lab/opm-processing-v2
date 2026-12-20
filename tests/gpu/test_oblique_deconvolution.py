@@ -19,8 +19,8 @@ from opm_processing.dataio.deconvolution import (
 from opm_processing.imageprocessing.camera import camera_correct
 from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
 from opm_processing.simulation.backend import to_host, xp
-from opm_processing.simulation.camera import pixel_weights
-from opm_processing.simulation.optics import illumination_profile, scan_axes
+from opm_processing.simulation.camera import bin_sensor_pixels, pixel_weights
+from opm_processing.simulation.optics import _sample, illumination_profile, scan_axes
 
 
 @pytest.fixture(scope="session")
@@ -49,32 +49,29 @@ def oblique_psf(simulation_parameters):
     return kernel
 
 
-def _oblique_truth(scene, roi, axes, config):
-    """Bin the Cartesian mass in the ROI into oblique scan, row and column cells."""
+def _oblique_truth(scene, roi, axes, config, camera):
+    """Sample the unblurred object at each scan and bin it like a camera plane."""
     microscope = config["microscope"]
-    theta = xp.deg2rad(microscope["angle_deg"])
     pitch = microscope["fine_spacing_um"]
     scans, rows, columns = axes
-    height, width = len(rows) * pitch, len(columns) * pitch
-    depth = height * xp.sin(theta)
     z, y, x = scene.axes_zyx_um
     z = z - scene.roi_z_um[roi[0]]
     x = x - scene.roi_x_um[roi[1]]
-    zs = slice(z.searchsorted(-depth / 2), z.searchsorted(depth / 2, side="right"))
-    xs = slice(x.searchsorted(-width / 2), x.searchsorted(width / 2, side="right"))
-    density = scene.density[zs, :, xs]
-    k, j, i = xp.nonzero(density)
-    z = z[zs][k]
-    coordinates = y[j] - z / xp.tan(theta), z / xp.sin(theta), x[xs][i]
-    # The camera bins the entire fine field between its outer cell edges.
-    ny, nx = config["camera_shape_yx"]
-    edges = (
-        (xp.arange(len(scans) + 1) - len(scans) / 2) * TARGET_SCAN_STEP_UM,
-        (xp.arange(ny + 1) - ny / 2) * (height / ny),
-        (xp.arange(nx + 1) - nx / 2) * (width / nx),
-    )
-    mass = density[k, j, i].astype(xp.float64) * pitch**3
-    truth, _ = xp.histogramdd(coordinates, bins=edges, weights=mass)
+    # Keep the interpolation neighbors without converting the whole mosaic to float.
+    z_limit = rows[-1] * xp.sin(xp.deg2rad(microscope["angle_deg"])) + pitch
+    x_limit = columns[-1] + pitch
+    zs = slice(z.searchsorted(-z_limit), z.searchsorted(z_limit, side="right"))
+    xs = slice(x.searchsorted(-x_limit), x.searchsorted(x_limit, side="right"))
+    density = xp.ascontiguousarray(scene.density[zs, :, xs], dtype=xp.float32)
+    local_axes = z[zs], y, x[xs]
+    truth = xp.empty((len(scans), *camera.shape_yx), dtype=xp.float64)
+    for i, scan in enumerate(scans):
+        plane = _sample(
+            density, local_axes, (scan.reshape(1), rows, columns), microscope
+        )
+        # Match optical_scan's removal of negative interpolation roundoff.
+        xp.maximum(plane, 0, out=plane)
+        truth[i] = bin_sensor_pixels(plane[0], camera)
     return truth
 
 
@@ -104,21 +101,29 @@ def _reconstruct(raw, metadata, kernel, response, n_scans):
 
 
 def _distances(first, repeat, truth):
-    """Measure both recovery errors and their paired full-volume total variation."""
+    """Measure normalized RMSE on the unblurred object's fluorescent pixels."""
     assert first.shape == repeat.shape == truth.shape
-    for volume in (first, repeat, truth):
-        total = volume.sum()
-        assert xp.isfinite(total) and total > 0
-        assert (volume >= 0).all()
-        volume /= total
+    features = truth > 0
 
-    def tv(a, b):
-        return float(xp.abs(a - b).sum() / 2)
+    def distribution(volume):
+        assert xp.isfinite(volume).all()
+        assert (volume >= 0).all()
+        values = volume[features]
+        total = values.sum()
+        assert xp.isfinite(total) and total > 0
+        return values / total
+
+    first, repeat, truth = map(distribution, (first, repeat, truth))
+    # The common sqrt(pixel count) cancels in RMSE / RMS(truth).
+    scale = xp.linalg.norm(truth)
+
+    def nrmse(a, b):
+        return float(xp.linalg.norm(a - b) / scale)
 
     return {
-        "first_truth": tv(first, truth),
-        "repeat_truth": tv(repeat, truth),
-        "first_repeat": tv(first, repeat),
+        "first_truth": nrmse(first, truth),
+        "repeat_truth": nrmse(repeat, truth),
+        "first_repeat": nrmse(first, repeat),
     }
 
 
@@ -131,6 +136,7 @@ def test_oblique_deconvolution(
     scan_mode,
     simulation_parameters,
     lab_scene_factory,
+    camera_calibration,
     oblique_psf,
     request,
 ):
@@ -168,9 +174,11 @@ def test_oblique_deconvolution(
         assert memoryview(raw) != memoryview(new_raw)
         first = _reconstruct(raw, metadata, kernel, response, len(scans))
         repeat = _reconstruct(new_raw, repeat_metadata, kernel, response, len(scans))
-        truth = _oblique_truth(scene, roi, axes, simulation_parameters)
+        truth = _oblique_truth(
+            scene, roi, axes, simulation_parameters, camera_calibration
+        )
         distances = _distances(first, repeat, truth)
         del raw, new_raw, first, repeat, truth
         for key, value in distances.items():
-            request.node.user_properties.append((f"tv_{key}_{position}", value))
-        print(f"{path.name}  position={position}  TV={distances}")
+            request.node.user_properties.append((f"nrmse_{key}_{position}", value))
+        print(f"{path.name}  position={position}  NRMSE={distances}")

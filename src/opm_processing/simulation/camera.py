@@ -47,17 +47,22 @@ def pixel_weights(length: int, size: int) -> sparse.csr_matrix:
     return sparse.csr_matrix(_pixel_sums(xp.eye(length), size))
 
 
-def bin_photon_rate(plane: OpticalPlane, camera: Camera) -> xp.ndarray:
-    """Sum fine-cell rates by fractional overlap with each camera pixel.
+def bin_sensor_pixels(values: xp.ndarray, camera: Camera) -> xp.ndarray:
+    """Sum a fine oblique plane by fractional overlap with each camera pixel.
 
-    In fine-cell units each cell has width one and constant rate. Differences
+    In fine-cell units each cell has width one and constant value. Differences
     of the integral at sensor edges give the sum over each pixel footprint.
     """
-    rate = xp.asarray(plane.photons_per_ms, dtype=xp.float64)
+    values = xp.asarray(values, dtype=xp.float64)
     for size in camera.shape_yx:
         # Transpose after each axis so the second pass restores row, X order.
-        rate = (pixel_weights(rate.shape[0], size) @ rate).T
-    return rate
+        values = (pixel_weights(values.shape[0], size) @ values).T
+    return values
+
+
+def bin_photon_rate(plane: OpticalPlane, camera: Camera) -> xp.ndarray:
+    """Sum the optical photon rates over the sensor pixel footprints."""
+    return bin_sensor_pixels(plane.photons_per_ms, camera)
 
 
 def capture(
