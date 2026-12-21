@@ -27,6 +27,10 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu]
         pytest.param((0.4, "uniform", 488), 1, id="0.4um-488nm"),
         pytest.param((0.1, "uniform", 488), 1, id="0.1um-488nm"),
         pytest.param((0.4, "uniform", 488), 4, id="0.4um-488nm-4x"),
+        pytest.param((0.8, "uniform", 488), 2, id="0.8um-488nm-2x"),
+        pytest.param((0.8, "uniform", 488), 8, id="0.8um-488nm-8x"),
+        pytest.param((1.2, "uniform", 488), 3, id="1.2um-488nm-3x"),
+        pytest.param((1.2, "uniform", 488), 12, id="1.2um-488nm-12x"),
     ],
     indirect=["optical_settings"],
     scope="session",
@@ -65,8 +69,7 @@ def test_point_mtf(
         microscope["psf_parameters"], NA=microscope["numerical_aperture"]
     )
     parameters["skewed_depth_um"] = microscope["psf_depth_um"]
-    # RLGC samples the blurred estimate at acquired planes. Its PSF lives
-    # on the reconstruction grid even when only every fourth plane was acquired.
+    # RLGC blurs on the reconstruction grid and samples only the acquired planes.
     psf = generate_skewed_psf(
         nm / 1000,
         pitch,
