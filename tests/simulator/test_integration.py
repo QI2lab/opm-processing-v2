@@ -1,12 +1,10 @@
 """Integrate the fine optical field, calibrated camera and opm-v2 writer."""
 
-from functools import cache
 from typing import get_args
 
 import pytest
 from yaozarrs import open_group
 
-from opm_processing.simulation import simulate_acquisition
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -17,29 +15,6 @@ from opm_processing.simulation.camera import (
 )
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture(scope="session")
-def saved_acquisitions(tmp_path_factory, simulation_parameters):
-    """Share one complete OME-Zarr per setup across all its ROI checks."""
-    directory = tmp_path_factory.mktemp("simulation")
-
-    @cache
-    def acquire(target, settings, exposure_ms, mode):
-        step, profile, nm = settings
-        name = f"{target}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{mode}.ome.zarr"
-        return simulate_acquisition(
-            directory / name,
-            target,
-            wavelength_nm=nm,
-            profile=profile,
-            scan_step_um=step,
-            exposure_ms=exposure_ms,
-            mode=mode,
-            config=simulation_parameters,
-        )
-
-    return acquire
 
 
 def test_sensor_sampling(optical_volume, camera_calibration):
