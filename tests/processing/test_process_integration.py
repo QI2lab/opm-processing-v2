@@ -77,6 +77,22 @@ STAR_FIRST_CROSSING = {
     (637, 10.0, "edge-taper-dip"): {0.4: 70, 0.8: 71, 1.2: 71},
 }
 
+# First crossing on the same circles for the 0.4 µm optical sum projections.
+PROJECTION_STAR_FIRST_CROSSING = {
+    (488, 0.5, "uniform"): 50,
+    (488, 0.5, "edge-taper"): 50,
+    (488, 0.5, "edge-taper-dip"): 58,
+    (488, 10.0, "uniform"): 66,
+    (488, 10.0, "edge-taper"): 67,
+    (488, 10.0, "edge-taper-dip"): 68,
+    (637, 0.5, "uniform"): 43,
+    (637, 0.5, "edge-taper"): 43,
+    (637, 0.5, "edge-taper-dip"): 50,
+    (637, 10.0, "uniform"): 59,
+    (637, 10.0, "edge-taper"): 59,
+    (637, 10.0, "edge-taper-dip"): 60,
+}
+
 
 @pytest.fixture(scope="package")
 def illumination(profile, camera_calibration, simulation_parameters):
@@ -398,17 +414,21 @@ def test_process_projection(
     )
     assert all(image.dtype.numpy_dtype == xp.uint16 for image in output.arrays)
 
-    if target == "siemens-star":
-        # Projection contrast is measured separately from the deskewed star.
+    if target == "siemens-star" and not deconvolve:
+        # The RLGC case measures this image as its baseline.
         return
-    if target == "line-pairs":
+    if target in ("line-pairs", "siemens-star"):
         features = simulation_parameters["specimens"][target]["features"]
         measured = resolution_curve(path, scene, acquisition, features)
         baseline = None
         if deconvolve:
             _, standard, _ = processed_scan(0.4, "projection", False)
             baseline = resolution_curve(standard, scene, acquisition, features)
-        assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+        if target == "line-pairs":
+            assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+        else:
+            key = wavelength_nm, exposure_ms, profile
+            assert_star_dips(measured, baseline, PROJECTION_STAR_FIRST_CROSSING[key])
         return
 
     if deconvolve:
@@ -469,7 +489,7 @@ def assert_star_dips(measured, baseline, stop):
         dip = measured["dip"][i]
         standard = baseline["dip"][i]
         assert dip > standard, (
-            f"{frequency:.4f} lp/µm: RLGC dip {dip}, deskew-only dip {standard}"
+            f"{frequency:.4f} lp/µm: RLGC dip {dip}, baseline dip {standard}"
         )
 
 
