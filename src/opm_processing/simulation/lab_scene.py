@@ -127,7 +127,6 @@ def specimen_density(
         density, positions = line_pairs(axes, spacing_um=spacing, **features)
         features.pop("pair_gap_um")
         features["positions_x_um"] = positions
-        features["pair_centers_x_um"] = positions.reshape(-1, 2).mean(axis=1)
     elif kind == "siemens-star":
         density = siemens_star(axes, **features)
     elif kind == "spheres":

@@ -1,5 +1,7 @@
 """Camera probabilities in raw ADU at the configured gain and read noise."""
 
+from dataclasses import replace
+
 import pytest
 
 from opm_processing.simulation.backend import special, xp
@@ -17,7 +19,7 @@ pytestmark = [
 def test_read_noise_moments(camera_calibration, camera_codes, photons, mean_adu):
     """At an integer ADC center the symmetric readout has zero mean error."""
     camera = camera_calibration
-    codes = camera_codes.ravel()
+    codes = camera_codes
     probability, mse, mean, variance = read_noise_moments(codes, codes, photons, camera)
     precision = xp.finfo(probability.dtype).resolution
     xp.testing.assert_allclose(probability.sum(), 1, rtol=precision)
@@ -30,25 +32,46 @@ def test_read_noise_moments(camera_calibration, camera_codes, photons, mean_adu)
     xp.testing.assert_allclose(probability[mean_adu], mass, atol=precision, rtol=0)
 
 
-def test_camera_log_likelihood(camera_calibration, camera_codes, photons, mean_adu):
-    """Integrate the Poisson–Gaussian likelihood over every 16-bit ADC code."""
-    codes = camera_codes.ravel()
+@pytest.mark.parametrize("variable_gain", [False, True], ids=["uniform", "column-gain"])
+def test_camera_log_likelihood(
+    camera_calibration,
+    camera_codes,
+    camera_gain_profile,
+    photons,
+    mean_adu,
+    variable_gain,
+):
+    """Check total probability, mean and variance over all ADC codes per column."""
+    camera = camera_calibration
+    codes = camera_codes
+    gain = 1.0
+    if variable_gain:
+        camera = replace(
+            camera,
+            shape_yx=(camera_codes.size, 2),
+            detector_gain_x=camera_gain_profile[[0, -1]],
+        )
+        gain = camera.detector_gain_x
+        codes = xp.broadcast_to(camera_codes[:, None], camera.shape_yx)
+        mean_adu = camera.offset_adu + photons * gain / camera.electrons_per_adu
     tail_probability = 1e-13
     log_probability = camera_log_likelihood(
-        codes, photons, camera_calibration, tail_probability=tail_probability
+        codes, photons, camera, tail_probability=tail_probability
     )
     probability = xp.exp(log_probability)
-    xp.testing.assert_allclose(probability.sum(), 1, atol=tail_probability, rtol=0)
-    mean = xp.average(codes, weights=probability)
+    xp.testing.assert_allclose(
+        probability.sum(axis=0), 1, atol=tail_probability, rtol=0
+    )
+    mean = xp.average(codes, weights=probability, axis=0)
     xp.testing.assert_allclose(mean, mean_adu, rtol=tail_probability)
 
-    # At these two levels the extra variance is shot noise in ADU².
+    # The column gain scales shot noise. Read noise is added afterwards.
     _, _, _, read_variance = read_noise_moments(
-        codes, codes, photons, camera_calibration
+        camera_codes, camera_codes, photons, camera_calibration
     )
-    variance = xp.average((codes - mean) ** 2, weights=probability)
+    variance = xp.average((codes - mean) ** 2, weights=probability, axis=0)
     xp.testing.assert_allclose(
         variance - read_variance,
-        photons / camera_calibration.electrons_per_adu**2,
+        photons * gain**2 / camera.electrons_per_adu**2,
         rtol=tail_probability,
     )
