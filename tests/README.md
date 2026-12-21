@@ -25,11 +25,10 @@
 | Exposure | 0.5 and 10 ms |
 | Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
-| Camera correction | Point sources, 1,024 independent camera draws per setting |
+| Camera correction | 200 × 200 uniform exposures at 1, 24 and 240 expected photons per pixel |
 
 ## Run tests
 
 ```powershell
-uv run --no-sync python -m pytest tests/cpu/test_camera.py -q
-uv run --no-sync python -m pytest tests/cpu/test_camera_correction.py -q
+uv run --no-sync python -m pytest tests/processing/test_camera_correction.py -q
 ```

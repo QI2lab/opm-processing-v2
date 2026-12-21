@@ -63,8 +63,7 @@ jobs:
 
       - name: Camera correction
         run: >-
-          python -m pytest tests/cpu/test_camera_correction.py
-          ${{ startsWith(inputs.profile, 'full-') && 'tests/cpu/test_camera.py' || '' }}
+          python -m pytest tests/processing/test_camera_correction.py
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=science.xml
 
       - name: Preserve test reports

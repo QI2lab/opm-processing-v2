@@ -57,7 +57,7 @@ jobs:
           CUDA_VISIBLE_DEVICES: "-1"
         run: >-
           python -m pytest
-          tests/cpu/test_camera.py
+          tests/processing/test_camera_correction.py
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=cpu-core.xml
 
       - name: Preserve test reports
