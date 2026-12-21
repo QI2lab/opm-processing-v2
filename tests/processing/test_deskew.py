@@ -41,7 +41,8 @@ def test_deskew(
     cz, cy, _ = camera_grid_center(camera_volume.shape, pitch, step, angle)
     y0 = round(cy / pitch - (height - 1) / 2)
     center_y = (y0 + (height - 1) / 2) * pitch - cy
-    z_um = xp.arange(0, 2 * cz, pitch) - cz
+    # Default deskew averages adjacent Z planes, placing each sample at their midpoint.
+    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
     planes = cartesian_scan(
         lab_scene,
         simulation_parameters,
@@ -58,13 +59,19 @@ def test_deskew(
     corrected = camera_correct(
         to_host(camera_volume), camera.offset_adu, camera.electrons_per_adu
     )
-    deskewed = orthogonal_deskew(corrected, angle, step, pitch, downsample_factor=1)
+    deskewed = orthogonal_deskew(corrected, angle, step, pitch)
     observed = xp.asarray(deskewed[:, y0 : y0 + height, :width])
     reference = xp.asarray(reference)
     assert observed.shape == reference.shape
 
     coverage = deskew_coverage(
-        corrected.shape, reference.shape, angle, step, pitch, origin_zy=(0, y0)
+        corrected.shape,
+        reference.shape,
+        angle,
+        step,
+        pitch,
+        downsample_factor=2,
+        origin_zy=(0, y0),
     )
     covered = xp.asarray(coverage, dtype=bool)
     pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
