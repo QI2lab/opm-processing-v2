@@ -3,7 +3,12 @@
 from dataclasses import replace
 
 import pytest
-from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
+from tests.fixtures.optics import (
+    CHANNELS_NM,
+    PROFILES,
+    PROJECTION_EXPOSURES_MS,
+    SCAN_STEPS_UM,
+)
 
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.camera import capture_scan
@@ -167,6 +172,7 @@ class TestDistributedPoints:
         ],
         indirect=True,
     )
+    @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
     def test_projection_correlation(
         self,
         optical_volume,

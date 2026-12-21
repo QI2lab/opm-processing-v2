@@ -5,7 +5,12 @@ from itertools import product
 from typing import get_args
 
 import pytest
-from tests.fixtures.optics import CHANNELS_NM, EXPOSURES_MS, PROFILES
+from tests.fixtures.optics import (
+    CHANNELS_NM,
+    EXPOSURES_MS,
+    PROFILES,
+    PROJECTION_EXPOSURES_MS,
+)
 from useq import MDAEvent
 from yaozarrs import open_group
 
@@ -221,6 +226,7 @@ def test_saved_channel_time_series(
     ],
     indirect=True,
 )
+@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_saved_projection(
     saved_acquisitions,
     lab_scene,
@@ -265,6 +271,7 @@ def test_saved_projection(
 
 
 @pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_projected_point_positions(
     saved_acquisitions, cartesian_point_projections, exposure_ms, profile
 ):

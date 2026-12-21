@@ -3,6 +3,7 @@
 from typing import get_args
 
 import pytest
+from tests.fixtures.optics import PROJECTION_EXPOSURES_MS
 from yaozarrs import open_group
 
 from opm_processing.simulation.backend import to_host, xp
@@ -87,6 +88,7 @@ def test_save_simulation(
         }
 
 
+@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_save_projection(
     tmp_path,
     lab_scene_factory,

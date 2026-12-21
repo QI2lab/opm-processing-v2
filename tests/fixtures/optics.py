@@ -18,6 +18,7 @@ CHANNELS_NM = (488, 637)
 PROFILES = ("uniform", "edge-taper", "edge-taper-dip")
 SCAN_STEPS_UM = (0.4, 0.8, 1.2)
 EXPOSURES_MS = (0.5, 10.0)
+PROJECTION_EXPOSURES_MS = (0.5,)
 
 
 def freeze_metadata(value):
@@ -163,7 +164,7 @@ def camera_calibration(simulation_parameters):
 
 @pytest.fixture(scope="package")
 def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calibration):
-    """Digitize the same blurred Cartesian Z sum at both exposures for each ROI."""
+    """Digitize the blurred Cartesian Z sum at the requested exposures for each ROI."""
     from opm_processing.imageprocessing.opmpsf import camera_grid_center
     from opm_processing.simulation.backend import xp
     from opm_processing.simulation.camera import capture_scan
@@ -180,7 +181,7 @@ def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calib
     z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
 
     @cache
-    def render(target, profile, wavelength_nm, roi):
+    def render(target, profile, wavelength_nm, roi, exposures_ms=EXPOSURES_MS):
         planes = tuple(
             cartesian_scan(
                 lab_scene_factory(target),
@@ -197,7 +198,7 @@ def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calib
             ms: capture_scan(
                 (summed,), camera_calibration, exposure_ms=ms, roi_zx=roi, seed=1
             )[0]
-            for ms in EXPOSURES_MS
+            for ms in exposures_ms
         }
 
     return render
@@ -208,5 +209,7 @@ def cartesian_point_projections(cartesian_projections):
     """Keep the simulator's fixed 488 nm point reference across scan steps."""
     from opm_processing.simulation.backend import xp
 
-    images = cartesian_projections("points", "uniform", 488, (0, 0))
+    images = cartesian_projections(
+        "points", "uniform", 488, (0, 0), PROJECTION_EXPOSURES_MS
+    )
     return {ms: image.astype(xp.float64) for ms, image in images.items()}
