@@ -1,11 +1,15 @@
 """Integrate the fine optical field, calibrated camera and opm-v2 writer."""
 
+from dataclasses import replace
+from itertools import product
 from typing import get_args
 
 import pytest
-from tests.fixtures.optics import CHANNELS_NM, PROFILES
+from tests.fixtures.optics import CHANNELS_NM, EXPOSURES_MS, PROFILES
+from useq import MDAEvent
 from yaozarrs import open_group
 
+from opm_processing.simulation import simulate_acquisition
 from opm_processing.simulation.backend import signal, xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -15,6 +19,7 @@ from opm_processing.simulation.camera import (
     capture_scan,
 )
 from opm_processing.simulation.optics import sum_projection
+from opm_processing.simulation.saving import save_acquisition
 
 pytestmark = pytest.mark.integration
 PROJECTION_STEP_UM = 0.4
@@ -109,6 +114,100 @@ def test_saved_acquisition(
     assert stored.shape == (1, 1, len(optical_volume), 256, 1900)
     assert stored.dtype == xp.uint16
     xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), camera_volume)
+
+
+@pytest.mark.parametrize("mode", get_args(ScanMode))
+@pytest.mark.parametrize(
+    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+)
+@pytest.mark.parametrize(
+    "optical_settings",
+    [pytest.param((0.4, "uniform", nm), id=f"{nm}nm") for nm in CHANNELS_NM],
+    indirect=True,
+)
+def test_saved_column_gain(
+    tmp_path,
+    simulation_parameters,
+    camera_calibration,
+    camera_gain_profile,
+    optical_settings,
+    optical_volume,
+    exposure_ms,
+    mode,
+):
+    """Preserve the detector response in every plane of a complete point scan."""
+    step, profile, nm = optical_settings
+    microscope = simulation_parameters["microscope"]
+    settings = dict(microscope["camera"], detector_gain_x=camera_gain_profile)
+    config = dict(simulation_parameters, microscope=dict(microscope, camera=settings))
+    path = simulate_acquisition(
+        tmp_path / "column-gain.ome.zarr",
+        "points",
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+        exposure_ms=exposure_ms,
+        mode=mode,
+        config=config,
+    )
+    camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
+    expected = capture_scan(optical_volume, camera, exposure_ms=exposure_ms)
+    stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
+    xp.testing.assert_array_equal(xp.asarray(stored), expected)
+
+
+@pytest.mark.parametrize("mode", get_args(ScanMode))
+def test_saved_channel_time_series(
+    tmp_path, saved_acquisitions, simulation_parameters, mode
+):
+    """Store interleaved channels as TCZYX with a distinct exposure at each time."""
+    scans, records = {}, {}
+    for (t, ms), (c, nm) in product(enumerate(EXPOSURES_MS), enumerate(CHANNELS_NM)):
+        source = saved_acquisitions("points", (0.4, "uniform", nm), ms, mode)
+        image = open_group(source)
+        scans[t, c] = image["0"].to_tensorstore()[0, 0].read().result()
+        records[t, c] = image.attrs["ome_writers"]["frame_metadata"]
+
+    sizes = {
+        "t": len(EXPOSURES_MS),
+        "p": 1,
+        "z": len(scans[0, 0]),
+        "c": len(CHANNELS_NM),
+    }
+    indices = list(product(*map(range, sizes.values())))
+    events = [
+        MDAEvent(
+            index={"t": t, "p": p, "z": z, "c": c},
+            exposure=EXPOSURES_MS[t],
+            metadata=records[t, c][z]["event_metadata"],
+        )
+        for t, p, z, c in indices
+    ]
+    frames = (scans[t, c][z] for t, _, z, c in indices)
+    path = save_acquisition(
+        tmp_path / "series.ome.zarr",
+        frames,
+        events=events,
+        index_sizes=sizes,
+        acquisition_order=tuple(sizes),
+        pixel_size_um=simulation_parameters["microscope"]["pixel_size_um"],
+        acquisition_metadata={"acq_config": {"opm_mode": mode}},
+    )
+
+    image = open_group(path)
+    labels = [channel.label for channel in image.ome_metadata().omero.channels]
+    assert labels == [f"{nm}nm" for nm in CHANNELS_NM]
+    stored = image["0"].to_tensorstore()
+    assert stored.shape == (sizes["t"], sizes["c"], *scans[0, 0].shape)
+    for (t, c), scan in scans.items():
+        xp.testing.assert_array_equal(
+            xp.asarray(stored[t, c].read().result()), xp.asarray(scan)
+        )
+    for record, event in zip(
+        image.attrs["ome_writers"]["frame_metadata"], events, strict=True
+    ):
+        assert record["event_index"] == dict(event.index)
+        assert record["exposure_time"] == event.exposure / 1000
 
 
 @pytest.mark.parametrize(
