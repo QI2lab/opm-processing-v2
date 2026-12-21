@@ -265,9 +265,8 @@ def test_process(
     cartesian_reference,
     lab_scene_factory,
     simulation_parameters,
-    request,
 ):
-    """Check point locations and resolution targets, and report sphere agreement."""
+    """Check processed volumes and their target-specific measurements."""
     acquisition, path, projection = processed_scan(step, mode, deconvolve)
     state = ProcessingState.read(
         processing_state_path(path.parent, acquisition_stem(acquisition.path))
@@ -291,46 +290,44 @@ def test_process(
     cz, cy, cx = camera_grid_center(shape, pitch, spacing, angle)
     _, height, width = references[0].shape
     y0 = round((cy + center_y) / pitch - (height - 1) / 2)
-    coverage = deskew_coverage(
-        shape,
-        references[0].shape,
-        angle,
-        spacing,
-        pitch,
-        downsample_factor=2,
-        origin_zy=(0, y0),
-    )
-    covered = xp.asarray(coverage, dtype=bool)
+    if target in ("points", "sphere", "spheres"):
+        coverage = deskew_coverage(
+            shape,
+            references[0].shape,
+            angle,
+            spacing,
+            pitch,
+            downsample_factor=2,
+            origin_zy=(0, y0),
+        )
+        covered = xp.asarray(coverage, dtype=bool)
     for position, (volume, image) in enumerate(
         zip(output.arrays, references, strict=True)
     ):
         assert volume.dtype.numpy_dtype == xp.uint16
         recorded = volume[0, 0, :, y0 : y0 + height, :width].read().result()
-        observed = xp.asarray(recorded, dtype=xp.float32)
-        reference = xp.asarray(image)
-        assert observed.shape == reference.shape
-        if target != "points":
-            if target in ("siemens-star", "line-pairs"):
-                features = simulation_parameters["specimens"][target]["features"]
-                metrics = resolution_curve(projection, scene, acquisition, features)
-                baseline = None
-                if deconvolve:
-                    source, _, standard = processed_scan(0.4, mode, False)
-                    baseline = resolution_curve(standard, scene, source, features)
-            else:
-                pearson = xp.corrcoef(
-                    observed[covered].ravel(), reference[covered].ravel()
-                )
-                metrics = {"pearson": float(pearson[0, 1])}
-            metrics["lag_zyx"] = spatial_lag(observed, reference, covered)
-            request.node.user_properties.extend(
-                (f"p{position}_{name}", value) for name, value in metrics.items()
-            )
+        assert recorded.shape == image.shape
+        if target == "siemens-star" and not deconvolve:
+            # The RLGC cases measure this projection as their baseline.
+            continue
+        if target in ("siemens-star", "line-pairs"):
+            features = simulation_parameters["specimens"][target]["features"]
+            metrics = resolution_curve(projection, scene, acquisition, features)
+            baseline = None
+            if deconvolve:
+                source, _, standard = processed_scan(0.4, mode, False)
+                baseline = resolution_curve(standard, scene, source, features)
             if target == "line-pairs":
                 assert_line_pair_dips(metrics, baseline, wavelength_nm, exposure_ms)
-            elif target == "siemens-star" and deconvolve:
+            else:
                 key = wavelength_nm, exposure_ms, profile
                 assert_star_dips(metrics, baseline, STAR_FIRST_CROSSING[key][step])
+            continue
+
+        observed = xp.asarray(recorded, dtype=xp.float32)
+        reference = xp.asarray(image)
+        if target in ("sphere", "spheres"):
+            assert_sphere_agreement(observed, reference, covered, position)
             continue
 
         centers = scene.centers_xyz_um
@@ -365,12 +362,9 @@ def resolution_curve(path, scene, acquisition, features):
     (volume,) = open_position_collection(path).arrays
     image = xp.asarray(volume[0, 0, 0].read().result())
     if scene.kind == "siemens-star":
-        frequency, spacing, dips = siemens_star_dips(
-            image, center_yx_px, pitch, features
-        )
+        frequency, _, dips = siemens_star_dips(image, center_yx_px, pitch, features)
         return {
             "frequency_lp_per_um": frequency.tolist(),
-            "spacing_um": spacing.tolist(),
             "dip": dips.tolist(),
         }
     dips = line_pair_dips(
@@ -409,11 +403,15 @@ def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
                 )
 
 
-def spatial_lag(observed, reference, covered):
-    """Measure ZYX lag over the common measured field."""
+def assert_sphere_agreement(observed, reference, covered, position):
+    """Require a zero-lag peak and Pearson r >= 0.8 within the shared field."""
+    pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
     observed[~covered] = 0
     correlation = signal.correlate(
         observed, xp.where(covered[..., None], reference, 0), mode="full", method="fft"
     )
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
-    return tuple(int(i) - (n - 1) for i, n in zip(peak, reference.shape, strict=True))
+    assert tuple(map(int, peak)) == tuple(n - 1 for n in reference.shape), (
+        f"Position {position}"
+    )
+    assert pearson[0, 1] >= 0.8, f"Position {position}"
