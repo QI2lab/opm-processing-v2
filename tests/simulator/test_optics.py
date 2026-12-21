@@ -183,7 +183,7 @@ class TestDistributedPoints:
         ]
         reference = cartesian_point_projections[exposure_ms]
         pearson = xp.corrcoef(observed.ravel(), reference.ravel())
-        assert pearson[0, 1] > 0.8
+        assert xp.round(pearson[0, 1], 2) > 0.80
 
     def test_sum_projection(self, optical_volume, simulation_parameters):
         """Shearing along Y must preserve each X column's total photon rate."""

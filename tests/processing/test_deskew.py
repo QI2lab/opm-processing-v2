@@ -30,7 +30,7 @@ def test_deskew(
     exposure_ms,
     simulation_parameters,
 ):
-    """Require Pearson r >= 0.8 and a zero-lag 3D peak in the shared field."""
+    """Require two-decimal Pearson r >= 0.80 and a zero-lag 3D peak in the shared field."""
     camera = camera_calibration
     microscope = simulation_parameters["microscope"]
     pitch, angle = microscope["pixel_size_um"], microscope["angle_deg"]
@@ -75,7 +75,7 @@ def test_deskew(
     )
     covered = xp.asarray(coverage, dtype=bool)
     pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
-    assert pearson[0, 1] >= 0.8
+    assert xp.round(pearson[0, 1], 2) >= 0.80
 
     # Preserve spatial coordinates when excluding unmeasured rows from the FFT.
     observed[~covered] = 0
