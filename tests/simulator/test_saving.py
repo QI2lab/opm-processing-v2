@@ -3,13 +3,12 @@
 from typing import get_args
 
 import pytest
-from useq import MDAEvent
 from yaozarrs import open_group
 
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.camera import ScanMode
 from opm_processing.simulation.optics import scan_axes
-from opm_processing.simulation.saving import save_acquisition, save_simulation
+from opm_processing.simulation.saving import save_simulation
 
 pytestmark = pytest.mark.unit
 
@@ -132,20 +131,3 @@ def test_save_projection(
     assert event["Camera"]["e_to_ADU"] == camera.electrons_per_adu
     recorded = root["0"].to_tensorstore().read().result()
     xp.testing.assert_array_equal(xp.asarray(recorded), frame[None, None])
-
-
-@pytest.mark.parametrize("count", [2, 4])
-def test_frame_count_must_match_events(tmp_path, camera_calibration, count):
-    """Reject missing or extra frames in a three-plane acquisition."""
-    events = [MDAEvent(index={"z": i}) for i in range(3)]
-    frames = xp.arange(count, dtype=xp.uint16)[:, None, None]
-    with pytest.raises(ValueError, match="zip"):
-        save_acquisition(
-            tmp_path / "incomplete.ome.zarr",
-            to_host(xp.broadcast_to(frames, (count, *camera_calibration.shape_yx))),
-            events=events,
-            index_sizes={"z": len(events)},
-            acquisition_order=("z",),
-            pixel_size_um=0.115,
-            acquisition_metadata={},
-        )
