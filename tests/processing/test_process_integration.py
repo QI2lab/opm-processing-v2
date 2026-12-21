@@ -32,6 +32,7 @@ from opm_processing.imageprocessing.opmtools import deskew_coverage
 from opm_processing.process import load_acquisition_metadata, process
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import ScanMode, capture_scan
+from opm_processing.simulation.metrics import cartesian_point_peaks
 from opm_processing.simulation.optics import cartesian_scan
 
 pytestmark = pytest.mark.integration
@@ -165,15 +166,18 @@ def cartesian_reference(cartesian_camera, deconvolve):
 )
 @pytest.mark.parametrize("target", ["points", "sphere"], scope="package")
 def test_process(
+    target,
     deconvolve,
     mode,
     step,
     processing_scan,
     cartesian_reference,
+    lab_scene_factory,
+    simulation_parameters,
     tmp_path,
     request,
 ):
-    """Verify the stored 3D result and record agreement without fitted alignment."""
+    """Check each point's location or measure sphere agreement without alignment."""
     raw = processing_scan(step, mode)
     process(raw, output=tmp_path, deconvolve=deconvolve)
 
@@ -196,7 +200,7 @@ def test_process(
     spacing = reconstruction.get("scan_axis_step_um", step)
     assert spacing == pytest.approx(0.4 if deconvolve else step)
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
-    _, cy, _ = camera_grid_center(shape, pitch, spacing, angle)
+    cz, cy, cx = camera_grid_center(shape, pitch, spacing, angle)
     center_y, reference = cartesian_reference
     _, height, width = reference.shape
     y0 = round((cy + center_y) / pitch - (height - 1) / 2)
@@ -213,6 +217,26 @@ def test_process(
         origin_zy=(0, y0),
     )
     covered = xp.asarray(coverage, dtype=bool)
+    if target == "points":
+        centers = lab_scene_factory(target).centers_xyz_um
+        extent = simulation_parameters["microscope"]["psf_half_extent_zyx_um"]
+        peaks = []
+        for image, first_y in (
+            (observed, y0 * pitch - cy),
+            (reference, center_y - (height - 1) * pitch / 2),
+        ):
+            indices = cartesian_point_peaks(
+                xp.where(covered[..., None], image, 0),
+                centers,
+                (pitch / 2 - cz, first_y, -cx),
+                output.voxel_size_um,
+                extent,
+            )
+            assert len(xp.unique(indices, axis=0)) == len(centers)
+            peaks.append(indices)
+        xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
+        return
+
     pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
     observed[~covered] = 0
     correlation = signal.correlate(

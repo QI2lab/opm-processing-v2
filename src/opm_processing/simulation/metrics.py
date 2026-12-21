@@ -12,6 +12,33 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
 
+def cartesian_point_peaks(
+    volume: xp.ndarray,
+    centers_xyz_um: xp.ndarray,
+    origin_zyx_um: tuple[float, float, float],
+    voxel_size_zyx_um: tuple[float, float, float],
+    psf_half_extent_zyx_um: tuple[float, float, float],
+) -> xp.ndarray:
+    """Locate the brightest Cartesian voxel in each emitter's PSF support.
+
+    Return ZYX indices in emitter order. The origin is the center of voxel
+    (0, 0, 0). Clip the search to the recorded field for points near an edge.
+    """
+    spacing = xp.asarray(voxel_size_zyx_um)
+    centers = (centers_xyz_um[:, ::-1] - xp.asarray(origin_zyx_um)) / spacing
+    radius = xp.asarray(psf_half_extent_zyx_um) / spacing
+    shape = xp.asarray(volume.shape)
+    starts = xp.clip(xp.ceil(centers - radius), 0, shape).astype(int)
+    stops = xp.clip(xp.floor(centers + radius) + 1, 0, shape).astype(int)
+    offsets = []
+    for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
+        patch = volume[tuple(map(slice, start, stop))]
+        if not patch.size or xp.ptp(patch) == 0:
+            raise ValueError(f"No point peak in ZYX window {start} to {stop}")
+        offsets.append(xp.stack(xp.unravel_index(patch.argmax(), patch.shape)))
+    return starts + xp.stack(offsets)
+
+
 def isolated_point_windows(
     centers_xyz_um: xp.ndarray,
     shape_syx: tuple[int, int, int],
