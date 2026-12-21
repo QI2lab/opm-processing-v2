@@ -11,7 +11,12 @@ from fsspec.implementations.local import LocalFileSystem
 from opm_v2.handlers.iterative_data_handler import ITERATIVE_METADATA_KEY
 from opm_v2.utils.ao_policy import SEQUENTIAL_CORRECTIONS
 from opm_v2.utils.fluidics_program import FluidicsStep
-from tests.fixtures.optics import CHANNELS_NM, EXPOSURES_MS, SCAN_STEPS_UM
+from tests.fixtures.optics import (
+    CHANNELS_NM,
+    EXPOSURES_MS,
+    PROJECTION_EXPOSURES_MS,
+    SCAN_STEPS_UM,
+)
 from useq import MDAEvent
 
 from opm_processing.dataio.acquisition import ChannelMetadata
@@ -80,13 +85,12 @@ def acquisition_path(fs_module, monkeypatch, request, experiment):
     return directory / "images.ome.zarr"
 
 
-def acquisition_plans():
+def acquisition_plans(scans, exposures_ms):
     """Pair each stored wavelength with each exposure, alone and in two-channel scans."""
-    scans = [("projection", None), *product(("mirror", "stage"), SCAN_STEPS_UM)]
-    channels = [((nm, ms),) for nm, ms in product(CHANNELS_NM, EXPOSURES_MS)]
+    channels = [((nm, ms),) for nm, ms in product(CHANNELS_NM, exposures_ms)]
     channels.extend(
         tuple(zip(CHANNELS_NM, times, strict=True))
-        for times in product(EXPOSURES_MS, repeat=len(CHANNELS_NM))
+        for times in product(exposures_ms, repeat=len(CHANNELS_NM))
     )
     for (mode, step), times, positions, plan in product(
         scans, (1, 2), (1, 2), channels
@@ -162,7 +166,8 @@ def ao_plans():
         "active_channel_power": 10.0,
         "alignment_refocus_every_n_modes": 0,
     }
-    channels = tuple(zip(CHANNELS_NM, EXPOSURES_MS, strict=True))
+    scan_channels = tuple(zip(CHANNELS_NM, EXPOSURES_MS, strict=True))
+    projection_channels = tuple((nm, PROJECTION_EXPOSURES_MS[0]) for nm in CHANNELS_NM)
     for mode, schedule, start, policy, (layout, experiment, event) in product(
         ("mirror", "stage", "projection"),
         AO_SCHEDULES,
@@ -178,9 +183,11 @@ def ao_plans():
         }
         sizes = {"t": 2, "p": 2}
         step = None
+        channels = projection_channels
         if mode != "projection":
             sizes["z"] = 3
             step = SCAN_STEPS_UM[0]
+            channels = scan_channels
         sizes["c"] = len(channels)
         yield pytest.param(
             mode,
@@ -198,7 +205,7 @@ def ao_plans():
                 "projection",
                 None,
                 {"t": 1, "p": 1, "c": 2},
-                channels,
+                projection_channels,
                 {**defaults, key: value},
                 None,
                 None,
@@ -290,7 +297,12 @@ def saved_acquisition(
 
 
 @pytest.mark.parametrize(
-    "mode,step,sizes,channels,ao,experiment,event", [*acquisition_plans(), *ao_plans()]
+    "mode,step,sizes,channels,ao,experiment,event",
+    [
+        *acquisition_plans([("projection", None)], PROJECTION_EXPOSURES_MS),
+        *acquisition_plans(product(("mirror", "stage"), SCAN_STEPS_UM), EXPOSURES_MS),
+        *ao_plans(),
+    ],
 )
 def test_acquisition_metadata(
     saved_acquisition,

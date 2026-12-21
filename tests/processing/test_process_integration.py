@@ -126,6 +126,7 @@ def gain_acquisition(
     step = microscope["scan_step_um"]
     # Repeat exposures at the same detector position. Only time zero supplies the fit.
     sizes = {"t": 2, "p": 200 if mode == "projection" else 20}
+    exposure_ms = PROJECTION_EXPOSURES_MS[0] if mode == "projection" else 10.0
     daq = {"mode": mode, "current_channel": "488nm"}
     if mode != "projection":
         sizes["z"] = 10
@@ -138,7 +139,7 @@ def gain_acquisition(
         events.append(
             MDAEvent(
                 index=index,
-                exposure=10.0,
+                exposure=exposure_ms,
                 metadata={
                     "DAQ": daq,
                     "Stage": {"x_pos": x, "y_pos": 0, "z_pos": 0},
