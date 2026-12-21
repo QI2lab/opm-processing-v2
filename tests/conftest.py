@@ -30,7 +30,9 @@ def pytest_collection_modifyitems(items):
             )
         # Shared tests run on whichever array backend is available.
         xp = getattr(item.module, "xp", None)
-        if xp is not None and xp.__name__ == "cupy":
+        if execution == "processing" and item.get_closest_marker("gpu"):
+            execution = "gpu"
+        elif xp is not None and xp.__name__ == "cupy":
             execution = "gpu"
         elif execution in ("simulator", "processing"):
             execution = "cpu"

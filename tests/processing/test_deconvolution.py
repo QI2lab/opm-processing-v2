@@ -1,0 +1,81 @@
+"""Measure resolution on the same simulated point volume before and after RLGC."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
+from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
+from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
+from opm_processing.simulation.backend import to_host, xp
+from opm_processing.simulation.metrics import (
+    isolated_point_windows,
+    mean_point_mtf,
+    mtf_profiles,
+)
+from opm_processing.simulation.optics import illumination_profile
+
+pytestmark = [pytest.mark.unit, pytest.mark.gpu]
+
+
+@pytest.mark.parametrize(
+    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+)
+@pytest.mark.parametrize(
+    "optical_settings", [(0.4, "uniform", 488)], indirect=True, ids=["0.4um-488nm"]
+)
+@pytest.mark.parametrize("exposure_ms", [10.0], indirect=True, ids=["10ms"])
+def test_point_mtf(
+    camera_volume,
+    lab_scene,
+    camera_calibration,
+    optical_settings,
+    simulation_parameters,
+    request,
+):
+    """Report the mean point MTF and MTF50 along each sampled oblique axis."""
+    from opm_processing.imageprocessing.rlgc import rlgc
+
+    step, profile, nm = optical_settings
+    microscope = simulation_parameters["microscope"]
+    pitch = microscope["pixel_size_um"]
+    spacing = (step, pitch, pitch)
+    windows = isolated_point_windows(
+        lab_scene.centers_xyz_um, camera_volume.shape, spacing, microscope
+    )
+    assert len(windows) > 1
+    request.node.user_properties.append(("isolated_points", len(windows)))
+
+    camera = camera_calibration
+    calibrated = camera_correct(
+        to_host(camera_volume), camera.offset_adu, camera.electrons_per_adu
+    )
+    width = camera.shape_yx[1]
+    x = (xp.arange(width) - (width - 1) / 2) * pitch
+    field = illumination_profile(x, width * pitch, profile, simulation_parameters)
+    instrument = illumination_correct(
+        calibrated, to_host(xp.broadcast_to(field, camera.shape_yx))
+    )
+
+    parameters = psf_parameters_from_metadata(SimpleNamespace(deconvolution=None))
+    parameters["lens"] = dict(
+        microscope["psf_parameters"], NA=microscope["numerical_aperture"]
+    )
+    parameters["skewed_depth_um"] = microscope["psf_depth_um"]
+    psf = generate_skewed_psf(
+        nm / 1000, pitch, step, microscope["angle_deg"], parameters=parameters
+    )
+    restored = rlgc(instrument, psf, read_noise=camera.read_noise_e)
+    assert restored.shape == instrument.shape
+
+    for name, volume in (("instrument", instrument), ("rlgc", restored)):
+        mtf = mean_point_mtf(volume, windows)
+        assert xp.isfinite(mtf).all()
+        for axis, (frequency, curve, half) in mtf_profiles(mtf, spacing).items():
+            request.node.user_properties.extend(
+                [
+                    (f"{name}_{axis}_frequency", frequency.tolist()),
+                    (f"{name}_{axis}_mtf", curve.tolist()),
+                    (f"{name}_{axis}_mtf50", half),
+                ]
+            )
