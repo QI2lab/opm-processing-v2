@@ -18,15 +18,16 @@ def siemens_star_dips(
     pixel_size_um: float,
     features: Mapping,
 ) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
-    """Return radius, spoke period (both µm) and fractional dip for each circle.
+    """Return spatial frequency (line pairs/µm), period (µm) and fractional dip.
 
     Sample alternating spoke and gap centers at the star's known phase. Use
-    complete circles at one-pixel intervals outside the unpatterned center.
+    complete circles at one-pixel intervals from the outside inward so that
+    spatial frequency increases. One bright spoke and gap form one period.
     """
     cycles = features["cycles"]
     radius = features["radius_um"]
     radii = xp.arange(1, int(radius / pixel_size_um) + 1) * pixel_size_um
-    radii = radii[radii > radius * features["center_radius_fraction"]]
+    radii = radii[radii > radius * features["center_radius_fraction"]][::-1]
     angles = xp.arange(2 * cycles) * xp.pi / cycles
     r = radii[:, None] / pixel_size_um
     y = center_yx_px[0] + r * xp.sin(angles)
@@ -36,7 +37,8 @@ def siemens_star_dips(
     )
     bright = samples[:, ::2].mean(axis=1)
     gap = samples[:, 1::2].mean(axis=1)
-    return radii, 2 * xp.pi * radii / cycles, (bright - gap) / bright
+    period = 2 * xp.pi * radii / cycles
+    return 1 / period, period, (bright - gap) / bright
 
 
 def line_pair_dips(

@@ -104,6 +104,24 @@ def processing_scan(
 
 
 @pytest.fixture(scope="package")
+def processed_scan(processing_scan, tmp_path_factory):
+    """Run each setting once, sharing the deskew-only baseline across RLGC steps."""
+
+    @cache
+    def run(step, mode, deconvolve):
+        raw = processing_scan(step, mode)
+        directory = tmp_path_factory.mktemp("processed")
+        process(raw, output=directory, deconvolve=deconvolve, flatfield_correction=True)
+        stem = acquisition_stem(raw)
+        kind = "decon_deskewed" if deconvolve else "deskewed"
+        volume = directory / f"{stem}_{kind}.ome.zarr"
+        projection = directory / f"{stem}_max_z_{kind}.ome.zarr"
+        return load_acquisition_metadata(raw), volume, projection
+
+    return run
+
+
+@pytest.fixture(scope="package")
 def cartesian_camera(
     target,
     profile,
@@ -220,31 +238,28 @@ def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
 )
 def test_process(
     target,
+    wavelength_nm,
+    exposure_ms,
     deconvolve,
     mode,
     step,
-    processing_scan,
+    processed_scan,
     cartesian_reference,
     lab_scene_factory,
     simulation_parameters,
-    tmp_path,
     request,
 ):
-    """Check point locations or report displacement and target-specific measurements."""
-    raw = processing_scan(step, mode)
-    process(raw, output=tmp_path, deconvolve=deconvolve, flatfield_correction=True)
-
-    stem = acquisition_stem(raw)
-    kind = "decon_deskewed" if deconvolve else "deskewed"
-    path = tmp_path / f"{stem}_{kind}.ome.zarr"
-    state = ProcessingState.read(processing_state_path(tmp_path, stem))
+    """Check point locations and line resolution, and report the other target metrics."""
+    acquisition, path, projection = processed_scan(step, mode, deconvolve)
+    state = ProcessingState.read(
+        processing_state_path(path.parent, acquisition_stem(acquisition.path))
+    )
     scene = lab_scene_factory(target)
     positions = len(scene.positions)
     assert state.completed_tiles(path) == {(0, p) for p in range(positions)}
     output = open_position_collection(path)
     assert output.voxel_size_um == (0.23, 0.115, 0.115)
 
-    acquisition = load_acquisition_metadata(raw)
     assert acquisition.mode == mode
     assert acquisition.scan_axis_step_um == step
     center_y, references = cartesian_reference
@@ -278,13 +293,8 @@ def test_process(
         assert observed.shape == reference.shape
         if target != "points":
             if target in ("siemens-star", "line-pairs"):
-                metrics = resolution_curve(
-                    tmp_path / f"{stem}_max_z_{kind}.ome.zarr",
-                    scene,
-                    (cy / pitch, cx / pitch),
-                    pitch,
-                    simulation_parameters["specimens"][target]["features"],
-                )
+                features = simulation_parameters["specimens"][target]["features"]
+                metrics = resolution_curve(projection, scene, acquisition, features)
             else:
                 pearson = xp.corrcoef(
                     observed[covered].ravel(), reference[covered].ravel()
@@ -294,6 +304,12 @@ def test_process(
             request.node.user_properties.extend(
                 (f"p{position}_{name}", value) for name, value in metrics.items()
             )
+            if target == "line-pairs":
+                baseline = None
+                if deconvolve:
+                    source, _, standard = processed_scan(0.4, mode, False)
+                    baseline = resolution_curve(standard, scene, source, features)
+                assert_line_pair_dips(metrics, baseline, wavelength_nm, exposure_ms)
             continue
 
         centers = scene.centers_xyz_um
@@ -315,14 +331,24 @@ def test_process(
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
 
 
-def resolution_curve(path, scene, center_yx_px, pitch, features):
+def resolution_curve(path, scene, acquisition, features):
     """Read the full saved maximum-Z image at the target's physical center."""
+    pitch = acquisition.pixel_size_um
+    _, cy, cx = camera_grid_center(
+        acquisition.shape[-3:],
+        pitch,
+        acquisition.scan_axis_step_um,
+        acquisition.angle_deg,
+    )
+    center_yx_px = (cy / pitch, cx / pitch)
     (volume,) = open_position_collection(path).arrays
     image = xp.asarray(volume[0, 0, 0].read().result())
     if scene.kind == "siemens-star":
-        radii, spacing, dips = siemens_star_dips(image, center_yx_px, pitch, features)
+        frequency, spacing, dips = siemens_star_dips(
+            image, center_yx_px, pitch, features
+        )
         return {
-            "radius_um": radii.tolist(),
+            "frequency_lp_per_um": frequency.tolist(),
             "spacing_um": spacing.tolist(),
             "dip": dips.tolist(),
         }
@@ -330,6 +356,25 @@ def resolution_curve(path, scene, center_yx_px, pitch, features):
         image, center_yx_px, pitch, scene.centers_xyz_um[:, 0], features["length_um"]
     )
     return {"spacing_um": features["gaps_um"], "dip": dips}
+
+
+def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
+    """Require a positive dip and deeper RLGC dips at each resolved baseline spacing."""
+    required = (
+        0.23
+        if baseline is not None and wavelength_nm == 488 and exposure_ms == 10
+        else 0.35
+    )
+    dip = measured["dip"][measured["spacing_um"].index(required)]
+    assert dip is not None and dip > 0, f"No dip at {required} µm"
+    if baseline is not None:
+        for spacing, dip, standard in zip(
+            measured["spacing_um"], measured["dip"], baseline["dip"], strict=True
+        ):
+            if standard is not None:
+                assert dip is not None and dip > standard, (
+                    f"{spacing} µm pair: RLGC dip {dip}, deskew-only dip {standard}"
+                )
 
 
 def spatial_lag(observed, reference, covered):
