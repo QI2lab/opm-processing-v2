@@ -229,14 +229,22 @@ def _source_blocks(
         yield axes, block[zi, yi] * lateral
 
 
-def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> Axes:
-    """Return the full scan, tilted row and X coordinates in micrometers."""
+def _sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
+    """Return fine row and column coordinates relative to the sensor center."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     rows, columns = (
         round(size * p["pixel_size_um"] / pitch) for size in config["camera_shape_yx"]
     )
     row_um, x_um = ((xp.arange(n) - (n - 1) / 2) * pitch for n in (rows, columns))
+    return row_um, x_um
+
+
+def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> Axes:
+    """Return the full scan, tilted row and X coordinates in micrometers."""
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    row_um, x_um = _sensor_axes(config)
     psf_y = centered_axis(p["psf_half_extent_zyx_um"][1], pitch)
     half_scan = (
         scene.axes_zyx_um[1][-1]
@@ -263,17 +271,74 @@ def optical_scan(
     mass at peak excitation. The sheet moves before each convolution.
     Sample at (x, s + r cos θ, r sin θ).
     """
+    yield from _image_planes(
+        scene,
+        config,
+        scan_axes(scene, config, scan_step_um),
+        excitation_nm=excitation_nm,
+        emission_nm=emission_nm,
+        profile=profile,
+        source_rate_per_ms=source_rate_per_ms,
+        roi_zx=roi_zx,
+        scan_axis="y",
+    )
+
+
+def cartesian_scan(
+    scene: LabScene,
+    config: Mapping,
+    *,
+    wavelength_nm: int,
+    z_um: xp.ndarray,
+    center_y_um: float = 0.0,
+) -> Iterator[OpticalPlane]:
+    """Move an XY light sheet and the detection focus together along Z.
+
+    The beam propagates along Y with its waist at Y=0. Moving the detector
+    field in Y changes only the sampled coordinates, not the beam waist.
+    """
+    y, x = _sensor_axes(config)
+    microscope = dict(config["microscope"], angle_deg=0.0)
+    yield from _image_planes(
+        scene,
+        dict(config, microscope=microscope),
+        (z_um, y + center_y_um, x),
+        excitation_nm=wavelength_nm,
+        emission_nm=wavelength_nm,
+        profile="uniform",
+        source_rate_per_ms=config["optics"]["source_rate_per_ms"],
+        roi_zx=(0, 0),
+        scan_axis="z",
+    )
+
+
+def _image_planes(
+    scene: LabScene,
+    config: Mapping,
+    grid: Axes,
+    *,
+    excitation_nm: float,
+    emission_nm: float,
+    profile: Profile,
+    source_rate_per_ms: float,
+    roi_zx: tuple[int, int],
+    scan_axis: Literal["y", "z"],
+) -> Iterator[OpticalPlane]:
+    """Illuminate the specimen and convolve with the PSF in each focal frame."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
     psf_axes, psf = detection_psf(config, emission_nm)
-    scans, rows, columns = scan_axes(scene, config, scan_step_um)
+    scans, rows, columns = grid
     blocks = list(_source_blocks(scene, roi_zx, psf_axes, config, profile))
     row_z = rows * xp.sin(theta)
     row_y = rows * xp.cos(theta)
-    for s in scans:
+    for position in scans:
+        s = position if scan_axis == "y" else xp.zeros_like(position)
         mean = xp.zeros((len(rows), len(columns)), dtype=xp.float32)
         for (z, y, x), density in blocks:
+            if scan_axis == "z":
+                z = z - position
             # Only rows inside the convolution support can receive light.
             dz, dy = psf_axes[0][-1] + pitch, psf_axes[1][-1] + pitch
             active = (
@@ -296,10 +361,10 @@ def optical_scan(
                 field, axes, (s.reshape(1), rows[active], columns[cols]), p
             )
             mean[xp.ix_(active, cols)] += observed[0]
-        # Cartesian convolution volume times the fine oblique sample area.
+        # Cartesian convolution volume times the fine sensor sample area.
         xp.maximum(mean, 0, out=mean)
         mean *= source_rate_per_ms * pitch**3 * pitch**2
-        yield OpticalPlane(s, rows, columns, mean)
+        yield OpticalPlane(position, rows, columns, mean)
 
 
 def render_scan(
