@@ -22,7 +22,14 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu]
     "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
 )
 @pytest.mark.parametrize(
-    "optical_settings", [(0.4, "uniform", 488)], indirect=True, ids=["0.4um-488nm"]
+    "optical_settings, scan_factor",
+    [
+        pytest.param((0.4, "uniform", 488), 1, id="0.4um-488nm"),
+        pytest.param((0.1, "uniform", 488), 1, id="0.1um-488nm"),
+        pytest.param((0.4, "uniform", 488), 4, id="0.4um-488nm-4x"),
+    ],
+    indirect=["optical_settings"],
+    scope="session",
 )
 @pytest.mark.parametrize("exposure_ms", [10.0], indirect=True, ids=["10ms"])
 def test_point_mtf(
@@ -30,6 +37,7 @@ def test_point_mtf(
     lab_scene,
     camera_calibration,
     optical_settings,
+    scan_factor,
     simulation_parameters,
     request,
 ):
@@ -39,12 +47,7 @@ def test_point_mtf(
     step, profile, nm = optical_settings
     microscope = simulation_parameters["microscope"]
     pitch = microscope["pixel_size_um"]
-    spacing = (step, pitch, pitch)
-    windows = isolated_point_windows(
-        lab_scene.centers_xyz_um, camera_volume.shape, spacing, microscope
-    )
-    assert len(windows) > 1
-    request.node.user_properties.append(("isolated_points", len(windows)))
+    reconstruction_step = step / scan_factor
 
     camera = camera_calibration
     calibrated = camera_correct(
@@ -62,13 +65,36 @@ def test_point_mtf(
         microscope["psf_parameters"], NA=microscope["numerical_aperture"]
     )
     parameters["skewed_depth_um"] = microscope["psf_depth_um"]
+    # RLGC samples the blurred estimate at acquired planes. Its PSF lives
+    # on the reconstruction grid even when only every fourth plane was acquired.
     psf = generate_skewed_psf(
-        nm / 1000, pitch, step, microscope["angle_deg"], parameters=parameters
+        nm / 1000,
+        pitch,
+        reconstruction_step,
+        microscope["angle_deg"],
+        parameters=parameters,
     )
-    restored = rlgc(instrument, psf, read_noise=camera.read_noise_e)
-    assert restored.shape == instrument.shape
+    restored = rlgc(
+        instrument,
+        psf,
+        read_noise=camera.read_noise_e,
+        scan_upsample_factor=scan_factor,
+        boundary="reflect" if scan_factor == 1 else "zero",
+        verbose=1,
+    )
+    planes = (instrument.shape[0] - 1) * scan_factor + 1
+    assert restored.shape == (planes, *instrument.shape[1:])
 
-    for name, volume in (("instrument", instrument), ("rlgc", restored)):
+    for name, volume, scan_step in (
+        ("instrument", instrument, step),
+        ("rlgc", restored, reconstruction_step),
+    ):
+        spacing = (scan_step, pitch, pitch)
+        windows = isolated_point_windows(
+            lab_scene.centers_xyz_um, volume.shape, spacing, microscope
+        )
+        assert len(windows) > 1
+        request.node.user_properties.append((f"{name}_isolated_points", len(windows)))
         mtf = mean_point_mtf(volume, windows)
         assert xp.isfinite(mtf).all()
         for axis, (frequency, curve, half) in mtf_profiles(mtf, spacing).items():
