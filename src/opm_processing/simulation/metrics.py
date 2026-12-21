@@ -1,15 +1,73 @@
-"""Statistics for simulated camera measurements, photon counts and point responses."""
+"""Statistics for simulated camera measurements and optical resolution targets."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from opm_processing.simulation.backend import ndimage, special, xp
+from opm_processing.simulation.backend import ndimage, signal, special, xp
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from numpy.typing import ArrayLike
+
+
+def siemens_star_dips(
+    projection: xp.ndarray,
+    center_yx_px: tuple[float, float],
+    pixel_size_um: float,
+    features: Mapping,
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+    """Return radius, spoke period (both µm) and fractional dip for each circle.
+
+    Sample alternating spoke and gap centers at the star's known phase. Use
+    complete circles at one-pixel intervals outside the unpatterned center.
+    """
+    cycles = features["cycles"]
+    radius = features["radius_um"]
+    radii = xp.arange(1, int(radius / pixel_size_um) + 1) * pixel_size_um
+    radii = radii[radii > radius * features["center_radius_fraction"]]
+    angles = xp.arange(2 * cycles) * xp.pi / cycles
+    r = radii[:, None] / pixel_size_um
+    y = center_yx_px[0] + r * xp.sin(angles)
+    x = center_yx_px[1] + r * xp.cos(angles)
+    samples = ndimage.map_coordinates(
+        projection.astype(xp.float32, copy=False), xp.stack((y, x)), order=1
+    )
+    bright = samples[:, ::2].mean(axis=1)
+    gap = samples[:, 1::2].mean(axis=1)
+    return radii, 2 * xp.pi * radii / cycles, (bright - gap) / bright
+
+
+def line_pair_dips(
+    projection: xp.ndarray,
+    center_yx_px: tuple[float, float],
+    pixel_size_um: float,
+    centers_x_um: xp.ndarray,
+    length_um: float,
+) -> list[float | None]:
+    """Measure the trough relative to the weaker peak in each simulated pair.
+
+    Average along the lines, then match each known X center to its nearest
+    local maximum. A pair without two distinct peaks has no measurable dip.
+    """
+    cy, cx = center_yx_px
+    y_um = (xp.arange(projection.shape[0]) - cy) * pixel_size_um
+    profile = projection[xp.abs(y_um) <= length_um / 2].mean(axis=0)
+    peaks, _ = signal.find_peaks(profile)
+    if not peaks.size:
+        return [None] * (centers_x_um.size // 2)
+    peak_x_um = (peaks - cx) * pixel_size_um
+    nearest = xp.abs(peak_x_um[:, None] - centers_x_um).argmin(axis=0)
+    dips = []
+    for left, right in peaks[nearest].reshape(-1, 2).tolist():
+        if left == right:
+            dips.append(None)
+            continue
+        weaker = xp.minimum(profile[left], profile[right])
+        trough = profile[left : right + 1].min()
+        dips.append(float((weaker - trough) / weaker))
+    return dips
 
 
 def cartesian_point_peaks(

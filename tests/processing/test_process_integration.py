@@ -44,7 +44,11 @@ from opm_processing.process import (
 )
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import ScanMode, capture_scan
-from opm_processing.simulation.metrics import cartesian_point_peaks
+from opm_processing.simulation.metrics import (
+    cartesian_point_peaks,
+    line_pair_dips,
+    siemens_star_dips,
+)
 from opm_processing.simulation.optics import cartesian_scan, illumination_profile
 
 pytestmark = pytest.mark.integration
@@ -226,7 +230,7 @@ def test_process(
     tmp_path,
     request,
 ):
-    """Check point locations or report agreement at every position without alignment."""
+    """Check point locations or report displacement and target-specific measurements."""
     raw = processing_scan(step, mode)
     process(raw, output=tmp_path, deconvolve=deconvolve, flatfield_correction=True)
 
@@ -273,9 +277,22 @@ def test_process(
         reference = xp.asarray(image)
         assert observed.shape == reference.shape
         if target != "points":
-            pearson, lag = spatial_agreement(observed, reference, covered)
+            if target in ("siemens-star", "line-pairs"):
+                metrics = resolution_curve(
+                    tmp_path / f"{stem}_max_z_{kind}.ome.zarr",
+                    scene,
+                    (cy / pitch, cx / pitch),
+                    pitch,
+                    simulation_parameters["specimens"][target]["features"],
+                )
+            else:
+                pearson = xp.corrcoef(
+                    observed[covered].ravel(), reference[covered].ravel()
+                )
+                metrics = {"pearson": float(pearson[0, 1])}
+            metrics["lag_zyx"] = spatial_lag(observed, reference, covered)
             request.node.user_properties.extend(
-                [(f"p{position}_pearson", pearson), (f"p{position}_lag_zyx", lag)]
+                (f"p{position}_{name}", value) for name, value in metrics.items()
             )
             continue
 
@@ -298,13 +315,28 @@ def test_process(
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
 
 
-def spatial_agreement(observed, reference, covered):
-    """Measure Pearson correlation and ZYX lag over the common measured field."""
-    pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
+def resolution_curve(path, scene, center_yx_px, pitch, features):
+    """Read the full saved maximum-Z image at the target's physical center."""
+    (volume,) = open_position_collection(path).arrays
+    image = xp.asarray(volume[0, 0, 0].read().result())
+    if scene.kind == "siemens-star":
+        radii, spacing, dips = siemens_star_dips(image, center_yx_px, pitch, features)
+        return {
+            "radius_um": radii.tolist(),
+            "spacing_um": spacing.tolist(),
+            "dip": dips.tolist(),
+        }
+    dips = line_pair_dips(
+        image, center_yx_px, pitch, scene.centers_xyz_um[:, 0], features["length_um"]
+    )
+    return {"spacing_um": features["gaps_um"], "dip": dips}
+
+
+def spatial_lag(observed, reference, covered):
+    """Measure ZYX lag over the common measured field."""
     observed[~covered] = 0
     correlation = signal.correlate(
         observed, xp.where(covered[..., None], reference, 0), mode="full", method="fft"
     )
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
-    lag = tuple(int(i) - (n - 1) for i, n in zip(peak, reference.shape, strict=True))
-    return float(pearson[0, 1]), lag
+    return tuple(int(i) - (n - 1) for i, n in zip(peak, reference.shape, strict=True))
