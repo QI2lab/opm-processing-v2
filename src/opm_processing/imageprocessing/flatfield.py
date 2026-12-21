@@ -260,6 +260,18 @@ def estimate_residual_detector_gain(
     return gains
 
 
+def apply_flatfield(
+    calibrated: np.ndarray,
+    field: np.ndarray,
+    residual_gain_x: np.ndarray | None = None,
+) -> np.ndarray:
+    """Divide camera-corrected data by its illumination field, then its residual X gain."""
+    corrected = illumination_correct(calibrated, field)
+    if residual_gain_x is not None:
+        corrected /= residual_gain_x
+    return corrected
+
+
 def iter_illumination_fields(
     datastore: ts.TensorStore | np.ndarray,
     camera_offset: float,

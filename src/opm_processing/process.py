@@ -65,16 +65,16 @@ from opm_processing.dataio.roi import (
     PhysicalRoi,
     world_roi_to_skewed_bounds,
 )
-from opm_processing.imageprocessing.camera import (
-    camera_correct,
-    illumination_correct,
-)
+from opm_processing.imageprocessing.camera import camera_correct
 from opm_processing.imageprocessing.coordinates import (
     STAGE_COORDINATE_VERSION,
     deskewed_stage_scan_offsets,
     stage_z_level_indices,
 )
-from opm_processing.imageprocessing.flatfield import estimate_residual_detector_gain
+from opm_processing.imageprocessing.flatfield import (
+    apply_flatfield,
+    estimate_residual_detector_gain,
+)
 from opm_processing.imageprocessing.maxtilefusion import MaxTileFusion
 from opm_processing.imageprocessing.opmtools import (
     deskew_shape_estimator,
@@ -1564,8 +1564,8 @@ def process(
         typer.Option(
             "--estimate-detector-gain",
             help=(
-                "Enable flatfield correction and estimate residual column gain per "
-                "channel from full-resolution samples, bypassing stored gain."
+                "Use the camera offset and conversion without a column map. Apply "
+                "flatfield correction, then correct residual column gain per channel."
             ),
         ),
     ] = False,
@@ -1596,8 +1596,8 @@ def process(
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
     estimate_detector_gain : bool
-        Estimate channel-specific column gains after accounting for illumination.
-        Enables flatfield correction and bypasses stored detector gains.
+        Estimate residual column gains from full-resolution, flatfield-corrected
+        samples. Apply them after illumination correction. Skip fixed column maps.
     create_fused_max_projection : bool
         Fuse per-tile maximum-Z images using nominal stage placements.
     write_fused_max_projection_tiff : bool
@@ -1861,7 +1861,7 @@ def process_skewed(
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
     estimate_detector_gain : bool
-        Use a no-gain flatfield and estimate one residual X profile per channel.
+        Apply one residual X profile per channel after illumination correction.
     create_fused_max_projection : bool
         Fuse per-tile maximum-Z images using nominal stage placements.
     write_fused_max_projection_tiff : bool
@@ -2380,7 +2380,7 @@ def process_skewed(
         )
 
     if estimate_detector_gain:
-        channel_gains = estimate_residual_detector_gain(
+        residual_gain_x = estimate_residual_detector_gain(
             datastore,
             flatfields,
             camera_offset,
@@ -2388,11 +2388,7 @@ def process_skewed(
             stage_positions_raw,
             signal_mask=signal_mask,
         )
-        processing_configuration["estimated_detector_gain_x"] = channel_gains.tolist()
-        # Recheck empty tiles after applying the newly estimated gain.
-        signal_mask = None
-    else:
-        channel_gains = (detector_gain_x,) * len(channels)
+        processing_configuration["post_illumination_gain_x"] = residual_gain_x.tolist()
     processing_configuration["illumination_sha256"] = (
         file_sha256(flatfield_path) if flatfield_correction else None
     )
@@ -2608,7 +2604,7 @@ def process_skewed(
                     camera_offset,
                     camera_conversion,
                     detector_x_offset=detector_x_offset,
-                    detector_gain_x=channel_gains[chan_idx],
+                    detector_gain_x=detector_gain_x,
                 )
                 if tile_is_empty(
                     signal_mask,
@@ -2643,8 +2639,12 @@ def process_skewed(
                             )
                         )
                     continue
-                deskew_input = illumination_correct(
-                    camera_calibrated_data, illumination
+                deskew_input = apply_flatfield(
+                    camera_calibrated_data,
+                    illumination,
+                    residual_gain_x[chan_idx, x_slice]
+                    if estimate_detector_gain
+                    else None,
                 )
                 del raw_data, camera_calibrated_data
                 if scan_axis_reversed:
@@ -2892,7 +2892,7 @@ def process_projection(
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
     estimate_detector_gain : bool
-        Use a no-gain flatfield and estimate one residual X profile per channel.
+        Apply one residual X profile per channel after illumination correction.
     write_fused_max_projection_tiff : bool
         Export the stage-placed maximum projection as OME-TIFF.
     time_range : tuple[int, int] or None
@@ -3119,7 +3119,7 @@ def process_projection(
         )
 
     if estimate_detector_gain:
-        channel_gains = estimate_residual_detector_gain(
+        residual_gain_x = estimate_residual_detector_gain(
             datastore,
             flatfields,
             camera_offset,
@@ -3127,11 +3127,7 @@ def process_projection(
             stage_positions_raw,
             signal_mask=signal_mask,
         )
-        processing_configuration["estimated_detector_gain_x"] = channel_gains.tolist()
-        # Recheck empty tiles after applying the newly estimated gain.
-        signal_mask = None
-    else:
-        channel_gains = (detector_gain_x,) * len(channels)
+        processing_configuration["post_illumination_gain_x"] = residual_gain_x.tolist()
     processing_configuration["illumination_sha256"] = (
         file_sha256(flatfield_path) if flatfield_correction else None
     )
@@ -3190,7 +3186,7 @@ def process_projection(
                 raw_data,
                 camera_offset,
                 camera_conversion,
-                detector_gain_x=channel_gains[chan_idx],
+                detector_gain_x=detector_gain_x,
             )
 
             if tile_is_empty(
@@ -3207,8 +3203,10 @@ def process_projection(
                     ts_store[pos_idx][t_idx, chan_idx].write(output_dtype.type(0))
                 )
                 continue
-            image = illumination_correct(
-                camera_calibrated_data, flatfields[0, chan_idx]
+            image = apply_flatfield(
+                camera_calibrated_data,
+                flatfields[0, chan_idx],
+                residual_gain_x[chan_idx] if estimate_detector_gain else None,
             )
             del raw_data, camera_calibrated_data
             if deconvolve:

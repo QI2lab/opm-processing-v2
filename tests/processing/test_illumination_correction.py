@@ -1,11 +1,17 @@
 """Illumination correction with known simulator fields on planes and stacks."""
 
+from dataclasses import replace
 from typing import get_args
 
 import pytest
 
-from opm_processing.imageprocessing.camera import illumination_correct
+from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
+from opm_processing.imageprocessing.flatfield import (
+    apply_flatfield,
+    estimate_residual_detector_gain,
+)
 from opm_processing.simulation.backend import to_host, xp
+from opm_processing.simulation.camera import digitize
 from opm_processing.simulation.optics import Profile, illumination_profile
 
 pytestmark = pytest.mark.unit
@@ -61,3 +67,37 @@ def test_mirror_illumination_correction(illumination_fields):
     stack = xp.full(fields.shape, 1024, dtype=xp.float32)
     corrected = illumination_correct(to_host(stack * fields), to_host(fields))
     xp.testing.assert_array_equal(xp.asarray(corrected), stack)
+
+
+@pytest.mark.parametrize("profile", get_args(Profile))
+def test_residual_column_correction(
+    profile, illumination_fields, camera_calibration, camera_gain_profile
+):
+    """The column response remains after illumination correction and is removed last."""
+    camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
+    levels = xp.linspace(24, 240, 200, dtype=xp.float32)
+    signal = levels[:, None, None] * illumination_fields[profile]
+    field = to_host(illumination_fields[profile])
+    samples = to_host(digitize(signal, camera, seed=0))
+    (residual,) = estimate_residual_detector_gain(
+        samples.reshape(1, 20, 1, 10, *camera.shape_yx),
+        field[None, None],
+        camera.offset_adu,
+        camera.electrons_per_adu,
+    )
+    raw = digitize(signal, camera, seed=1)
+    calibrated = camera_correct(
+        to_host(raw), camera.offset_adu, camera.electrons_per_adu
+    )
+    illuminated = apply_flatfield(calibrated, field)
+    corrected = apply_flatfield(calibrated, field, residual)
+    xp.testing.assert_allclose(
+        xp.asarray(illuminated).mean(axis=(0, 1), dtype=xp.float64),
+        levels.mean() * camera_gain_profile,
+        rtol=0.01,
+    )
+    xp.testing.assert_allclose(
+        xp.asarray(corrected).mean(axis=(0, 1), dtype=xp.float64),
+        levels.mean(),
+        rtol=0.01,
+    )
