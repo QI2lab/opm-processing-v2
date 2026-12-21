@@ -1,11 +1,18 @@
 """Compare processed OME-Zarr scans to a fixed Cartesian light-sheet image."""
 
 from functools import cache
+from itertools import product, repeat
 from shutil import copytree
 from typing import get_args
 
 import pytest
-from tests.fixtures.optics import SCAN_STEPS_UM
+from tests.fixtures.optics import (
+    CHANNELS_NM,
+    EXPOSURES_MS,
+    GEOMETRIES,
+    PROFILES,
+    SCAN_STEPS_UM,
+)
 
 from opm_processing.dataio.acquisition import acquisition_stem
 from opm_processing.dataio.deconvolution import (
@@ -20,7 +27,7 @@ from opm_processing.dataio.processing_state import (
     ProcessingState,
     processing_state_path,
 )
-from opm_processing.imageprocessing.camera import camera_correct
+from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
 from opm_processing.imageprocessing.opmpsf import (
     camera_grid_center,
     centered_sensor_axes,
@@ -29,35 +36,63 @@ from opm_processing.imageprocessing.opmpsf import (
     integrate_camera_pixels,
 )
 from opm_processing.imageprocessing.opmtools import deskew_coverage
-from opm_processing.process import load_acquisition_metadata, process
+from opm_processing.process import (
+    flatfield_shape,
+    load_acquisition_metadata,
+    process,
+    write_flatfield,
+)
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import ScanMode, capture_scan
 from opm_processing.simulation.metrics import cartesian_point_peaks
-from opm_processing.simulation.optics import cartesian_scan
+from opm_processing.simulation.optics import cartesian_scan, illumination_profile
 
 pytestmark = pytest.mark.integration
-WAVELENGTH_NM = 488
-EXPOSURE_MS = 10.0
+
+
+@pytest.fixture(scope="package")
+def illumination(profile, camera_calibration, simulation_parameters):
+    """Sample the known X profile at the camera pixel centers for both paths."""
+    width = camera_calibration.shape_yx[1]
+    pitch = simulation_parameters["microscope"]["pixel_size_um"]
+    x = (xp.arange(width) - (width - 1) / 2) * pitch
+    field = illumination_profile(x, width * pitch, profile, simulation_parameters)
+    return to_host(xp.broadcast_to(field, camera_calibration.shape_yx))
 
 
 @pytest.fixture(scope="package")
 def processing_scan(
-    target, saved_acquisitions, simulation_parameters, tmp_path_factory
+    target,
+    profile,
+    wavelength_nm,
+    exposure_ms,
+    illumination,
+    saved_acquisitions,
+    simulation_parameters,
+    tmp_path_factory,
 ):
-    """Set the simulated specimen index on private copies of the shared scans."""
+    """Give process private scans with the known specimen index and flatfield."""
     directory = tmp_path_factory.mktemp("processing")
     ns = dict(simulation_parameters["microscope"]["psf_parameters"])["ns"]
 
     @cache
     def acquire(step, mode):
         source = saved_acquisitions(
-            target, (step, "uniform", WAVELENGTH_NM), EXPOSURE_MS, mode
+            target, (step, profile, wavelength_nm), exposure_ms, mode
         )
         path = copytree(source, directory / source.name)
-        parameters = psf_parameters_from_metadata(load_acquisition_metadata(path))
+        acquisition = load_acquisition_metadata(path)
+        parameters = psf_parameters_from_metadata(acquisition)
         parameters["lens"]["ns"] = ns
         update_group_attributes(
             path, {"opm_processing": {"deconvolution": {"psf_parameters": parameters}}}
+        )
+        shape = flatfield_shape(acquisition)
+        write_flatfield(
+            directory / f"{acquisition_stem(path)}_flatfield.ome.tif",
+            repeat(illumination, shape[0] * shape[1]),
+            acquisition.pixel_size_um,
+            shape=shape,
         )
         return path
 
@@ -67,12 +102,16 @@ def processing_scan(
 @pytest.fixture(scope="package")
 def cartesian_camera(
     target,
+    profile,
+    wavelength_nm,
+    exposure_ms,
+    illumination,
     processing_scan,
     lab_scene_factory,
     camera_calibration,
     simulation_parameters,
 ):
-    """Digitize once per target at the physical bin centers of the 0.4 µm scan."""
+    """Digitize every position once at the physical bin centers of the 0.4 µm scan."""
     acquisition = load_acquisition_metadata(processing_scan(0.4, "mirror"))
     pitch = acquisition.pixel_size_um
     cz, cy, _ = camera_grid_center(
@@ -83,26 +122,33 @@ def cartesian_camera(
     )
     half_rows = (camera_calibration.shape_yx[0] - 1) / 2
     center_y = (round(cy / pitch - half_rows) + half_rows) * pitch - cy
-    planes = cartesian_scan(
-        lab_scene_factory(target),
-        simulation_parameters,
-        wavelength_nm=WAVELENGTH_NM,
-        z_um=xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz,
-        center_y_um=center_y,
-    )
-    raw = capture_scan(
-        tuple(planes), camera_calibration, exposure_ms=EXPOSURE_MS, seed=1
-    )
-    corrected = camera_correct(
-        to_host(raw),
-        camera_calibration.offset_adu,
-        camera_calibration.electrons_per_adu,
-    )
-    return acquisition, center_y, corrected
+    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+    scene = lab_scene_factory(target)
+    camera = camera_calibration
+
+    def capture_position(roi):
+        planes = cartesian_scan(
+            scene,
+            simulation_parameters,
+            wavelength_nm=wavelength_nm,
+            z_um=z_um,
+            center_y_um=center_y,
+            profile=profile,
+            roi_zx=roi,
+        )
+        raw = capture_scan(
+            tuple(planes), camera, exposure_ms=exposure_ms, roi_zx=roi, seed=1
+        )
+        calibrated = camera_correct(
+            to_host(raw), camera.offset_adu, camera.electrons_per_adu
+        )
+        return illumination_correct(calibrated, illumination)
+
+    return acquisition, center_y, tuple(map(capture_position, scene.positions))
 
 
-def cartesian_psf(acquisition):
-    """Integrate the 488 nm production field on the Cartesian ZYX grid."""
+def cartesian_psf(acquisition, wavelength_nm):
+    """Integrate the production field on the Cartesian ZYX grid."""
     parameters = psf_parameters_from_metadata(acquisition)
     parameters["lens"] = dict(parameters["lens"], sf=1, mode=1)
     samples = parameters["grid_oversampling"]
@@ -115,13 +161,14 @@ def cartesian_psf(acquisition):
     )
     # One detector row sets the projected spacing before optical oversampling.
     dxy, dz = y[0, 1, 0] / samples, z[0, 1, 0] / samples
-    # Field dimensions from generate_skewed_psf at 488 nm and 0.4 µm.
+    # Cartesian field dimensions used by generate_skewed_psf at 0.4 µm.
+    nxy, nz = {488: (485, 292), 637: (621, 380)}[wavelength_nm]
     field = create_psf_silicone_100x(
         dxy,
         dz,
-        485,
-        292,
-        WAVELENGTH_NM / 1000,
+        nxy,
+        nz,
+        wavelength_nm / 1000,
         parameters["skewed_depth_um"],
         parameters=parameters,
     )
@@ -140,18 +187,16 @@ def cartesian_psf(acquisition):
 
 
 @pytest.fixture(scope="module")
-def cartesian_reference(cartesian_camera, deconvolve):
+def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
     """Share the same reference across scan steps and acquisition modes."""
-    acquisition, center_y, image = cartesian_camera
+    acquisition, center_y, images = cartesian_camera
     if deconvolve:
         from opm_processing.imageprocessing.rlgc import rlgc
 
-        image = rlgc(
-            image,
-            cartesian_psf(acquisition),
-            read_noise=read_noise_from_metadata(acquisition),
-        )
-    return center_y, xp.asarray(image)
+        psf = cartesian_psf(acquisition, wavelength_nm)
+        noise = read_noise_from_metadata(acquisition)
+        images = tuple(rlgc(image, psf, read_noise=noise) for image in images)
+    return center_y, images
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
@@ -164,7 +209,11 @@ def cartesian_reference(cartesian_camera, deconvolve):
     ],
     scope="module",
 )
-@pytest.mark.parametrize("target", ["points", "sphere"], scope="package")
+@pytest.mark.parametrize(
+    "target, profile, wavelength_nm, exposure_ms",
+    list(product(GEOMETRIES, PROFILES, CHANNELS_NM, EXPOSURES_MS)),
+    scope="package",
+)
 def test_process(
     target,
     deconvolve,
@@ -177,23 +226,25 @@ def test_process(
     tmp_path,
     request,
 ):
-    """Check each point's location or measure sphere agreement without alignment."""
+    """Check point locations or report agreement at every position without alignment."""
     raw = processing_scan(step, mode)
-    process(raw, output=tmp_path, deconvolve=deconvolve)
+    process(raw, output=tmp_path, deconvolve=deconvolve, flatfield_correction=True)
 
     stem = acquisition_stem(raw)
     kind = "decon_deskewed" if deconvolve else "deskewed"
     path = tmp_path / f"{stem}_{kind}.ome.zarr"
     state = ProcessingState.read(processing_state_path(tmp_path, stem))
-    assert state.completed_tiles(path) == {(0, 0)}
+    scene = lab_scene_factory(target)
+    positions = len(scene.positions)
+    assert state.completed_tiles(path) == {(0, p) for p in range(positions)}
     output = open_position_collection(path)
     assert output.voxel_size_um == (0.23, 0.115, 0.115)
-    (volume,) = output.arrays
-    assert volume.dtype.numpy_dtype == xp.uint16
 
     acquisition = load_acquisition_metadata(raw)
     assert acquisition.mode == mode
     assert acquisition.scan_axis_step_um == step
+    center_y, references = cartesian_reference
+    assert acquisition.tile_count == len(output.arrays) == len(references) == positions
     # Refined scans retain the acquired endpoints. Use the actual grid for coverage.
     reconstruction = state.run(path).get("reconstruction", {})
     shape = tuple(reconstruction.get("shape_syx", acquisition.shape[-3:]))
@@ -201,15 +252,11 @@ def test_process(
     assert spacing == pytest.approx(0.4 if deconvolve else step)
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
     cz, cy, cx = camera_grid_center(shape, pitch, spacing, angle)
-    center_y, reference = cartesian_reference
-    _, height, width = reference.shape
+    _, height, width = references[0].shape
     y0 = round((cy + center_y) / pitch - (height - 1) / 2)
-    recorded = volume[0, 0, :, y0 : y0 + height, :width].read().result()
-    observed = xp.asarray(recorded, dtype=xp.float32)
-    assert observed.shape == reference.shape
     coverage = deskew_coverage(
         shape,
-        reference.shape,
+        references[0].shape,
         angle,
         spacing,
         pitch,
@@ -217,8 +264,22 @@ def test_process(
         origin_zy=(0, y0),
     )
     covered = xp.asarray(coverage, dtype=bool)
-    if target == "points":
-        centers = lab_scene_factory(target).centers_xyz_um
+    for position, (volume, image) in enumerate(
+        zip(output.arrays, references, strict=True)
+    ):
+        assert volume.dtype.numpy_dtype == xp.uint16
+        recorded = volume[0, 0, :, y0 : y0 + height, :width].read().result()
+        observed = xp.asarray(recorded, dtype=xp.float32)
+        reference = xp.asarray(image)
+        assert observed.shape == reference.shape
+        if target != "points":
+            pearson, lag = spatial_agreement(observed, reference, covered)
+            request.node.user_properties.extend(
+                [(f"p{position}_pearson", pearson), (f"p{position}_lag_zyx", lag)]
+            )
+            continue
+
+        centers = scene.centers_xyz_um
         extent = simulation_parameters["microscope"]["psf_half_extent_zyx_um"]
         peaks = []
         for image, first_y in (
@@ -235,8 +296,10 @@ def test_process(
             assert len(xp.unique(indices, axis=0)) == len(centers)
             peaks.append(indices)
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
-        return
 
+
+def spatial_agreement(observed, reference, covered):
+    """Measure Pearson correlation and ZYX lag over the common measured field."""
     pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
     observed[~covered] = 0
     correlation = signal.correlate(
@@ -244,6 +307,4 @@ def test_process(
     )
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
     lag = tuple(int(i) - (n - 1) for i, n in zip(peak, reference.shape, strict=True))
-    request.node.user_properties.extend(
-        [("pearson", float(pearson[0, 1])), ("lag_zyx", lag)]
-    )
+    return float(pearson[0, 1]), lag

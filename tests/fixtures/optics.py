@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from functools import cache
+from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
@@ -41,13 +43,16 @@ def simulation_parameters():
 
 @pytest.fixture(scope="session")
 def saved_acquisitions(tmp_path_factory, simulation_parameters):
-    """Share one complete OME-Zarr per setup across simulator and processing tests."""
-    directory = tmp_path_factory.mktemp("simulation")
+    """Share new OME-Zarr scans or reuse those in OPM_SIMULATION_DIR when set."""
+    existing = os.environ.get("OPM_SIMULATION_DIR")
+    directory = Path(existing) if existing else tmp_path_factory.mktemp("simulation")
 
     @cache
     def acquire(target, settings, exposure_ms, mode):
         step, profile, nm = settings
         name = f"{target}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{mode}.ome.zarr"
+        if existing:
+            return directory / name
         return simulate_acquisition(
             directory / name,
             target,

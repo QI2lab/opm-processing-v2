@@ -291,8 +291,10 @@ def cartesian_scan(
     wavelength_nm: int,
     z_um: xp.ndarray,
     center_y_um: float = 0.0,
+    profile: Profile = "uniform",
+    roi_zx: tuple[int, int] = (0, 0),
 ) -> Iterator[OpticalPlane]:
-    """Move an XY light sheet and the detection focus together along Z.
+    """Move an XY light sheet and the detection focus along the selected ROI's Z axis.
 
     The beam propagates along Y with its waist at Y=0. Moving the detector
     field in Y changes only the sampled coordinates, not the beam waist.
@@ -305,9 +307,9 @@ def cartesian_scan(
         (z_um, y + center_y_um, x),
         excitation_nm=wavelength_nm,
         emission_nm=wavelength_nm,
-        profile="uniform",
+        profile=profile,
         source_rate_per_ms=config["optics"]["source_rate_per_ms"],
-        roi_zx=(0, 0),
+        roi_zx=roi_zx,
         scan_axis="z",
     )
 
