@@ -1,4 +1,4 @@
-"""Illumination and detection on the fine oblique grid."""
+"""Illumination and detection on oblique and Cartesian grids."""
 
 from dataclasses import replace
 
@@ -10,10 +10,11 @@ from tests.fixtures.optics import (
     SCAN_STEPS_UM,
 )
 
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import ndimage, xp
 from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.lab_scene import point_sources
 from opm_processing.simulation.optics import (
+    cartesian_scan,
     detection_psf,
     illumination_profile,
     light_sheet,
@@ -140,6 +141,37 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
     expected = optics["source_rate_per_ms"] * power * response * pitch**2
     xp.testing.assert_allclose(central, expected, rtol=1e-3)
+
+
+@pytest.mark.parametrize("nm", CHANNELS_NM)
+def test_cartesian_point_image(
+    centered_point, simulation_parameters, cartesian_z_um, nm
+):
+    """Compare the full Cartesian scan to the PSF weighted by the sheet at its waist."""
+    config = simulation_parameters
+    pitch = config["microscope"]["fine_spacing_um"]
+    optics = config["optics"]
+    waist = (nm / 1000) / (xp.pi * optics["illumination_na"])
+    (hz, hy, hx), psf = detection_psf(config, nm)
+    psf = psf.astype(xp.float64)
+    scan = cartesian_scan(centered_point, config, wavelength_nm=nm, z_um=cartesian_z_um)
+
+    peaks, errors = [], []
+    for z, plane in zip(cartesian_z_um, scan, strict=True):
+        coordinates = xp.broadcast_arrays(
+            (z - hz[0]) / pitch,
+            (plane.row_um[:, None] - hy[0]) / pitch,
+            (plane.x_um - hx[0]) / pitch,
+        )
+        response = ndimage.map_coordinates(
+            psf, xp.stack(coordinates), order=1, mode="grid-constant", prefilter=False
+        )
+        sheet = xp.exp(-2 * (z / waist) ** 2)
+        expected = optics["source_rate_per_ms"] * pitch**2 * sheet * response
+        peaks.append(expected.max())
+        errors.append(xp.abs(plane.photons_per_ms - expected).max())
+
+    assert xp.stack(errors).max() < 1e-3 * xp.stack(peaks).max()
 
 
 @pytest.fixture(scope="session")

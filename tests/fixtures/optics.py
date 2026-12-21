@@ -163,12 +163,10 @@ def camera_calibration(simulation_parameters):
 
 
 @pytest.fixture(scope="package")
-def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calibration):
-    """Digitize the blurred Cartesian Z sum at the projection exposures for each ROI."""
+def cartesian_z_um(simulation_parameters, camera_calibration):
+    """Sample the Cartesian reference at the centers of paired Z planes."""
     from opm_processing.imageprocessing.opmpsf import camera_grid_center
     from opm_processing.simulation.backend import xp
-    from opm_processing.simulation.camera import capture_scan
-    from opm_processing.simulation.optics import cartesian_scan
 
     microscope = simulation_parameters["microscope"]
     pitch = microscope["pixel_size_um"]
@@ -178,7 +176,17 @@ def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calib
         microscope["scan_step_um"],
         microscope["angle_deg"],
     )
-    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+    return xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+
+
+@pytest.fixture(scope="package")
+def cartesian_projections(
+    lab_scene_factory, simulation_parameters, camera_calibration, cartesian_z_um
+):
+    """Digitize the blurred Cartesian Z sum at the projection exposures for each ROI."""
+    from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.camera import capture_scan
+    from opm_processing.simulation.optics import cartesian_scan
 
     @cache
     def render(target, profile, wavelength_nm, roi):
@@ -187,7 +195,7 @@ def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calib
                 lab_scene_factory(target),
                 simulation_parameters,
                 wavelength_nm=wavelength_nm,
-                z_um=z_um,
+                z_um=cartesian_z_um,
                 profile=profile,
                 roi_zx=roi,
             )
