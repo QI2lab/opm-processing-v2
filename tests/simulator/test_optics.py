@@ -12,8 +12,9 @@ from tests.fixtures.optics import (
 
 from opm_processing.simulation.backend import ndimage, xp
 from opm_processing.simulation.camera import capture_scan
-from opm_processing.simulation.lab_scene import point_sources
+from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
+    _source_blocks,
     cartesian_scan,
     detection_psf,
     illumination_profile,
@@ -49,6 +50,28 @@ def test_lateral_illumination(simulation_parameters, profile):
         taper = illumination_profile(x, width, "edge-taper", config)
         depth = optics["dip_depth"]
         xp.testing.assert_allclose(power[:2] / taper[:2], [1 - depth, 1 - depth / 2])
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_illumination_application(lab_scene_factory, simulation_parameters, profile):
+    """Check the illuminated point density before sheet excitation and blur."""
+    scene = lab_scene_factory("points")
+    p = simulation_parameters["microscope"]
+    support = tuple(
+        centered_axis(h, p["fine_spacing_um"]) for h in p["psf_half_extent_zyx_um"]
+    )
+    z, y, x = scene.axes_zyx_um
+    illuminated = xp.zeros_like(scene.density)
+    for (bz, by, bx), block in _source_blocks(
+        scene, (0, 0), support, simulation_parameters, profile
+    ):
+        indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
+        illuminated[indices] = block
+
+    field = illumination_profile(
+        x, scene.roi_size_zx_um[1], profile, simulation_parameters
+    )
+    xp.testing.assert_array_equal(illuminated, scene.density * field)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
