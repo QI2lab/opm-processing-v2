@@ -1,5 +1,7 @@
 """Compare processed OME-Zarr scans to a fixed Cartesian light-sheet image."""
 
+from functools import cache
+from shutil import copytree
 from typing import get_args
 
 import pytest
@@ -10,7 +12,10 @@ from opm_processing.dataio.deconvolution import (
     psf_parameters_from_metadata,
     read_noise_from_metadata,
 )
-from opm_processing.dataio.position_collection import open_position_collection
+from opm_processing.dataio.position_collection import (
+    open_position_collection,
+    update_group_attributes,
+)
 from opm_processing.dataio.processing_state import (
     ProcessingState,
     processing_state_path,
@@ -35,18 +40,39 @@ EXPOSURE_MS = 10.0
 
 
 @pytest.fixture(scope="package")
+def processing_scan(
+    target, saved_acquisitions, simulation_parameters, tmp_path_factory
+):
+    """Set the simulated specimen index on private copies of the shared scans."""
+    directory = tmp_path_factory.mktemp("processing")
+    ns = dict(simulation_parameters["microscope"]["psf_parameters"])["ns"]
+
+    @cache
+    def acquire(step, mode):
+        source = saved_acquisitions(
+            target, (step, "uniform", WAVELENGTH_NM), EXPOSURE_MS, mode
+        )
+        path = copytree(source, directory / source.name)
+        parameters = psf_parameters_from_metadata(load_acquisition_metadata(path))
+        parameters["lens"]["ns"] = ns
+        update_group_attributes(
+            path, {"opm_processing": {"deconvolution": {"psf_parameters": parameters}}}
+        )
+        return path
+
+    return acquire
+
+
+@pytest.fixture(scope="package")
 def cartesian_camera(
     target,
-    saved_acquisitions,
+    processing_scan,
     lab_scene_factory,
     camera_calibration,
     simulation_parameters,
 ):
     """Digitize once per target at the physical bin centers of the 0.4 µm scan."""
-    path = saved_acquisitions(
-        target, (0.4, "uniform", WAVELENGTH_NM), EXPOSURE_MS, "mirror"
-    )
-    acquisition = load_acquisition_metadata(path)
+    acquisition = load_acquisition_metadata(processing_scan(0.4, "mirror"))
     pitch = acquisition.pixel_size_um
     cz, cy, _ = camera_grid_center(
         acquisition.shape[-3:],
@@ -139,19 +165,16 @@ def cartesian_reference(cartesian_camera, deconvolve):
 )
 @pytest.mark.parametrize("target", ["points", "sphere"], scope="package")
 def test_process(
-    target,
     deconvolve,
     mode,
     step,
-    saved_acquisitions,
+    processing_scan,
     cartesian_reference,
     tmp_path,
     request,
 ):
     """Verify the stored 3D result and record agreement without fitted alignment."""
-    raw = saved_acquisitions(
-        target, (step, "uniform", WAVELENGTH_NM), EXPOSURE_MS, mode
-    )
+    raw = processing_scan(step, mode)
     process(raw, output=tmp_path, deconvolve=deconvolve)
 
     stem = acquisition_stem(raw)
