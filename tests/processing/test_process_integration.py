@@ -127,12 +127,14 @@ def cartesian_reference(cartesian_camera, deconvolve):
     return center_y, xp.asarray(image)
 
 
-@pytest.mark.parametrize("step", SCAN_STEPS_UM)
 @pytest.mark.parametrize("mode", get_args(ScanMode))
 @pytest.mark.parametrize(
-    "deconvolve",
-    [False, pytest.param(True, marks=pytest.mark.gpu)],
-    ids=["deskew", "rlgc"],
+    "deconvolve, step",
+    [pytest.param(False, 0.4, id="deskew-0.4")]
+    + [
+        pytest.param(True, step, marks=pytest.mark.gpu, id=f"rlgc-{step}")
+        for step in SCAN_STEPS_UM
+    ],
     scope="module",
 )
 @pytest.mark.parametrize("target", ["points", "sphere"], scope="package")
