@@ -44,7 +44,6 @@ def test_point_mtf(
     optical_settings,
     scan_factor,
     simulation_parameters,
-    request,
 ):
     """Require RLGC to increase MTF50 on every axis and central area in every cut."""
     from opm_processing.imageprocessing.rlgc import rlgc
@@ -84,7 +83,6 @@ def test_point_mtf(
         read_noise=camera.read_noise_e,
         scan_upsample_factor=scan_factor,
         boundary="reflect" if scan_factor == 1 else "zero",
-        verbose=1,
     )
     planes = (instrument.shape[0] - 1) * scan_factor + 1
     assert restored.shape == (planes, *instrument.shape[1:])
@@ -99,22 +97,12 @@ def test_point_mtf(
             lab_scene.centers_xyz_um, volume.shape, spacing, microscope
         )
         assert len(windows) > 1
-        request.node.user_properties.append((f"{name}_isolated_points", len(windows)))
         mtf = mean_point_mtf(volume, windows)
         assert xp.isfinite(mtf).all()
         measurements[name] = mtf50_areas(mtf, spacing)
-        for plane, area in measurements[name].items():
-            request.node.user_properties.append((f"{name}_{plane}_mtf50_area", area))
-        for axis, (frequency, curve, half) in mtf_profiles(mtf, spacing).items():
+        for axis, (_, _, half) in mtf_profiles(mtf, spacing).items():
             assert half is not None, f"{name} {axis} has no measured MTF50 crossing"
             measurements[name][axis] = half
-            request.node.user_properties.extend(
-                [
-                    (f"{name}_{axis}_frequency", frequency.tolist()),
-                    (f"{name}_{axis}_mtf", curve.tolist()),
-                    (f"{name}_{axis}_mtf50", half),
-                ]
-            )
 
     for metric in ("x", "row", "scan", "xy", "xz", "yz"):
         assert measurements["rlgc"][metric] > measurements["instrument"][metric], metric
