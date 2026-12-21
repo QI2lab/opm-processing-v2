@@ -3,7 +3,7 @@
 from typing import get_args
 
 import pytest
-from tests.fixtures.optics import SCAN_STEPS_UM
+from tests.fixtures.optics import CHANNELS_NM, PROFILES
 from yaozarrs import open_group
 
 from opm_processing.simulation.backend import signal, xp
@@ -17,6 +17,7 @@ from opm_processing.simulation.camera import (
 from opm_processing.simulation.optics import sum_projection
 
 pytestmark = pytest.mark.integration
+PROJECTION_STEP_UM = 0.4
 
 
 def test_sensor_sampling(optical_volume, camera_calibration):
@@ -110,6 +111,17 @@ def test_saved_acquisition(
     xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), camera_volume)
 
 
+@pytest.mark.parametrize(
+    "optical_settings",
+    [
+        pytest.param(
+            (PROJECTION_STEP_UM, profile, nm), id=f"{PROJECTION_STEP_UM}-{profile}-{nm}"
+        )
+        for profile in PROFILES
+        for nm in CHANNELS_NM
+    ],
+    indirect=True,
+)
 def test_saved_projection(
     saved_acquisitions,
     lab_scene,
@@ -125,6 +137,8 @@ def test_saved_projection(
     path = saved_acquisitions(target, optical_settings, exposure_ms, "projection")
     root = open_group(path)
     opm = root.attrs["opm_v2"]
+    assert opm["configuration"]["scan_step_um"] == PROJECTION_STEP_UM
+    assert opm["configuration"]["profile"] == optical_settings[1]
     assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
     assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
     position = z * len(lab_scene.roi_x_um) + x
@@ -151,13 +165,13 @@ def test_saved_projection(
     xp.testing.assert_array_equal(xp.asarray(stored), expected[None, None])
 
 
-@pytest.mark.parametrize("step", SCAN_STEPS_UM)
+@pytest.mark.parametrize("profile", PROFILES)
 def test_projected_point_positions(
-    saved_acquisitions, cartesian_point_projections, exposure_ms, step
+    saved_acquisitions, cartesian_point_projections, exposure_ms, profile
 ):
     """Require zero YX displacement between the saved OPM image and Cartesian sum."""
     path = saved_acquisitions(
-        "points", (step, "uniform", 488), exposure_ms, "projection"
+        "points", (PROJECTION_STEP_UM, profile, 488), exposure_ms, "projection"
     )
     stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
     observed = xp.asarray(stored, dtype=xp.float64)
