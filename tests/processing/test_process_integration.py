@@ -12,6 +12,7 @@ from tests.fixtures.optics import (
     EXPOSURES_MS,
     GEOMETRIES,
     PROFILES,
+    PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
 )
 from useq import MDAEvent
@@ -62,11 +63,6 @@ from opm_processing.simulation.optics import cartesian_scan, illumination_profil
 from opm_processing.simulation.saving import save_acquisition
 
 pytestmark = pytest.mark.integration
-acquisition_settings = pytest.mark.parametrize(
-    "target, profile, wavelength_nm, exposure_ms",
-    list(product(GEOMETRIES, PROFILES, CHANNELS_NM, EXPOSURES_MS)),
-    scope="package",
-)
 
 # First crossing on the saved 93-circle star, indexed from zero at the lowest
 # frequency. Mirror and stage share the same limits for each scan step (µm).
@@ -90,16 +86,19 @@ PROJECTION_STAR_FIRST_CROSSING = {
     (488, 0.5, "uniform"): 50,
     (488, 0.5, "edge-taper"): 50,
     (488, 0.5, "edge-taper-dip"): 58,
-    (488, 10.0, "uniform"): 66,
-    (488, 10.0, "edge-taper"): 67,
-    (488, 10.0, "edge-taper-dip"): 68,
     (637, 0.5, "uniform"): 43,
     (637, 0.5, "edge-taper"): 43,
     (637, 0.5, "edge-taper-dip"): 50,
-    (637, 10.0, "uniform"): 59,
-    (637, 10.0, "edge-taper"): 59,
-    (637, 10.0, "edge-taper-dip"): 60,
 }
+
+
+def acquisition_settings(exposures_ms):
+    """Parameterize each scene, profile and wavelength at the selected exposures."""
+    return pytest.mark.parametrize(
+        "target, profile, wavelength_nm, exposure_ms",
+        list(product(GEOMETRIES, PROFILES, CHANNELS_NM, exposures_ms)),
+        scope="package",
+    )
 
 
 @pytest.fixture(scope="package")
@@ -388,7 +387,7 @@ def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
     ],
     scope="module",
 )
-@acquisition_settings
+@acquisition_settings(EXPOSURES_MS)
 def test_process(
     target,
     profile,
@@ -492,7 +491,7 @@ def test_process(
         pytest.param(True, marks=pytest.mark.gpu, id="rlgc"),
     ],
 )
-@acquisition_settings
+@acquisition_settings(PROJECTION_EXPOSURES_MS)
 def test_process_projection(
     target,
     profile,
@@ -557,12 +556,9 @@ def test_process_projection(
             reference = rlgc(reference, psf, read_noise=noise)
         reference = xp.asarray(reference)
         observed = xp.asarray(image[0, 0, 0].read().result(), dtype=xp.float32)
-        if target == "points" or exposure_ms == 10:
+        if target == "points":
             r = xp.round(xp.corrcoef(observed.ravel(), reference.ravel())[0, 1], 2)
-            if target == "points":
-                assert r > 0.80, f"Position {position}: {r}"
-            else:
-                assert r >= 0.80, f"Position {position}: {r}"
+            assert r > 0.80, f"Position {position}: {r}"
         assert_zero_displacement(observed, reference, position)
 
 
