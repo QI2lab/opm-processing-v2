@@ -5,9 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from opm_processing.imageprocessing.camera import camera_correct
+from opm_processing.imageprocessing.camera import (
+    camera_correct,
+    estimate_detector_gain_x,
+)
 from opm_processing.simulation.backend import to_host, xp
-from opm_processing.simulation.camera import capture
+from opm_processing.simulation.camera import capture, digitize
 
 pytestmark = pytest.mark.unit
 
@@ -46,3 +49,18 @@ def test_camera_clipping(corrected_exposure, camera_calibration):
     offset = camera_calibration.offset_adu
     assert xp.any(raw < offset)
     xp.testing.assert_array_equal(corrected == 0, raw <= offset)
+
+
+def test_estimate_detector_gain_x(camera_calibration, camera_gain_profile):
+    """Recover column gain from 200 uniform exposures of varying brightness."""
+    camera = replace(
+        camera_calibration,
+        shape_yx=(200, camera_gain_profile.size),
+        detector_gain_x=camera_gain_profile,
+    )
+    levels = xp.linspace(24, 240, 200)
+    photons = xp.broadcast_to(levels[:, None, None], (levels.size, *camera.shape_yx))
+    raw = digitize(photons, camera)
+    estimated = xp.asarray(estimate_detector_gain_x(to_host(raw), camera.offset_adu))
+    xp.testing.assert_allclose(estimated.mean(), 1.0)
+    xp.testing.assert_allclose(estimated, camera_gain_profile, rtol=0.01)

@@ -102,6 +102,33 @@ def qi2lab_stage_scan_camera_gain(
     return gain
 
 
+def estimate_detector_gain_x(raw: np.ndarray, camera_offset: float) -> np.ndarray:
+    """Estimate relative column gains from uniformly illuminated camera frames.
+
+    Brightness may vary between frames. Each frame must illuminate all
+    columns equally so that the profile measures the detector response.
+
+    Parameters
+    ----------
+    raw : numpy.ndarray
+        Raw camera ADU with axes (frame, row, column).
+    camera_offset : float
+        Electronic offset in ADU.
+
+    Returns
+    -------
+    numpy.ndarray
+        One float32 gain per recorded column, normalized to mean one.
+    """
+    if raw.ndim != 3 or not raw.size:
+        raise ValueError("Expected a nonempty stack of camera frames")
+    signal = np.subtract(raw, camera_offset, dtype=np.float32)
+    profile = signal.mean(axis=(0, 1), dtype=np.float64)
+    if not np.all(np.isfinite(profile) & (profile > 0)):
+        raise ValueError("Each detector column must average above the camera offset")
+    return (profile / profile.mean()).astype(np.float32)
+
+
 @njit(inline="always")
 def calibrated_pixel(
     raw: np.uint16, offset: np.float32, conversion: np.float32
