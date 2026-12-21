@@ -74,6 +74,7 @@ from opm_processing.imageprocessing.coordinates import (
     deskewed_stage_scan_offsets,
     stage_z_level_indices,
 )
+from opm_processing.imageprocessing.flatfield import estimate_residual_detector_gain
 from opm_processing.imageprocessing.maxtilefusion import MaxTileFusion
 from opm_processing.imageprocessing.opmtools import (
     deskew_shape_estimator,
@@ -694,9 +695,9 @@ def build_illumination_signal_decisions(
         unit="nonzero tile",
     )
     scan_count = int(datastore.shape[-3])
-    first_stop = min(
-        scan_count, max(1, int(datastore.chunk_layout.read_chunk.shape[-3] or 1))
-    )
+    chunk_shape = datastore.chunk_layout.read_chunk.shape
+    chunk_scans = chunk_shape[-3] if chunk_shape else None
+    first_stop = min(scan_count, max(1, int(chunk_scans or 1)))
     tile_pixels = math.prod(datastore.shape[-3:])
     try:
         for _stage_level, positions in enumerate(position_groups):
@@ -795,6 +796,25 @@ def flatfield_shape(acquisition: AcquisitionMetadata) -> tuple[int, int, int, in
     per_mirror = "mirror" in acquisition.mode.casefold() and acquisition.tile_count > 1
     scans = acquisition.scan_position_count if per_mirror else 1
     return (scans, len(acquisition.channels), *acquisition.shape[-2:])
+
+
+def _no_gain_flatfield_path(root_path: Path, output_dir: Path) -> Path:
+    """Reuse uncorrected fields without replacing a stored-gain calibration."""
+    stem = acquisition_stem(root_path)
+    name = f"{stem}_flatfield_no_fixed_gain.ome.tif"
+    for directory in (output_dir, root_path.parent):
+        if (directory / name).is_file():
+            return directory / name
+        path = directory / f"{stem}_flatfield.ome.tif"
+        if path.is_file():
+            with TiffFile(path) as tif:
+                tag = tif.pages[0].tags.get("Software")
+                if tag is not None and tag.value in (
+                    FLATFIELD_SOFTWARE,
+                    FLATFIELD_SOFTWARE + "; per_mirror_position",
+                ):
+                    return path
+    return output_dir / name
 
 
 def read_current_flatfield(
@@ -1539,6 +1559,16 @@ def process(
             help="Recursively process raw acquisitions beneath ROOT_PATH with these options.",
         ),
     ] = False,
+    estimate_detector_gain: Annotated[
+        bool,
+        typer.Option(
+            "--estimate-detector-gain",
+            help=(
+                "Enable flatfield correction and estimate residual column gain per "
+                "channel from full-resolution samples, bypassing stored gain."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Process an OPM acquisition using its recorded scan and camera calibration.
 
@@ -1565,6 +1595,9 @@ def process(
         Write per-tile maximum-Z images; False also disables their fused mosaic.
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
+    estimate_detector_gain : bool
+        Estimate channel-specific column gains after accounting for illumination.
+        Enables flatfield correction and bypasses stored detector gains.
     create_fused_max_projection : bool
         Fuse per-tile maximum-Z images using nominal stage placements.
     write_fused_max_projection_tiff : bool
@@ -1658,6 +1691,11 @@ def process(
         raise typer.BadParameter("--live-wait cannot be combined with --live")
 
     if live is not None:
+        if estimate_detector_gain:
+            raise typer.BadParameter(
+                "Detector gain requires complete calibration samples. Use --live-wait "
+                "with --estimate-detector-gain."
+            )
         if flatfield_correction:
             raise ValueError(
                 "--live supplies illumination directly and cannot be combined with "
@@ -1744,6 +1782,7 @@ def process(
         "skip_empty_below": skip_empty_below,
         "skip_empty_min_signal_fraction": skip_empty_min_signal_fraction,
         "flatfield_correction": flatfield_correction,
+        "estimate_detector_gain": estimate_detector_gain,
         "write_fused_max_projection_tiff": write_fused_max_projection_tiff,
         "time_range": time_range,
         "pos_range": pos_range,
@@ -1798,6 +1837,7 @@ def process_skewed(
     roi_selection: PhysicalRoi | None = None,
     resume: bool = False,
     prepared_psfs: tuple[list[np.ndarray], dict | None] | None = None,
+    estimate_detector_gain: bool = False,
 ) -> None:
     """Calibrate, optionally deconvolve, and deskew mirror or stage scan tiles.
 
@@ -1820,6 +1860,8 @@ def process_skewed(
         Write per-tile maximum-Z images; False also disables their fused mosaic.
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
+    estimate_detector_gain : bool
+        Use a no-gain flatfield and estimate one residual X profile per channel.
     create_fused_max_projection : bool
         Fuse per-tile maximum-Z images using nominal stage placements.
     write_fused_max_projection_tiff : bool
@@ -1913,7 +1955,12 @@ def process_skewed(
     opm_tilt_deg = acquisition.angle_deg
     camera_offset = acquisition.camera_offset
     camera_conversion = acquisition.camera_conversion
-    detector_gain_x = detector_gain_from_metadata(acquisition, int(datastore.shape[-1]))
+    flatfield_correction = flatfield_correction or estimate_detector_gain
+    detector_gain_x = (
+        None
+        if estimate_detector_gain
+        else detector_gain_from_metadata(acquisition, int(datastore.shape[-1]))
+    )
     channels = list(acquisition.channel_names)
     stage_positions_raw = np.asarray(acquisition.stage_positions_zxy, dtype=float)
     pixel_size_um = float(pixel_size_um)
@@ -2032,6 +2079,8 @@ def process_skewed(
 
     if illumination_path is not None:
         flatfield_path = Path(illumination_path).expanduser().resolve()
+    elif estimate_detector_gain:
+        flatfield_path = _no_gain_flatfield_path(root_path, output_dir)
     else:
         flatfield_path = output_dir / f"{acquisition_stem(root_path)}_flatfield.ome.tif"
         source_flatfield = root_path.parent / flatfield_path.name
@@ -2047,18 +2096,24 @@ def process_skewed(
             flatfield_path = source_flatfield
     field_shape = flatfield_shape(acquisition)
     per_mirror_position = field_shape[0] > 1
-    provided_flatfields = (
-        np.asarray(imread(flatfield_path), dtype=np.float32).reshape(field_shape)
-        if illumination_path is not None
-        else None
-    )
+    provided_flatfields = None
+    if illumination_path is not None:
+        if estimate_detector_gain:
+            provided_flatfields = read_current_flatfield(flatfield_path, field_shape)
+            if provided_flatfields is None:
+                raise ValueError(
+                    "Detector gain estimation requires a compatible no-gain flatfield"
+                )
+        else:
+            provided_flatfields = np.asarray(
+                imread(flatfield_path), dtype=np.float32
+            ).reshape(field_shape)
     signal_mask = (
         None
         if (
             live_manifest is not None
             or not flatfield_correction
-            or provided_flatfields is not None
-            or flatfield_path.exists()
+            or (flatfield_path.exists() and not estimate_detector_gain)
         )
         else build_illumination_signal_decisions(
             datastore,
@@ -2324,6 +2379,20 @@ def process_skewed(
             dtype=np.float32,
         )
 
+    if estimate_detector_gain:
+        channel_gains = estimate_residual_detector_gain(
+            datastore,
+            flatfields,
+            camera_offset,
+            camera_conversion,
+            stage_positions_raw,
+            signal_mask=signal_mask,
+        )
+        processing_configuration["estimated_detector_gain_x"] = channel_gains.tolist()
+        # Recheck empty tiles after applying the newly estimated gain.
+        signal_mask = None
+    else:
+        channel_gains = (detector_gain_x,) * len(channels)
     processing_configuration["illumination_sha256"] = (
         file_sha256(flatfield_path) if flatfield_correction else None
     )
@@ -2539,7 +2608,7 @@ def process_skewed(
                     camera_offset,
                     camera_conversion,
                     detector_x_offset=detector_x_offset,
-                    detector_gain_x=detector_gain_x,
+                    detector_gain_x=channel_gains[chan_idx],
                 )
                 if tile_is_empty(
                     signal_mask,
@@ -2801,6 +2870,7 @@ def process_projection(
     decon_verbose: int = 0,
     decon_psf_paths: list[Path] | None = None,
     output_dir: Path | None = None,
+    estimate_detector_gain: bool = False,
 ) -> None:
     """Calibrate and optionally deconvolve planar acquisition tiles.
 
@@ -2821,6 +2891,8 @@ def process_projection(
         Minimum fraction of channel-volume pixels required above the cutoff.
     flatfield_correction : bool
         Estimate or reuse illumination fields and divide calibrated data by them.
+    estimate_detector_gain : bool
+        Use a no-gain flatfield and estimate one residual X profile per channel.
     write_fused_max_projection_tiff : bool
         Export the stage-placed maximum projection as OME-TIFF.
     time_range : tuple[int, int] or None
@@ -2876,7 +2948,12 @@ def process_projection(
     opm_tilt_deg = acquisition.angle_deg
     camera_offset = acquisition.camera_offset
     camera_conversion = acquisition.camera_conversion
-    detector_gain_x = detector_gain_from_metadata(acquisition, int(datastore.shape[-1]))
+    flatfield_correction = flatfield_correction or estimate_detector_gain
+    detector_gain_x = (
+        None
+        if estimate_detector_gain
+        else detector_gain_from_metadata(acquisition, int(datastore.shape[-1]))
+    )
     channels = list(acquisition.channel_names)
     stage_positions_raw = np.asarray(acquisition.stage_positions_zxy, dtype=float)
     stage_axis_flips = acquisition.stage_axis_flips_xyz
@@ -2920,11 +2997,14 @@ def process_projection(
     signal_mask: np.ndarray | None = None
     flatfield_path = output_dir / f"{acquisition_stem(root_path)}_flatfield.ome.tif"
     source_flatfield = root_path.parent / flatfield_path.name
-    if not flatfield_path.exists() and source_flatfield.exists():
+    if estimate_detector_gain:
+        flatfield_path = _no_gain_flatfield_path(root_path, output_dir)
+    elif not flatfield_path.exists() and source_flatfield.exists():
         flatfield_path = source_flatfield
     signal_mask = (
         None
-        if not flatfield_correction or flatfield_path.exists()
+        if not flatfield_correction
+        or (flatfield_path.exists() and not estimate_detector_gain)
         else build_illumination_signal_decisions(
             datastore,
             stage_z_indices,
@@ -3038,6 +3118,20 @@ def process_projection(
             dtype=np.float32,
         )
 
+    if estimate_detector_gain:
+        channel_gains = estimate_residual_detector_gain(
+            datastore,
+            flatfields,
+            camera_offset,
+            camera_conversion,
+            stage_positions_raw,
+            signal_mask=signal_mask,
+        )
+        processing_configuration["estimated_detector_gain_x"] = channel_gains.tolist()
+        # Recheck empty tiles after applying the newly estimated gain.
+        signal_mask = None
+    else:
+        channel_gains = (detector_gain_x,) * len(channels)
     processing_configuration["illumination_sha256"] = (
         file_sha256(flatfield_path) if flatfield_correction else None
     )
@@ -3096,7 +3190,7 @@ def process_projection(
                 raw_data,
                 camera_offset,
                 camera_conversion,
-                detector_gain_x=detector_gain_x,
+                detector_gain_x=channel_gains[chan_idx],
             )
 
             if tile_is_empty(

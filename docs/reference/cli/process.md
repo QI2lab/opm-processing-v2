@@ -14,6 +14,7 @@ Measured PSFs must be sampled at the inferred reconstruction spacing.
 | `--batch` | Recursively process raw acquisitions beneath the parent directory, in sorted folder order. Other options apply to every acquisition. Zarr contents and processed stores are excluded. |
 | `--deconvolve` | Apply RLGC deconvolution before deskewing. |
 | `--flatfield-correction` | Divide the camera-corrected image by the flatfield before optional deconvolution. |
+| `--estimate-detector-gain` | Enable flatfield correction and bypass stored gain. Estimate one residual column profile per channel from the full-resolution BaSiC samples after illumination correction. Use when fluorescence averages evenly across detector columns. |
 | `--save-float32` | Preserve fractional intensities in float32 output. |
 | `--skip-empty-below VALUE` | Zero channel tiles with insufficient signal above this intensity. |
 | `--skip-empty-min-signal-fraction VALUE` | Required fraction above the cutoff; default 0.01. |

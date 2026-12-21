@@ -13,14 +13,10 @@ from tqdm import tqdm
 from opm_processing.cuda import preload_cuda_libraries
 from opm_processing.imageprocessing.camera import (
     camera_correct,
+    estimate_detector_gain_x,
+    illumination_correct,
 )
 from opm_processing.imageprocessing.coordinates import stage_z_level_indices
-
-preload_cuda_libraries()
-
-import torch
-import torch.nn.functional as F
-from basicpy import BaSiC
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -95,6 +91,9 @@ def _resize_image_stack(
     np.ndarray
         Float32 image stack resized with the BaSiCPy interpolation convention.
     """
+    import torch
+    import torch.nn.functional as F
+
     resized = F.interpolate(
         torch.from_numpy(images[:, np.newaxis, :, :]),
         size=output_shape,
@@ -163,30 +162,14 @@ def estimate_illuminations(
     return stack
 
 
-def iter_illumination_fields(
-    datastore: ts.TensorStore | np.ndarray,
-    camera_offset: float,
-    camera_conversion: float,
-    stage_positions_zxy: np.ndarray | None = None,
-    *,
-    detector_gain_x: np.ndarray | None = None,
-    signal_mask: np.ndarray | None = None,
-    per_mirror_position: bool = False,
-) -> Iterator[np.ndarray]:
-    """Yield one validated camera field at a time in TIFF scan/channel order."""
-    if len(datastore.shape) != 6 or min(datastore.shape) < 1:
-        raise ValueError(
-            "Illumination estimation requires a nonempty TPCZYX acquisition"
-        )
-    if (
-        not np.isfinite(camera_offset)
-        or not np.isfinite(camera_conversion)
-        or camera_conversion <= 0
-    ):
-        raise ValueError(
-            "Camera offset must be finite and conversion finite and positive"
-        )
-    n_positions = int(datastore.shape[1])
+def _illumination_samples(
+    shape: tuple[int, ...],
+    stage_positions_zxy: np.ndarray | None,
+    signal_mask: np.ndarray | None,
+    per_mirror_position: bool,
+) -> Iterator[tuple[int, int, list[tuple[int, list[int]]]]]:
+    """Select the same time-zero positions and scan planes for both calibrations."""
+    n_positions, n_channels, n_scans = shape[1:4]
     if stage_positions_zxy is None:
         depth_indices = np.zeros(n_positions, dtype=int)
     else:
@@ -200,14 +183,10 @@ def iter_illumination_fields(
         tuple(int(value) for value in np.flatnonzero(depth_indices == level))
         for level in range(int(depth_indices.max()) + 1)
     )
-    camera_shape = (datastore.shape[-2], datastore.shape[-1])
-    working_shape = tuple(max(1, int(size) // 2) for size in camera_shape)
-    n_channels = int(datastore.shape[2])
-    n_fields = int(datastore.shape[-3]) if per_mirror_position else 1
     if signal_mask is not None:
         signal_mask = np.asarray(signal_mask)
         if (
-            signal_mask.shape != tuple(datastore.shape[:3])
+            signal_mask.shape != tuple(shape[:3])
             or not np.isin(signal_mask, (-1, 0, 1)).all()
         ):
             raise ValueError(
@@ -215,29 +194,114 @@ def iter_illumination_fields(
             )
         signal_mask = signal_mask > 0
 
+    for scan, channel in np.ndindex(n_scans if per_mirror_position else 1, n_channels):
+        if per_mirror_position:
+            samples = [(p, [scan]) for p in range(n_positions)]
+        else:
+            samples = []
+            for positions in position_groups:
+                eligible = tuple(
+                    p
+                    for p in positions
+                    if signal_mask is None or signal_mask[0, p, channel]
+                )
+                samples.extend(_flatfield_sample_indices(eligible, n_scans))
+        yield scan, channel, samples
+
+
+def _raw_frames(
+    datastore: ts.TensorStore | np.ndarray,
+    position: int,
+    channel: int,
+    scans: list[int],
+) -> np.ndarray:
+    """Read selected frames at the original detector resolution."""
+    selection = datastore[0, position, channel, scans, :, :]
+    return (
+        selection.read().result()
+        if hasattr(selection, "read")
+        else np.asarray(selection)
+    )
+
+
+def estimate_residual_detector_gain(
+    datastore: ts.TensorStore | np.ndarray,
+    flatfields: np.ndarray,
+    camera_offset: float,
+    camera_conversion: float,
+    stage_positions_zxy: np.ndarray | None = None,
+    *,
+    signal_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Estimate one residual X profile per channel from the full-resolution fit inputs.
+
+    Divide each calibrated frame by its matching ZCYX field before averaging.
+    Keep only a running detector image per channel. Excluded channels retain
+    unity gain, consistent with the illumination fit.
+    """
+    samples = _illumination_samples(
+        datastore.shape, stage_positions_zxy, signal_mask, flatfields.shape[0] > 1
+    )
+    totals = np.zeros(flatfields.shape[1:], dtype=np.float64)
+    counts = np.zeros(len(totals), dtype=int)
+    for scan, channel, selections in samples:
+        for position, scans in selections:
+            raw = _raw_frames(datastore, position, channel, scans)
+            calibrated = camera_correct(raw, camera_offset, camera_conversion)
+            corrected = illumination_correct(calibrated, flatfields[scan, channel])
+            totals[channel] += corrected.sum(axis=0, dtype=np.float64)
+            counts[channel] += len(scans)
+
+    gains = np.ones((len(totals), flatfields.shape[-1]), dtype=np.float32)
+    for channel, count in enumerate(counts):
+        if count:
+            mean_frame = totals[channel] / count
+            gains[channel] = estimate_detector_gain_x(mean_frame[None], camera_offset=0)
+    return gains
+
+
+def iter_illumination_fields(
+    datastore: ts.TensorStore | np.ndarray,
+    camera_offset: float,
+    camera_conversion: float,
+    stage_positions_zxy: np.ndarray | None = None,
+    *,
+    detector_gain_x: np.ndarray | None = None,
+    signal_mask: np.ndarray | None = None,
+    per_mirror_position: bool = False,
+) -> Iterator[np.ndarray]:
+    """Yield one validated camera field at a time in TIFF scan/channel order."""
+    preload_cuda_libraries()
+    import torch
+    from basicpy import BaSiC
+
+    if len(datastore.shape) != 6 or min(datastore.shape) < 1:
+        raise ValueError(
+            "Illumination estimation requires a nonempty TPCZYX acquisition"
+        )
+    if (
+        not np.isfinite(camera_offset)
+        or not np.isfinite(camera_conversion)
+        or camera_conversion <= 0
+    ):
+        raise ValueError(
+            "Camera offset must be finite and conversion finite and positive"
+        )
+    camera_shape = (datastore.shape[-2], datastore.shape[-1])
+    working_shape = tuple(max(1, int(size) // 2) for size in camera_shape)
+    n_channels = int(datastore.shape[2])
+    n_fields = int(datastore.shape[-3]) if per_mirror_position else 1
+    samples = _illumination_samples(
+        datastore.shape, stage_positions_zxy, signal_mask, per_mirror_position
+    )
     with tqdm(
         total=n_fields * n_channels,
         desc="BaSiC autotune + fit",
         unit="field",
         leave=False,
     ) as progress:
-        for scan_idx, chan_idx in np.ndindex(n_fields, n_channels):
+        for scan_idx, chan_idx, sample_indices in samples:
             progress.set_postfix(scan=scan_idx, channel=chan_idx)
-            if per_mirror_position:
-                sample_indices = [(p, [scan_idx]) for p in range(n_positions)]
-            else:
-                sample_indices = []
-                for positions in position_groups:
-                    eligible_positions = tuple(
-                        p
-                        for p in positions
-                        if signal_mask is None or signal_mask[0, p, chan_idx]
-                    )
-                    sample_indices.extend(
-                        _flatfield_sample_indices(
-                            eligible_positions, datastore.shape[-3]
-                        )
-                    )
             if not sample_indices:
                 # All tiles for this channel were excluded by the signal mask.
                 yield np.ones(camera_shape, dtype=np.float32)
@@ -250,12 +314,7 @@ def iter_illumination_fields(
             )
             fit_images = np.empty((n_fit_images, *working_shape), dtype=np.float32)
             for image_index, (pos_idx, scan_indices) in enumerate(sample_indices):
-                selection = datastore[0, pos_idx, chan_idx, scan_indices, :, :]
-                raw = (
-                    selection.read().result()
-                    if hasattr(selection, "read")
-                    else np.asarray(selection)
-                )
+                raw = _raw_frames(datastore, pos_idx, chan_idx, scan_indices)
                 temp_images = camera_correct(
                     raw,
                     camera_offset,
