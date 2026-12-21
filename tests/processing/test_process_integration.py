@@ -53,6 +53,23 @@ from opm_processing.simulation.optics import cartesian_scan, illumination_profil
 
 pytestmark = pytest.mark.integration
 
+# First crossing on the saved 93-circle star, indexed from zero at the lowest
+# frequency. Mirror and stage share the same limits for each scan step (µm).
+STAR_FIRST_CROSSING = {
+    (488, 0.5, "uniform"): {0.4: 66, 0.8: 66, 1.2: 63},
+    (488, 0.5, "edge-taper"): {0.4: 66, 0.8: 72, 1.2: 63},
+    (488, 0.5, "edge-taper-dip"): {0.4: 67, 0.8: 77, 1.2: 66},
+    (488, 10.0, "uniform"): {0.4: 76, 0.8: 79, 1.2: 77},
+    (488, 10.0, "edge-taper"): {0.4: 78, 0.8: 77, 1.2: 77},
+    (488, 10.0, "edge-taper-dip"): {0.4: 78, 0.8: 77, 1.2: 78},
+    (637, 0.5, "uniform"): {0.4: 62, 0.8: 57, 1.2: 60},
+    (637, 0.5, "edge-taper"): {0.4: 62, 0.8: 60, 1.2: 61},
+    (637, 0.5, "edge-taper-dip"): {0.4: 63, 0.8: 54, 1.2: 52},
+    (637, 10.0, "uniform"): {0.4: 69, 0.8: 69, 1.2: 71},
+    (637, 10.0, "edge-taper"): {0.4: 69, 0.8: 70, 1.2: 71},
+    (637, 10.0, "edge-taper-dip"): {0.4: 70, 0.8: 71, 1.2: 71},
+}
+
 
 @pytest.fixture(scope="package")
 def illumination(profile, camera_calibration, simulation_parameters):
@@ -238,6 +255,7 @@ def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
 )
 def test_process(
     target,
+    profile,
     wavelength_nm,
     exposure_ms,
     deconvolve,
@@ -249,7 +267,7 @@ def test_process(
     simulation_parameters,
     request,
 ):
-    """Check point locations and line resolution, and report the other target metrics."""
+    """Check point locations and resolution targets, and report sphere agreement."""
     acquisition, path, projection = processed_scan(step, mode, deconvolve)
     state = ProcessingState.read(
         processing_state_path(path.parent, acquisition_stem(acquisition.path))
@@ -295,6 +313,10 @@ def test_process(
             if target in ("siemens-star", "line-pairs"):
                 features = simulation_parameters["specimens"][target]["features"]
                 metrics = resolution_curve(projection, scene, acquisition, features)
+                baseline = None
+                if deconvolve:
+                    source, _, standard = processed_scan(0.4, mode, False)
+                    baseline = resolution_curve(standard, scene, source, features)
             else:
                 pearson = xp.corrcoef(
                     observed[covered].ravel(), reference[covered].ravel()
@@ -305,11 +327,10 @@ def test_process(
                 (f"p{position}_{name}", value) for name, value in metrics.items()
             )
             if target == "line-pairs":
-                baseline = None
-                if deconvolve:
-                    source, _, standard = processed_scan(0.4, mode, False)
-                    baseline = resolution_curve(standard, scene, source, features)
                 assert_line_pair_dips(metrics, baseline, wavelength_nm, exposure_ms)
+            elif target == "siemens-star" and deconvolve:
+                key = wavelength_nm, exposure_ms, profile
+                assert_star_dips(metrics, baseline, STAR_FIRST_CROSSING[key][step])
             continue
 
         centers = scene.centers_xyz_um
@@ -356,6 +377,17 @@ def resolution_curve(path, scene, acquisition, features):
         image, center_yx_px, pitch, scene.centers_xyz_um[:, 0], features["length_um"]
     )
     return {"spacing_um": features["gaps_um"], "dip": dips}
+
+
+def assert_star_dips(measured, baseline, stop):
+    """Compare this run's two dips at every frequency before the first saved crossing."""
+    for i in range(stop):
+        frequency = measured["frequency_lp_per_um"][i]
+        dip = measured["dip"][i]
+        standard = baseline["dip"][i]
+        assert dip > standard, (
+            f"{frequency:.4f} lp/µm: RLGC dip {dip}, deskew-only dip {standard}"
+        )
 
 
 def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
