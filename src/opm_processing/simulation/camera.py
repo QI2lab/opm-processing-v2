@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from opm_processing.simulation.optics import OpticalPlane
 
 ScanMode = Literal["mirror", "stage"]
+AcquisitionMode = Literal[ScanMode, "projection"]
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,7 @@ from opm_processing.simulation.camera import (
     capture,
     capture_scan,
 )
+from opm_processing.simulation.optics import sum_projection
 
 pytestmark = pytest.mark.integration
 
@@ -106,3 +107,41 @@ def test_saved_acquisition(
     assert stored.shape == (1, 1, len(optical_volume), 256, 1900)
     assert stored.dtype == xp.uint16
     xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), camera_volume)
+
+
+def test_saved_projection(
+    saved_acquisitions,
+    lab_scene,
+    scene_roi,
+    optical_settings,
+    optical_volume,
+    camera_calibration,
+    exposure_ms,
+):
+    """Match every stored projection to one exposure of the full optical sum."""
+    target, (z, x) = scene_roi
+    path = saved_acquisitions(target, optical_settings, exposure_ms, "projection")
+    root = open_group(path)
+    opm = root.attrs["opm_v2"]
+    assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
+    assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
+    position = z * len(lab_scene.roi_x_um) + x
+    image = root
+    if target == "spheres":
+        image = root[root["OME"].ome_metadata().series[position]]
+    (record,) = image.attrs["ome_writers"]["frame_metadata"]
+    assert record["event_index"] == {"t": 0, "p": position, "c": 0}
+    stage = record["event_metadata"]["Stage"]
+    assert stage["x_pos"] == 0
+    assert stage["y_pos"] == float(lab_scene.roi_x_um[x])
+    assert stage["z_pos"] == -float(lab_scene.roi_z_um[z])
+
+    expected = capture(
+        sum_projection(optical_volume),
+        camera_calibration,
+        exposure_ms=exposure_ms,
+        rng=xp.random.default_rng((round(exposure_ms * 1000), z, x)),
+    )
+    stored = image["0"].to_tensorstore().read().result()
+    assert stored.dtype == xp.uint16
+    xp.testing.assert_array_equal(xp.asarray(stored), expected[None, None])

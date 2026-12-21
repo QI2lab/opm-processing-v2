@@ -88,6 +88,52 @@ def test_save_simulation(
         }
 
 
+def test_save_projection(
+    tmp_path,
+    lab_scene_factory,
+    simulation_parameters,
+    camera_calibration,
+    optical_settings,
+    exposure_ms,
+):
+    """Store one calibrated YX frame without a scan axis."""
+    step, profile, nm = optical_settings
+    camera = camera_calibration
+    height, width = camera.shape_yx
+    frame = xp.arange(height * width, dtype=xp.uint16).reshape(height, width)
+    path = save_simulation(
+        tmp_path / "projection.ome.zarr",
+        [to_host(frame)],
+        lab_scene_factory("points"),
+        simulation_parameters,
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+        exposure_ms=exposure_ms,
+        mode="projection",
+    )
+
+    root = open_group(path)
+    opm = root.attrs["opm_v2"]
+    assert opm["index_sizes"] == {"t": 1, "p": 1, "c": 1}
+    assert opm["acquisition_order"] == ["t", "p", "c"]
+    assert opm["configuration"]["scan_step_um"] == step
+    pixel = simulation_parameters["microscope"]["pixel_size_um"]
+    scale = root.ome_metadata().multiscales[0].datasets[0].scale_transform.scale
+    assert tuple(scale) == (1, 1, pixel, pixel)
+    (record,) = root.attrs["ome_writers"]["frame_metadata"]
+    assert record["event_index"] == {"t": 0, "p": 0, "c": 0}
+    assert record["storage_index"] == [0, 0]
+    assert record["exposure_time"] == exposure_ms / 1000
+    event = record["event_metadata"]
+    assert event["DAQ"] == {"mode": "projection", "current_channel": f"{nm}nm"}
+    assert event["Camera"]["offset"] == camera.offset_adu
+    assert event["Camera"]["read_noise_e"] == camera.read_noise_e
+    assert event["Camera"]["e_to_ADU"] == camera.electrons_per_adu
+    recorded = root["0"].to_tensorstore().read().result()
+    xp.testing.assert_array_equal(xp.asarray(recorded), frame[None, None])
+
+
 @pytest.mark.parametrize("count", [2, 4])
 def test_frame_count_must_match_events(tmp_path, camera_calibration, count):
     """Reject missing or extra frames in a three-plane acquisition."""

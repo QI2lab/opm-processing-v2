@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
@@ -10,7 +10,7 @@ from opm_processing.simulation.backend import ndimage, signal, xp
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
 
     from opm_processing.simulation.lab_scene import LabScene
 
@@ -367,6 +367,15 @@ def _image_planes(
         xp.maximum(mean, 0, out=mean)
         mean *= source_rate_per_ms * pitch**3 * pitch**2
         yield OpticalPlane(position, rows, columns, mean)
+
+
+def sum_projection(planes: Sequence[OpticalPlane]) -> OpticalPlane:
+    """Sum the full mirror scan on the fine sensor grid before camera exposure."""
+    center = planes[len(planes) // 2]
+    rates = xp.zeros_like(center.photons_per_ms, dtype=xp.float64)
+    for plane in planes:
+        rates += plane.photons_per_ms
+    return replace(center, photons_per_ms=rates)
 
 
 def render_scan(

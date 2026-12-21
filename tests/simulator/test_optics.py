@@ -15,6 +15,7 @@ from opm_processing.simulation.optics import (
     point_photon_rates,
     render_scan,
     sheet_geometry,
+    sum_projection,
 )
 
 pytestmark = pytest.mark.unit
@@ -156,6 +157,16 @@ def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings
 )
 class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
+
+    def test_sum_projection(self, optical_volume):
+        """Each fine sensor cell receives the sum over all mirror positions."""
+        volume = xp.stack([plane.photons_per_ms for plane in optical_volume])
+        projection = sum_projection(optical_volume)
+        xp.testing.assert_allclose(
+            projection.photons_per_ms,
+            volume.sum(axis=0, dtype=xp.float64),
+            rtol=xp.finfo(volume.dtype).eps,
+        )
 
     def test_oblique_geometry(
         self,

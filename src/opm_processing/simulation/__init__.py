@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from opm_processing.simulation.backend import xp
-    from opm_processing.simulation.camera import ScanMode
+    from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import Target
     from opm_processing.simulation.optics import Profile
 
@@ -29,7 +29,7 @@ def simulate_acquisition(
     profile: Profile,
     scan_step_um: float,
     exposure_ms: float,
-    mode: ScanMode,
+    mode: AcquisitionMode,
     config: Mapping | None = None,
 ) -> Path:
     """Generate a complete single-channel acquisition, one ROI at a time.
@@ -49,19 +49,20 @@ def simulate_acquisition(
     exposure_ms
         Camera integration time in milliseconds.
     mode
-        Acquisition mode, "mirror" or "stage".
+        "mirror", "stage" or "projection". Projection sums the mirror scan's
+        optical photon rates for a single camera exposure at each position.
     config
         Physical settings. Defaults to the packaged configuration.
 
     Returns
     -------
     pathlib.Path
-        Finalized acquisition containing all target positions and scan planes.
+        Finalized acquisition containing all target positions.
     """
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
     from opm_processing.simulation.lab_scene import make_lab_scene
-    from opm_processing.simulation.optics import render_scan
+    from opm_processing.simulation.optics import render_scan, sum_projection
     from opm_processing.simulation.saving import save_simulation
 
     if config is None:
@@ -78,6 +79,8 @@ def simulate_acquisition(
             scan_step_um=scan_step_um,
             roi_zx=roi,
         )
+        if mode == "projection":
+            planes = (sum_projection(planes),)
         return capture_scan(planes, camera, exposure_ms=exposure_ms, roi_zx=roi)
 
     frames = (to_host(frame) for roi in scene.positions for frame in capture_roi(roi))

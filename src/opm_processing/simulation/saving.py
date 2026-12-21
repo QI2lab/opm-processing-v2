@@ -11,39 +11,42 @@ if TYPE_CHECKING:
     import numpy as np
     from useq import MDAEvent
 
-    from opm_processing.simulation.backend import xp
-    from opm_processing.simulation.camera import Camera, ScanMode
+    from opm_processing.simulation.camera import AcquisitionMode, Camera
     from opm_processing.simulation.lab_scene import LabScene
     from opm_processing.simulation.optics import Profile
 
 
 def _camera_events(
     scene: LabScene,
-    scans: xp.ndarray,
-    mode: ScanMode,
+    scans: Sequence[float],
+    mode: AcquisitionMode,
     nm: int,
     step: float,
     exposure_ms: float,
     camera: Camera,
     angle: float,
 ) -> list[MDAEvent]:
-    """Record stage X opposite image Y or a fixed stage for mirror scans."""
+    """Record each scan plane or one stationary projection per position."""
     from useq import MDAEvent
 
-    step_key = "scan_axis_step_um" if mode == "stage" else "image_mirror_step_um"
+    daq = {"mode": mode, "current_channel": f"{nm}nm"}
+    if mode == "stage":
+        daq["scan_axis_step_um"] = step
+    elif mode == "mirror":
+        daq["image_mirror_step_um"] = step
     events = []
     for position, (z, x) in enumerate(scene.positions):
-        for index, scan in enumerate(scans.tolist()):
+        for index, scan in enumerate(scans):
+            indices = {"t": 0, "p": position}
+            if mode != "projection":
+                indices["z"] = index
+            indices["c"] = 0
             events.append(
                 MDAEvent(
-                    index={"t": 0, "p": position, "z": index, "c": 0},
+                    index=indices,
                     exposure=exposure_ms,
                     metadata={
-                        "DAQ": {
-                            "mode": mode,
-                            "current_channel": f"{nm}nm",
-                            step_key: step,
-                        },
+                        "DAQ": daq,
                         "Camera": {
                             "exposure_ms": exposure_ms,
                             "camera_crop_x": camera.shape_yx[1],
@@ -74,14 +77,19 @@ def save_simulation(
     profile: Profile,
     scan_step_um: float,
     exposure_ms: float,
-    mode: ScanMode,
+    mode: AcquisitionMode,
 ) -> Path:
     """Write a single-channel simulation in position and scan order to OME-Zarr."""
     from opm_processing.simulation.camera import Camera
     from opm_processing.simulation.optics import scan_axes
 
-    scans, _, _ = scan_axes(scene, config, scan_step_um)
-    sizes = {"t": 1, "p": len(scene.positions), "z": len(scans), "c": 1}
+    sizes = {"t": 1, "p": len(scene.positions)}
+    if mode == "projection":
+        scans = (0.0,)
+    else:
+        scans = scan_axes(scene, config, scan_step_um)[0].tolist()
+        sizes["z"] = len(scans)
+    sizes["c"] = 1
     p = config["microscope"]
     events = _camera_events(
         scene,
@@ -100,6 +108,10 @@ def save_simulation(
             "z_axis_overlap": depth,
             "tile_axis_overlap": lateral,
         }
+    metadata = {"acq_config": acquisition, "target": scene.kind, "profile": profile}
+    if mode == "projection":
+        # The simulated sweep has a step, but the recorded image has no Z axis.
+        metadata["scan_step_um"] = scan_step_um
     return save_acquisition(
         path,
         frames,
@@ -107,11 +119,7 @@ def save_simulation(
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
         pixel_size_um=p["pixel_size_um"],
-        acquisition_metadata={
-            "acq_config": acquisition,
-            "target": scene.kind,
-            "profile": profile,
-        },
+        acquisition_metadata=metadata,
     )
 
 
