@@ -11,6 +11,39 @@ from opm_processing.simulation.camera import bin_sensor_pixels, capture, digitiz
 pytestmark = pytest.mark.unit
 
 
+def test_column_gain_width(camera_calibration, camera_gain_profile):
+    """Require one gain for every recorded detector column."""
+    with pytest.raises(ValueError, match="one finite positive gain per camera column"):
+        replace(camera_calibration, detector_gain_x=camera_gain_profile[:-1])
+
+
+@pytest.mark.parametrize("value", [0, -1, xp.nan, xp.inf])
+def test_invalid_column_gain(camera_calibration, camera_gain_profile, value):
+    """Reject a single invalid entry in an otherwise valid column profile."""
+    camera_gain_profile[0] = value
+    with pytest.raises(ValueError, match="one finite positive gain per camera column"):
+        replace(camera_calibration, detector_gain_x=camera_gain_profile)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("electrons_per_adu", 0),
+        ("read_noise_e", -1),
+        ("bit_depth", 0),
+        ("bit_depth", 17),
+    ],
+)
+def test_invalid_camera_calibration(camera_calibration, field, value):
+    """Reject invalid readout settings before generating ADC codes."""
+    camera = replace(camera_calibration, **{field: value})
+    photons = xp.full(camera.shape_yx, 24)
+    with pytest.raises(
+        ValueError, match="nonnegative means/noise and positive camera gain"
+    ):
+        digitize(photons, camera)
+
+
 def test_sensor_photon_sums(camera_calibration):
     """A 4×4 bin collects 1,600 photons from 16 pixels with 100 photons each."""
     camera = replace(camera_calibration, shape_yx=(16, 16))
