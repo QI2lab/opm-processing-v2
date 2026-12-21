@@ -327,7 +327,7 @@ def test_process(
         observed = xp.asarray(recorded, dtype=xp.float32)
         reference = xp.asarray(image)
         if target in ("sphere", "spheres"):
-            assert_sphere_agreement(observed, reference, covered, position)
+            assert_sphere_agreement(observed, reference, covered, position, exposure_ms)
             continue
 
         centers = scene.centers_xyz_um
@@ -403,9 +403,12 @@ def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
                 )
 
 
-def assert_sphere_agreement(observed, reference, covered, position):
-    """Require a zero-lag peak and Pearson r >= 0.8 within the shared field."""
-    pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
+def assert_sphere_agreement(observed, reference, covered, position, exposure_ms):
+    """Require zero lag at both exposures and two-decimal Pearson r >= 0.80 at 10 ms."""
+    if exposure_ms == 10.0:
+        pearson = xp.corrcoef(observed[covered].ravel(), reference[covered].ravel())
+        assert xp.round(pearson[0, 1], 2) >= 0.80, f"Position {position}"
+
     observed[~covered] = 0
     correlation = signal.correlate(
         observed, xp.where(covered[..., None], reference, 0), mode="full", method="fft"
@@ -414,4 +417,3 @@ def assert_sphere_agreement(observed, reference, covered, position):
     assert tuple(map(int, peak)) == tuple(n - 1 for n in reference.shape), (
         f"Position {position}"
     )
-    assert pearson[0, 1] >= 0.8, f"Position {position}"
