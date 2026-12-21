@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.camera import bin_sensor_pixels, capture
+from opm_processing.simulation.camera import bin_sensor_pixels, capture, digitize
 
 pytestmark = pytest.mark.unit
 
@@ -33,3 +33,21 @@ def test_capture(camera_calibration, exposure_ms, photons, mean_adu):
     assert raw.dtype == xp.uint16
     xp.testing.assert_allclose(raw.mean(), mean_adu, rtol=0.01)
     xp.testing.assert_allclose(raw.var(), variance, rtol=0.05)
+
+
+@pytest.mark.parametrize("photons", [24, 240])
+def test_column_gain(camera_calibration, camera_gain_profile, photons):
+    """Check 40,000 raw samples each at the lowest and highest column gains."""
+    gain = camera_gain_profile[[0, -1]]
+    camera = replace(
+        camera_calibration, shape_yx=(40_000, gain.size), detector_gain_x=gain
+    )
+    raw = digitize(xp.full(camera.shape_yx, photons), camera)
+
+    # Only the photon variance scales with the square of the column gain.
+    mean = camera.offset_adu + photons * gain / camera.electrons_per_adu
+    variance = (
+        photons * gain**2 + camera.read_noise_e**2
+    ) / camera.electrons_per_adu**2 + 1 / 12
+    xp.testing.assert_allclose(raw.mean(axis=0), mean, rtol=0.01)
+    xp.testing.assert_allclose(raw.var(axis=0), variance, rtol=0.05)

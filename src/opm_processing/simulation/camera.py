@@ -19,13 +19,25 @@ AcquisitionMode = Literal[ScanMode, "projection"]
 
 @dataclass(frozen=True)
 class Camera:
-    """Sensor geometry, electron-domain read noise and ADC calibration."""
+    """Sensor geometry, read noise and ADC calibration with optional column gain."""
 
     read_noise_e: float
     electrons_per_adu: float
     offset_adu: float
     bit_depth: int
     shape_yx: tuple[int, int]
+    detector_gain_x: xp.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        """Load one positive relative gain per recorded column on the active backend."""
+        if self.detector_gain_x is None:
+            return
+        gain = xp.asarray(self.detector_gain_x, dtype=xp.float64)
+        if gain.shape != (self.shape_yx[1],) or not xp.all(
+            xp.isfinite(gain) & (gain > 0)
+        ):
+            raise ValueError("Expected one finite positive gain per camera column")
+        object.__setattr__(self, "detector_gain_x", gain)
 
     @classmethod
     def from_config(cls, config: Mapping) -> Self:
@@ -99,20 +111,21 @@ def digitize(
     *,
     seed: int | xp.random.Generator = 42,
 ) -> xp.ndarray:
-    """Apply photon statistics, electron read noise, gain/offset and integer ADC.
+    """Apply photon statistics, column gain, read noise and ADC conversion.
 
     Parameters
     ----------
     expected_electrons
-        Expected detected charge in electrons per pixel.
+        Expected detected photons per pixel. The last axis is detector X.
     camera
-        Camera calibration and read-noise parameters.
+        Optional detector_gain_x scales the photon counts before read noise
+        is added. The ADC offset is independent of column gain.
     seed
         Seed or a generator shared across consecutive frames.
 
     Returns
     -------
-    numpy.ndarray
+    xp.ndarray
         Unsigned integer ADC pixels. The camera offset remains in the image;
         read noise may produce values below it. No signed image is exported.
     """
@@ -126,6 +139,8 @@ def digitize(
         raise ValueError("Require nonnegative means/noise and positive camera gain")
     rng = xp.random.default_rng(seed)
     detected = rng.poisson(expected_electrons)
+    if camera.detector_gain_x is not None:
+        detected = detected * camera.detector_gain_x
     charge = detected + camera.read_noise_e * rng.standard_normal(detected.shape)
     raw = xp.clip(
         xp.rint(camera.offset_adu + charge / camera.electrons_per_adu),
