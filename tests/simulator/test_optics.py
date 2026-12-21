@@ -6,6 +6,7 @@ import pytest
 from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
 
 from opm_processing.simulation.backend import xp
+from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.lab_scene import point_sources
 from opm_processing.simulation.optics import (
     detection_psf,
@@ -158,14 +159,43 @@ def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings
 class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
 
-    def test_sum_projection(self, optical_volume):
-        """Each fine sensor cell receives the sum over all mirror positions."""
-        volume = xp.stack([plane.photons_per_ms for plane in optical_volume])
-        projection = sum_projection(optical_volume)
+    @pytest.mark.parametrize(
+        "optical_settings",
+        [
+            pytest.param((step, "uniform", 488), id=f"{step}um")
+            for step in SCAN_STEPS_UM
+        ],
+        indirect=True,
+    )
+    def test_projection_correlation(
+        self,
+        optical_volume,
+        simulation_parameters,
+        camera_calibration,
+        cartesian_point_projections,
+        exposure_ms,
+    ):
+        """Compare the full camera image to the independent Cartesian Z sum."""
+        angle = simulation_parameters["microscope"]["angle_deg"]
+        summed = sum_projection(optical_volume, angle)
+        observed = capture_scan((summed,), camera_calibration, exposure_ms=exposure_ms)[
+            0
+        ]
+        reference = cartesian_point_projections[exposure_ms]
+        pearson = xp.corrcoef(observed.ravel(), reference.ravel())
+        assert pearson[0, 1] > 0.8
+
+    def test_sum_projection(self, optical_volume, simulation_parameters):
+        """Shearing along Y must preserve each X column's total photon rate."""
+        angle = simulation_parameters["microscope"]["angle_deg"]
+        projection = sum_projection(optical_volume, angle)
+        columns = xp.stack(
+            [p.photons_per_ms.sum(axis=0, dtype=xp.float64) for p in optical_volume]
+        )
         xp.testing.assert_allclose(
-            projection.photons_per_ms,
-            volume.sum(axis=0, dtype=xp.float64),
-            rtol=xp.finfo(volume.dtype).eps,
+            projection.photons_per_ms.sum(axis=0),
+            columns.sum(axis=0),
+            rtol=xp.finfo(optical_volume[0].photons_per_ms.dtype).eps,
         )
 
     def test_oblique_geometry(

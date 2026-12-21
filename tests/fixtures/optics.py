@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
@@ -158,3 +159,39 @@ def camera_calibration(simulation_parameters):
     from opm_processing.simulation.camera import Camera
 
     return Camera.from_config(simulation_parameters)
+
+
+@pytest.fixture(scope="package")
+def cartesian_point_projections(
+    lab_scene_factory, simulation_parameters, camera_calibration
+):
+    """Digitize the blurred Cartesian Z sum once per exposure, shared across scan steps."""
+    from opm_processing.imageprocessing.opmpsf import camera_grid_center
+    from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.camera import capture_scan
+    from opm_processing.simulation.optics import cartesian_scan
+
+    microscope = simulation_parameters["microscope"]
+    pitch = microscope["pixel_size_um"]
+    cz, _, _ = camera_grid_center(
+        (1, *camera_calibration.shape_yx),
+        pitch,
+        microscope["scan_step_um"],
+        microscope["angle_deg"],
+    )
+    planes = tuple(
+        cartesian_scan(
+            lab_scene_factory("points"),
+            simulation_parameters,
+            wavelength_nm=488,
+            z_um=xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz,
+        )
+    )
+    rates = xp.stack([plane.photons_per_ms for plane in planes])
+    summed = replace(planes[0], photons_per_ms=rates.sum(axis=0, dtype=xp.float64))
+    return {
+        ms: capture_scan((summed,), camera_calibration, exposure_ms=ms, seed=1)[
+            0
+        ].astype(xp.float64)
+        for ms in EXPOSURES_MS
+    }

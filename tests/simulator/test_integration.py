@@ -3,9 +3,10 @@
 from typing import get_args
 
 import pytest
+from tests.fixtures.optics import SCAN_STEPS_UM
 from yaozarrs import open_group
 
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import signal, xp
 from opm_processing.simulation.camera import (
     ScanMode,
     bin_photon_rate,
@@ -116,6 +117,7 @@ def test_saved_projection(
     optical_settings,
     optical_volume,
     camera_calibration,
+    simulation_parameters,
     exposure_ms,
 ):
     """Match every stored projection to one exposure of the full optical sum."""
@@ -137,7 +139,9 @@ def test_saved_projection(
     assert stage["z_pos"] == -float(lab_scene.roi_z_um[z])
 
     expected = capture(
-        sum_projection(optical_volume),
+        sum_projection(
+            optical_volume, simulation_parameters["microscope"]["angle_deg"]
+        ),
         camera_calibration,
         exposure_ms=exposure_ms,
         rng=xp.random.default_rng((round(exposure_ms * 1000), z, x)),
@@ -145,3 +149,19 @@ def test_saved_projection(
     stored = image["0"].to_tensorstore().read().result()
     assert stored.dtype == xp.uint16
     xp.testing.assert_array_equal(xp.asarray(stored), expected[None, None])
+
+
+@pytest.mark.parametrize("step", SCAN_STEPS_UM)
+def test_projected_point_positions(
+    saved_acquisitions, cartesian_point_projections, exposure_ms, step
+):
+    """Require zero YX displacement between the saved OPM image and Cartesian sum."""
+    path = saved_acquisitions(
+        "points", (step, "uniform", 488), exposure_ms, "projection"
+    )
+    stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
+    observed = xp.asarray(stored, dtype=xp.float64)
+    reference = cartesian_point_projections[exposure_ms]
+    correlation = signal.correlate(observed, reference, mode="full", method="fft")
+    peak = xp.unravel_index(correlation.argmax(), correlation.shape)
+    assert tuple(map(int, peak)) == tuple(size - 1 for size in reference.shape)

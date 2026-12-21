@@ -49,8 +49,8 @@ def simulate_acquisition(
     exposure_ms
         Camera integration time in milliseconds.
     mode
-        "mirror", "stage" or "projection". Projection sums the mirror scan's
-        optical photon rates for a single camera exposure at each position.
+        "mirror", "stage" or "projection". Projection shears and sums the
+        optical rates along lab Z before one camera exposure per position.
     config
         Physical settings. Defaults to the packaged configuration.
 
@@ -80,7 +80,7 @@ def simulate_acquisition(
             roi_zx=roi,
         )
         if mode == "projection":
-            planes = (sum_projection(planes),)
+            planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
         return capture_scan(planes, camera, exposure_ms=exposure_ms, roi_zx=roi)
 
     frames = (to_host(frame) for roi in scene.positions for frame in capture_roi(roi))

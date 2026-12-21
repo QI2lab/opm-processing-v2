@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
-from opm_processing.simulation.backend import ndimage, signal, xp
+from opm_processing.simulation.backend import PPoly, ndimage, signal, xp
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 
 if TYPE_CHECKING:
@@ -369,12 +369,36 @@ def _image_planes(
         yield OpticalPlane(position, rows, columns, mean)
 
 
-def sum_projection(planes: Sequence[OpticalPlane]) -> OpticalPlane:
-    """Sum the full mirror scan on the fine sensor grid before camera exposure."""
+def sum_projection(planes: Sequence[OpticalPlane], angle_deg: float) -> OpticalPlane:
+    """Shear a mirror sweep into a Z projection and restore the XY pixel scale.
+
+    A row r at scan position s maps to detector row u = r + s/cos(theta).
+    The lab coordinate Y = u cos(theta) is independent of the emitter depth.
+    """
     center = planes[len(planes) // 2]
-    rates = xp.zeros_like(center.photons_per_ms, dtype=xp.float64)
+    height, width = center.photons_per_ms.shape
+    pitch = center.row_um[1] - center.row_um[0]
+    cosine = xp.cos(xp.deg2rad(angle_deg))
+
+    # Keep the entire camera field through the intermediate optical stretch.
+    rows = int(xp.ceil(height / cosine))
+    summed = xp.zeros((rows, width), dtype=xp.float64)
+    identity = xp.eye(2)
     for plane in planes:
-        rates += plane.photons_per_ms
+        shift = plane.scan_um / (pitch * cosine)
+        summed += ndimage.affine_transform(
+            plane.photons_per_ms.astype(xp.float64, copy=False),
+            identity,
+            offset=((height - rows) / 2 - shift, 0),
+            output_shape=summed.shape,
+            order=1,
+            mode="grid-constant",
+        )
+
+    # Integrate between the XY row edges so compression preserves photon counts.
+    edges = (xp.arange(height + 1) - height / 2) / cosine + rows / 2
+    integral = PPoly(summed[None], xp.arange(rows + 1)).antiderivative()
+    rates = xp.diff(integral(edges), axis=0)
     return replace(center, photons_per_ms=rates)
 
 
