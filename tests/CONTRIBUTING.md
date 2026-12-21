@@ -74,8 +74,8 @@ state and partial last tiles where those behaviors are under test. Sources must
 cross multiple real tile borders with foreground on both sides. Comparing two
 processing layouts alone is not scientific accuracy. Scan chunks have their own
 initialization and random halves; default tiled RLGC continues them to the latest
-first-local-KL accepted iteration without replay. Test real allocation fallback
-with CUDA memory-pool limits, not fabricated out-of-memory exceptions.
+first-local-KL accepted iteration without replay. Use real allocation failures
+to test fallback. Do not fabricate out-of-memory exceptions.
 
 Require foreground across multiple observed tile borders and verify
 actual Ryomen execution, shifted final deskew crops and callback continuation
