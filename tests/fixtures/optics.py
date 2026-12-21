@@ -162,10 +162,8 @@ def camera_calibration(simulation_parameters):
 
 
 @pytest.fixture(scope="package")
-def cartesian_point_projections(
-    lab_scene_factory, simulation_parameters, camera_calibration
-):
-    """Digitize the blurred Cartesian Z sum once per exposure, shared across scan steps."""
+def cartesian_projections(lab_scene_factory, simulation_parameters, camera_calibration):
+    """Digitize the same blurred Cartesian Z sum at both exposures for each ROI."""
     from opm_processing.imageprocessing.opmpsf import camera_grid_center
     from opm_processing.simulation.backend import xp
     from opm_processing.simulation.camera import capture_scan
@@ -179,19 +177,36 @@ def cartesian_point_projections(
         microscope["scan_step_um"],
         microscope["angle_deg"],
     )
-    planes = tuple(
-        cartesian_scan(
-            lab_scene_factory("points"),
-            simulation_parameters,
-            wavelength_nm=488,
-            z_um=xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz,
+    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+
+    @cache
+    def render(target, profile, wavelength_nm, roi):
+        planes = tuple(
+            cartesian_scan(
+                lab_scene_factory(target),
+                simulation_parameters,
+                wavelength_nm=wavelength_nm,
+                z_um=z_um,
+                profile=profile,
+                roi_zx=roi,
+            )
         )
-    )
-    rates = xp.stack([plane.photons_per_ms for plane in planes])
-    summed = replace(planes[0], photons_per_ms=rates.sum(axis=0, dtype=xp.float64))
-    return {
-        ms: capture_scan((summed,), camera_calibration, exposure_ms=ms, seed=1)[
-            0
-        ].astype(xp.float64)
-        for ms in EXPOSURES_MS
-    }
+        rates = xp.stack([plane.photons_per_ms for plane in planes])
+        summed = replace(planes[0], photons_per_ms=rates.sum(axis=0, dtype=xp.float64))
+        return {
+            ms: capture_scan(
+                (summed,), camera_calibration, exposure_ms=ms, roi_zx=roi, seed=1
+            )[0]
+            for ms in EXPOSURES_MS
+        }
+
+    return render
+
+
+@pytest.fixture(scope="package")
+def cartesian_point_projections(cartesian_projections):
+    """Keep the simulator's fixed 488 nm point reference across scan steps."""
+    from opm_processing.simulation.backend import xp
+
+    images = cartesian_projections("points", "uniform", 488, (0, 0))
+    return {ms: image.astype(xp.float64) for ms, image in images.items()}

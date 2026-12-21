@@ -16,9 +16,11 @@ from tests.fixtures.optics import (
 
 from opm_processing.dataio.acquisition import acquisition_stem
 from opm_processing.dataio.deconvolution import (
+    load_deconvolution_psfs,
     psf_parameters_from_metadata,
     read_noise_from_metadata,
 )
+from opm_processing.dataio.ngff import round_spatial_values
 from opm_processing.dataio.position_collection import (
     open_position_collection,
     update_group_attributes,
@@ -52,6 +54,11 @@ from opm_processing.simulation.metrics import (
 from opm_processing.simulation.optics import cartesian_scan, illumination_profile
 
 pytestmark = pytest.mark.integration
+acquisition_settings = pytest.mark.parametrize(
+    "target, profile, wavelength_nm, exposure_ms",
+    list(product(GEOMETRIES, PROFILES, CHANNELS_NM, EXPOSURES_MS)),
+    scope="package",
+)
 
 # First crossing on the saved 93-circle star, indexed from zero at the lowest
 # frequency. Mirror and stage share the same limits for each scan step (µm).
@@ -122,7 +129,7 @@ def processing_scan(
 
 @pytest.fixture(scope="package")
 def processed_scan(processing_scan, tmp_path_factory):
-    """Run each setting once, sharing the deskew-only baseline across RLGC steps."""
+    """Run each setting once and share its baseline for the resolution checks."""
 
     @cache
     def run(step, mode, deconvolve):
@@ -130,10 +137,16 @@ def processed_scan(processing_scan, tmp_path_factory):
         directory = tmp_path_factory.mktemp("processed")
         process(raw, output=directory, deconvolve=deconvolve, flatfield_correction=True)
         stem = acquisition_stem(raw)
-        kind = "decon_deskewed" if deconvolve else "deskewed"
-        volume = directory / f"{stem}_{kind}.ome.zarr"
-        projection = directory / f"{stem}_max_z_{kind}.ome.zarr"
-        return load_acquisition_metadata(raw), volume, projection
+        kind = "projection" if mode == "projection" else "deskewed"
+        if deconvolve:
+            kind = f"decon_{kind}"
+        image = directory / f"{stem}_{kind}.ome.zarr"
+        projection = (
+            image
+            if mode == "projection"
+            else directory / f"{stem}_max_z_{kind}.ome.zarr"
+        )
+        return load_acquisition_metadata(raw), image, projection
 
     return run
 
@@ -248,11 +261,7 @@ def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
     ],
     scope="module",
 )
-@pytest.mark.parametrize(
-    "target, profile, wavelength_nm, exposure_ms",
-    list(product(GEOMETRIES, PROFILES, CHANNELS_NM, EXPOSURES_MS)),
-    scope="package",
-)
+@acquisition_settings
 def test_process(
     target,
     profile,
@@ -349,16 +358,96 @@ def test_process(
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
 
 
-def resolution_curve(path, scene, acquisition, features):
-    """Read the full saved maximum-Z image at the target's physical center."""
-    pitch = acquisition.pixel_size_um
-    _, cy, cx = camera_grid_center(
-        acquisition.shape[-3:],
-        pitch,
-        acquisition.scan_axis_step_um,
-        acquisition.angle_deg,
+@pytest.mark.parametrize(
+    "deconvolve",
+    [
+        pytest.param(False, id="corrected"),
+        pytest.param(True, marks=pytest.mark.gpu, id="rlgc"),
+    ],
+)
+@acquisition_settings
+def test_process_projection(
+    target,
+    profile,
+    wavelength_nm,
+    exposure_ms,
+    deconvolve,
+    processed_scan,
+    lab_scene_factory,
+    simulation_parameters,
+    camera_calibration,
+    cartesian_projections,
+    illumination,
+):
+    """Check the saved planar output of process() at every simulated position."""
+    acquisition, path, _ = processed_scan(0.4, "projection", deconvolve)
+    state = ProcessingState.read(
+        processing_state_path(path.parent, acquisition_stem(acquisition.path))
     )
-    center_yx_px = (cy / pitch, cx / pitch)
+    scene = lab_scene_factory(target)
+    positions = scene.positions
+    assert acquisition.is_2d and acquisition.mode == "projection"
+    assert state.completed_tiles(path) == {(0, p) for p in range(len(positions))}
+    output = open_position_collection(path)
+    camera = camera_calibration
+    assert output.shape == (1, len(positions), 1, 1, *camera.shape_yx)
+    assert output.voxel_size_um == (1.0, 0.115, 0.115)
+    assert output.channel_names == acquisition.channel_names
+    assert output.stage_positions_zxy == tuple(
+        round_spatial_values(p) for p in acquisition.stage_positions_zxy
+    )
+    assert all(image.dtype.numpy_dtype == xp.uint16 for image in output.arrays)
+
+    if target == "siemens-star":
+        # Projection contrast is measured separately from the deskewed star.
+        return
+    if target == "line-pairs":
+        features = simulation_parameters["specimens"][target]["features"]
+        measured = resolution_curve(path, scene, acquisition, features)
+        baseline = None
+        if deconvolve:
+            _, standard, _ = processed_scan(0.4, "projection", False)
+            baseline = resolution_curve(standard, scene, acquisition, features)
+        assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+        return
+
+    if deconvolve:
+        from opm_processing.imageprocessing.rlgc import rlgc
+
+        (psf,), _ = load_deconvolution_psfs(acquisition, projection=True)
+        noise = read_noise_from_metadata(acquisition)
+    for position, (image, roi) in enumerate(zip(output.arrays, positions, strict=True)):
+        raw = cartesian_projections(target, profile, wavelength_nm, roi)[exposure_ms]
+        calibrated = camera_correct(
+            to_host(raw), camera.offset_adu, camera.electrons_per_adu
+        )
+        reference = illumination_correct(calibrated, illumination)
+        if deconvolve:
+            reference = rlgc(reference, psf, read_noise=noise)
+        reference = xp.asarray(reference)
+        observed = xp.asarray(image[0, 0, 0].read().result(), dtype=xp.float32)
+        if target == "points" or exposure_ms == 10:
+            r = xp.round(xp.corrcoef(observed.ravel(), reference.ravel())[0, 1], 2)
+            if target == "points":
+                assert r > 0.80, f"Position {position}: {r}"
+            else:
+                assert r >= 0.80, f"Position {position}: {r}"
+        assert_zero_displacement(observed, reference, position)
+
+
+def resolution_curve(path, scene, acquisition, features):
+    """Read a saved projection at the target's physical center."""
+    pitch = acquisition.pixel_size_um
+    if acquisition.is_2d:
+        center_yx_px = tuple((size - 1) / 2 for size in acquisition.shape[-2:])
+    else:
+        _, cy, cx = camera_grid_center(
+            acquisition.shape[-3:],
+            pitch,
+            acquisition.scan_axis_step_um,
+            acquisition.angle_deg,
+        )
+        center_yx_px = (cy / pitch, cx / pitch)
     (volume,) = open_position_collection(path).arrays
     image = xp.asarray(volume[0, 0, 0].read().result())
     if scene.kind == "siemens-star":
@@ -399,7 +488,7 @@ def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
         ):
             if standard is not None:
                 assert dip is not None and dip > standard, (
-                    f"{spacing} µm pair: RLGC dip {dip}, deskew-only dip {standard}"
+                    f"{spacing} µm pair: RLGC dip {dip}, baseline dip {standard}"
                 )
 
 
@@ -410,9 +499,14 @@ def assert_sphere_agreement(observed, reference, covered, position, exposure_ms)
         assert xp.round(pearson[0, 1], 2) >= 0.80, f"Position {position}"
 
     observed[~covered] = 0
-    correlation = signal.correlate(
-        observed, xp.where(covered[..., None], reference, 0), mode="full", method="fft"
+    assert_zero_displacement(
+        observed, xp.where(covered[..., None], reference, 0), position
     )
+
+
+def assert_zero_displacement(observed, reference, position):
+    """Require the full-image correlation peak at zero lag on every axis."""
+    correlation = signal.correlate(observed, reference, mode="full", method="fft")
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
     assert tuple(map(int, peak)) == tuple(n - 1 for n in reference.shape), (
         f"Position {position}"
