@@ -11,6 +11,7 @@ from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.metrics import (
     isolated_point_windows,
     mean_point_mtf,
+    mtf50_areas,
     mtf_profiles,
 )
 from opm_processing.simulation.optics import illumination_profile
@@ -45,7 +46,7 @@ def test_point_mtf(
     simulation_parameters,
     request,
 ):
-    """Report the mean point MTF and MTF50 along each sampled oblique axis."""
+    """Require RLGC to increase MTF50 on every axis and central area in every cut."""
     from opm_processing.imageprocessing.rlgc import rlgc
 
     step, profile, nm = optical_settings
@@ -88,6 +89,7 @@ def test_point_mtf(
     planes = (instrument.shape[0] - 1) * scan_factor + 1
     assert restored.shape == (planes, *instrument.shape[1:])
 
+    measurements = {}
     for name, volume, scan_step in (
         ("instrument", instrument, step),
         ("rlgc", restored, reconstruction_step),
@@ -100,7 +102,12 @@ def test_point_mtf(
         request.node.user_properties.append((f"{name}_isolated_points", len(windows)))
         mtf = mean_point_mtf(volume, windows)
         assert xp.isfinite(mtf).all()
+        measurements[name] = mtf50_areas(mtf, spacing)
+        for plane, area in measurements[name].items():
+            request.node.user_properties.append((f"{name}_{plane}_mtf50_area", area))
         for axis, (frequency, curve, half) in mtf_profiles(mtf, spacing).items():
+            assert half is not None, f"{name} {axis} has no measured MTF50 crossing"
+            measurements[name][axis] = half
             request.node.user_properties.extend(
                 [
                     (f"{name}_{axis}_frequency", frequency.tolist()),
@@ -108,3 +115,6 @@ def test_point_mtf(
                     (f"{name}_{axis}_mtf50", half),
                 ]
             )
+
+    for metric in ("x", "row", "scan", "xy", "xz", "yz"):
+        assert measurements["rlgc"][metric] > measurements["instrument"][metric], metric

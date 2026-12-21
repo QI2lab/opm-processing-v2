@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from opm_processing.simulation.backend import special, xp
+from opm_processing.simulation.backend import ndimage, special, xp
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -66,6 +66,16 @@ def mean_point_mtf(
     return xp.abs(otf / otf[:, :1, :1, :1]).mean(axis=0)
 
 
+def _first_half_crossing(curve: xp.ndarray, frequency: xp.ndarray) -> float | None:
+    """Interpolate the first 50% crossing of a DC-normalized profile."""
+    crossings = xp.flatnonzero(curve <= 0.5)
+    if not crossings.size:
+        return None
+    i = int(crossings[0])
+    pair = [i, i - 1]  # Interpolate on increasing modulation.
+    return float(xp.interp(xp.asarray(0.5), curve[pair], frequency[pair]))
+
+
 def mtf_profiles(
     mtf: xp.ndarray, spacing_syx_um: tuple[float, float, float]
 ) -> dict[str, tuple[xp.ndarray, xp.ndarray, float | None]]:
@@ -81,14 +91,51 @@ def mtf_profiles(
     ):
         frequency = xp.fft.rfftfreq(line.size, d=pitch)
         curve = line[: frequency.size]
-        crossings = xp.flatnonzero(curve <= 0.5)
-        half = None
-        if crossings.size:
-            i = int(crossings[0])
-            pair = [i, i - 1]  # Interpolate on increasing modulation.
-            half = float(xp.interp(xp.asarray(0.5), curve[pair], frequency[pair]))
-        profiles[name] = frequency, curve, half
+        profiles[name] = frequency, curve, _first_half_crossing(curve, frequency)
     return profiles
+
+
+def mtf50_areas(
+    mtf: xp.ndarray,
+    spacing_syx_um: tuple[float, float, float],
+    *,
+    angular_intervals: int = 720,
+    radial_intervals: int = 400,
+) -> dict[str, float]:
+    """Measure central XY, XZ and YZ areas in (cycles/µm)² on the native grid.
+
+    Use the odd-sized, unshifted grid from `mean_point_mtf`. X is the camera
+    column, Y the tilted row and Z the scan. Follow each ray from DC to its
+    first half-contrast crossing or the last sampled frequency. Integrate
+    half the squared radius over angle, excluding disconnected lobes.
+    """
+    theta = xp.linspace(0, 2 * xp.pi, angular_intervals + 1)
+    directions = xp.stack((xp.sin(theta), xp.cos(theta)))
+    fraction = xp.linspace(0, 1, radial_intervals + 1)
+
+    def radial_fraction(ray: xp.ndarray) -> float:
+        crossing = _first_half_crossing(ray, fraction)
+        return 1.0 if crossing is None else crossing
+
+    ds, dy, dx = spacing_syx_um
+    areas = {}
+    for name, cut, pitch in (
+        ("xy", mtf[0], (dy, dx)),
+        ("xz", mtf[:, 0, :], (ds, dx)),
+        ("yz", mtf[:, :, 0], (ds, dy)),
+    ):
+        shape = xp.asarray(cut.shape)
+        center = (shape // 2)[:, None]
+        # Convert each physical direction to FFT bins per cycle/µm.
+        slope = (shape * xp.asarray(pitch))[:, None] * directions
+        edge = 1 / xp.max(xp.abs(slope) / center, axis=0)
+        coords = center[..., None] + (slope * edge)[..., None] * fraction
+        rays = ndimage.map_coordinates(
+            xp.fft.fftshift(cut), coords, order=1, mode="nearest"
+        )
+        radius = edge * xp.apply_along_axis(radial_fraction, 1, rays)
+        areas[name] = float(xp.trapezoid(radius**2, theta) / 2)
+    return areas
 
 
 def _pixel_mode(samples: xp.ndarray) -> xp.ndarray:
