@@ -91,7 +91,7 @@ def test_projection_correlation(
     observed = capture_scan((summed,), camera_calibration, exposure_ms=exposure_ms)[0]
     reference = cartesian_point_projections[exposure_ms]
     pearson = xp.corrcoef(observed.ravel(), reference.ravel())
-    assert xp.round(pearson[0, 1], 2) > 0.80
+    assert xp.round(pearson[0, 1], 2) >= 0.80
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))

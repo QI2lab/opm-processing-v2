@@ -317,7 +317,6 @@ def test_depth_overlap_coverage(tile_coverage, levels):
         (1, 0.5, (2 * 512 + 1024) / 3),
     ):
         rows = (first[mid] == first_fraction) & (second[mid] == second_fraction)
-        assert xp.any(rows)
-        xp.testing.assert_allclose(
-            result[mid, rows], expected, rtol=xp.finfo(result.dtype).eps
-        )
+        measured = result[mid, rows]
+        assert measured.size
+        xp.testing.assert_allclose(measured, expected, rtol=xp.finfo(result.dtype).eps)
