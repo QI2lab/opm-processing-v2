@@ -20,13 +20,18 @@ from pyfakefs.fake_filesystem_unittest import Patcher
 
 from opm_processing.dataio.acquisition import inspect_acquisition
 from opm_processing.dataio.ao_grid import read_ao_grid
-from opm_processing.dataio.ao_results import AOOptimizationResult, read_ao_layers
+from opm_processing.dataio.ao_results import (
+    AOOptimizationResult,
+    read_ao_layers,
+    select_roi_ao,
+)
 from opm_processing.dataio.ngff import tczyx_image_metadata
 from opm_processing.dataio.position_collection import create_position_collection
 from opm_processing.dataio.processing_state import (
     ProcessingState,
     processing_state_path,
 )
+from opm_processing.dataio.roi import roi_from_world_rectangle
 from opm_processing.imageprocessing.coordinates import STAGE_COORDINATE_VERSION
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.lab_scene import _sphere_layout
@@ -43,7 +48,7 @@ def sphere_scan(simulation_parameters, camera_calibration):
     rows, columns = simulation_parameters["camera_shape_yx"]
     scan_extent, depth = oblique_camera_extents_um(rows, pitch, angle)
     width = columns * pitch
-    z, x, _ = _sphere_layout(
+    z, x, centers = _sphere_layout(
         simulation_parameters["lab_scenes"],
         (depth, width),
         simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"],
@@ -53,6 +58,7 @@ def sphere_scan(simulation_parameters, camera_calibration):
     layout = SimpleNamespace(
         roi_z_um=z.tolist(),
         roi_x_um=x.tolist(),
+        sphere_x_um=centers[:, 0].tolist(),
         positions=tuple(product(range(len(z)), range(len(x)))),
     )
     events = _camera_events(
@@ -223,10 +229,16 @@ def recorded_grid(ao_plans, ao_states, stage_acquisition):
     return stage_acquisition
 
 
+@pytest.fixture
+def acquisition(request):
+    """Start the shared fake filesystem after pytest plugins load their resources."""
+    return request.getfixturevalue("recorded_grid")
+
+
 @pytest.mark.parametrize("depth", range(4))
-def test_recorded_ao_corrections(recorded_grid, ao_plans, ao_states, depth):
+def test_recorded_ao_corrections(acquisition, ao_plans, ao_states, depth):
     """Recover global tile assignments and every saved state, including unused cells."""
-    layers = read_ao_layers(recorded_grid, recorded_grid.path)
+    layers = read_ao_layers(acquisition, acquisition.path)
     layer, assignments, _, _ = layers[0, depth]
     plan = ao_plans[depth]
     assert assignments == dict(
@@ -241,7 +253,7 @@ def test_recorded_ao_corrections(recorded_grid, ao_plans, ao_states, depth):
         xp.testing.assert_array_equal(result.final_coefficients, history[-1])
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def registered_preview(recorded_grid, ao_plans, sphere_scan):
     """Record the sphere mosaic at its known unshifted tile origins."""
     folder = recorded_grid.path.parent
@@ -299,9 +311,15 @@ def registered_preview(recorded_grid, ao_plans, sphere_scan):
     return preview
 
 
-def test_registered_ao_grid(registered_preview, ao_plans):
+@pytest.fixture
+def preview(request):
+    """Load the registered preview after pytest plugins initialize."""
+    return request.getfixturevalue("registered_preview")
+
+
+def test_registered_ao_grid(preview, ao_plans):
     """Compare intended centers with opm-v2, keeping stage readback independent."""
-    grid = read_ao_grid(registered_preview, timepoint=0)
+    grid = read_ao_grid(preview, timepoint=0)
     for index, (marker, target) in enumerate(
         zip(grid["stars"], ao_plans[0]["ao_stage_positions"], strict=True)
     ):
@@ -318,3 +336,58 @@ def test_registered_ao_grid(registered_preview, ao_plans):
             target["y"],
             target["z"],
         ]
+
+
+@pytest.mark.parametrize(
+    "first, last, columns, candidate_count",
+    [
+        # In the first row of spheres, even indices are inside tiles.
+        (0, 0, [0], 1),
+        (2, 2, [1], 1),
+        (4, 4, [2], 1),
+        (6, 6, [3], 1),
+        # Include the shared sphere from either side of each change in correction.
+        (0, 1, [0], 2),
+        (1, 2, [1], 2),
+        (4, 5, [2], 2),
+        (5, 6, [3], 2),
+        # Both central tiles use the same correction.
+        (2, 4, [1, 2], 1),
+    ],
+)
+def test_select_roi_ao(
+    acquisition,
+    preview,
+    ao_plans,
+    ao_states,
+    sphere_scan,
+    simulation_parameters,
+    first,
+    last,
+    columns,
+    candidate_count,
+):
+    """Select the dominant recorded correction at every depth, counting overlap once."""
+    x = sphere_scan[0].sphere_x_um
+    radius = simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"] / 2
+    roi = roi_from_world_rectangle(
+        preview, [(-radius, x[first] - radius), (radius, x[last] + radius)]
+    )
+    y0, y1, x0, x1 = roi.bounds_yx_um
+    area = (y1 - y0) * (x1 - x0)
+    records = select_roi_ao(acquisition, roi)
+    for depth, (record, plan) in enumerate(zip(records, ao_plans, strict=True)):
+        index = plan["tile_ao_indices"][columns[0]]
+        assert record["depth_index"] == depth
+        assert len(record["candidate_areas_um2"]) == candidate_count
+        assert record["region_index"] == index
+        assert record["position_indices"] == [
+            plan["position_indices"][i] for i in columns
+        ]
+        assert record["area_um2"] == pytest.approx(area, rel=xp.finfo(xp.float64).eps)
+        result = AOOptimizationResult(
+            Path(record["result_path"]), record["ao_time_index"], record["region_index"]
+        )
+        xp.testing.assert_array_equal(
+            result.final_coefficients, ao_states[depth, index, -1]
+        )
