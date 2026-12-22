@@ -2214,6 +2214,8 @@ def process_skewed(
             "shape_syx": tuple(int(size) for size in deskew_input_shape),
             "scan_axis_step_um": float(reconstruction_step_um),
         }
+    elif deconvolve:
+        processing_configuration["deconvolution"]["boundary"] = "zero"
     roi_series = tuple(
         {
             key: plan[key]
@@ -2714,7 +2716,7 @@ def process_skewed(
                             ),
                             read_noise=decon_read_noise,
                             scan_upsample_factor=factor,
-                            boundary="reflect" if decon_scan_upsample == 1 else "zero",
+                            boundary="zero",
                             on_reconstructed_chunk=submit_reconstruction,
                         )
                         has_signal = pending.result() if pending is not None else False

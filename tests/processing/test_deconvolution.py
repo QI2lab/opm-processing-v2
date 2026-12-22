@@ -82,7 +82,7 @@ def test_point_mtf(
         psf,
         read_noise=camera.read_noise_e,
         scan_upsample_factor=scan_factor,
-        boundary="reflect" if scan_factor == 1 else "zero",
+        boundary="zero",
     )
     planes = (instrument.shape[0] - 1) * scan_factor + 1
     assert restored.shape == (planes, *instrument.shape[1:])
