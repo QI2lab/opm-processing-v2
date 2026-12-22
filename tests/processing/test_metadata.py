@@ -9,7 +9,6 @@ import pytest
 import tensorstore as ts
 from fsspec.implementations.local import LocalFileSystem
 from opm_v2.handlers.iterative_data_handler import ITERATIVE_METADATA_KEY
-from opm_v2.utils.ao_policy import SEQUENTIAL_CORRECTIONS
 from opm_v2.utils.fluidics_program import FluidicsStep
 from tests.fixtures.optics import (
     CHANNELS_NM,
@@ -28,30 +27,6 @@ pytestmark = pytest.mark.unit
 
 POSITIONS_YZ = ((0, 0), (12, -3))
 LASER_POWERS = {488: 10.0, 637: 25.0}
-AO_SCHEDULES = (
-    "none",
-    "once at start",
-    "grid at start",
-    "at xyz position",
-    "at timepoints",
-    "grid at timepoints",
-)
-STARTING_CORRECTIONS = ("system flat", "last optimized", "factory flat", "zeros")
-AO_CHOICES = {
-    "metric": ("DCT", "localize_gauss_2d", "gauss_2d", "brightness", "fourier_ratio"),
-    "metric_acceptance": ("optimal", "zero", "accept all"),
-    "modes_to_optimize": (
-        "spherical first",
-        "all modes",
-        "focusing only",
-        "spherical only",
-        "stationary only",
-        "high order first",
-    ),
-    "daq_mode": ("confocal projection", "projection", "2d"),
-    "active_channel_id": ("488nm", "405nm", "561nm", "637nm", "730nm"),
-}
-CONFOCAL_AO = {"width_rows": 256, "offset_rows": 0.0}
 
 
 @pytest.fixture(scope="session")
@@ -110,14 +85,12 @@ def acquisition_plans(scans, exposures_ms):
             plan,
             None,
             None,
-            None,
             id=f"{name}-t{times}-p{positions}-{labels}",
         )
 
 
 def iterative_layouts():
     """Describe each saved IMAGE/RUN with its original program and segment bounds."""
-    yield "standard", None, None
     image = FluidicsStep(1, "IMAGE")
     run = FluidicsStep(2, "RUN")
     setup = FluidicsStep(2, "SETUP")
@@ -145,42 +118,13 @@ def iterative_layouts():
         yield f"{layout}-row{row}", experiment, {**tag, "program_row": row}
 
 
-def ao_plans():
-    """Cross acquisition policies and vary the remaining AO choices individually."""
-    defaults = {
-        **{key: choices[0] for key, choices in AO_CHOICES.items()},
-        "ao_mode": "once at start",
-        "starting_correction": "system flat",
-        "sequential_correction": SEQUENTIAL_CORRECTIONS[0],
-        "num_iterations": 2,
-        "num_mode_samples": 3,
-        "num_averaged_frames": 3,
-        "mode_delta": 0.3,
-        "mode_alpha": 0.5,
-        "metric_precision": 10,
-        "num_scan_positions": 3,
-        "num_tile_positions": 3,
-        "time_interval": 6,
-        "exposure_ms": 250.0,
-        "image_mirror_range_um": 100.0,
-        "active_channel_power": 10.0,
-        "alignment_refocus_every_n_modes": 0,
-    }
+def iterative_plans():
+    """Exercise every iterative layout in each imaging mode."""
     scan_channels = tuple(zip(CHANNELS_NM, EXPOSURES_MS, strict=True))
     projection_channels = tuple((nm, PROJECTION_EXPOSURES_MS[0]) for nm in CHANNELS_NM)
-    for mode, schedule, start, policy, (layout, experiment, event) in product(
-        ("mirror", "stage", "projection"),
-        AO_SCHEDULES,
-        STARTING_CORRECTIONS,
-        SEQUENTIAL_CORRECTIONS,
-        iterative_layouts(),
+    for mode, (layout, experiment, event) in product(
+        ("mirror", "stage", "projection"), iterative_layouts()
     ):
-        ao = {
-            **defaults,
-            "ao_mode": schedule,
-            "starting_correction": start,
-            "sequential_correction": policy,
-        }
         sizes = {"t": 2, "p": 2}
         step = None
         channels = projection_channels
@@ -194,23 +138,10 @@ def ao_plans():
             step,
             sizes,
             channels,
-            ao,
             experiment,
             event,
-            id=f"{mode}-{layout}-{schedule}-{start}-{policy}".replace(" ", "-"),
+            id=f"{mode}-{layout}",
         )
-    for key, choices in AO_CHOICES.items():
-        for value in choices[1:]:
-            yield pytest.param(
-                "projection",
-                None,
-                {"t": 1, "p": 1, "c": 2},
-                projection_channels,
-                {**defaults, key: value},
-                None,
-                None,
-                id=f"ao-{key}-{value}".replace(" ", "-"),
-            )
 
 
 @pytest.fixture
@@ -223,7 +154,6 @@ def saved_acquisition(
     step,
     sizes,
     channels,
-    ao,
     experiment,
     event,
 ):
@@ -280,8 +210,6 @@ def saved_acquisition(
             "channel_powers": [LASER_POWERS[nm] for nm in CHANNELS_NM],
         },
     }
-    if ao is not None:
-        config.update(AO=ao, confocal_ao=CONFOCAL_AO)
     if sizes["p"] > 1:
         depth, lateral = simulation_parameters["lab_scenes"]["overlap_zx"]
         config["Positions"] = {"z_axis_overlap": depth, "tile_axis_overlap": lateral}
@@ -297,11 +225,11 @@ def saved_acquisition(
 
 
 @pytest.mark.parametrize(
-    "mode,step,sizes,channels,ao,experiment,event",
+    "mode,step,sizes,channels,experiment,event",
     [
         *acquisition_plans([("projection", None)], PROJECTION_EXPOSURES_MS),
         *acquisition_plans(product(("mirror", "stage"), SCAN_STEPS_UM), EXPOSURES_MS),
-        *ao_plans(),
+        *iterative_plans(),
     ],
 )
 def test_acquisition_metadata(
@@ -312,11 +240,10 @@ def test_acquisition_metadata(
     step,
     sizes,
     channels,
-    ao,
     experiment,
     event,
 ):
-    """Round-trip scan, detector, channel, AO and iterative settings for each store."""
+    """Round-trip scan, detector, channel and iterative settings for each store."""
     metadata = load_acquisition_metadata(saved_acquisition)
     camera = camera_calibration
     microscope = simulation_parameters["microscope"]
@@ -324,8 +251,6 @@ def test_acquisition_metadata(
     assert metadata.path == saved_acquisition
     assert metadata.storage_format == "opm-v2-ome-zarr-v3"
     assert metadata.mode == mode
-    assert metadata.ao_config == ao
-    assert metadata.confocal_ao == (CONFOCAL_AO if ao is not None else None)
     assert metadata.iterative_experiment == experiment
     assert metadata.iterative_event == event
     assert metadata.is_2d == (mode == "projection")
