@@ -587,10 +587,10 @@ def _registration_phase_aliases(
         positive = float(value) % int(length)
         equivalents = (positive, positive - int(length))
         if factor is not None:
-            # Adding a large float32 period can perturb a boundary value.
-            # Apply limits on the full-resolution grid fusion actually keeps.
+            # Match retained_shift's float32 rounding at native half-pixel ties.
             equivalents = tuple(
-                float(np.rint(value * factor)) / factor for value in equivalents
+                float(np.rint(np.float32(value * factor))) / factor
+                for value in equivalents
             )
         choices.append(
             [
@@ -4070,7 +4070,7 @@ class TileFusion:
             "overlap_roi": "depth-context-lateral-fallback-axial-contrast-refinement-v4",
             "downsample": ("upstream-block-reduce-with-adaptive-zyx-ssim-support-v2"),
             "phase_registration": (
-                "upstream-phase-edge-without-full-masked-correlation-v14"
+                "upstream-phase-edge-without-full-masked-correlation-v15"
             ),
             "score": ("retained-full-resolution-grid-ssim-supported-window-v8"),
             "downsample_factors_zyx": list(self.downsample_factors),
