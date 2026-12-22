@@ -15,7 +15,7 @@ from opm_processing.dataio.processing_state import (
 )
 from opm_processing.imageprocessing import tilefusion
 from opm_processing.imageprocessing.camera import camera_correct
-from opm_processing.imageprocessing.opmtools import orthogonal_deskew
+from opm_processing.imageprocessing.opmtools import deskew_coverage, orthogonal_deskew
 from opm_processing.imageprocessing.tilefusion import (
     _select_nearest_registration_pairs,
     _select_registration_pairs,
@@ -222,3 +222,73 @@ def test_feather_blending(overlap, levels):
     else:
         assert result[0] < 768 < result[-1]
         assert result[len(result) // 2] == 768
+
+
+@pytest.fixture(scope="module")
+def tile_coverage(simulation_parameters):
+    """Return ZY coverage for the 0.4 µm sphere scan with paired Z planes."""
+    microscope = simulation_parameters["microscope"]
+    coverage = deskew_coverage(
+        (105, *simulation_parameters["camera_shape_yx"]),
+        (64, 588),
+        microscope["angle_deg"],
+        0.4,
+        microscope["pixel_size_um"],
+        downsample_factor=2,
+    )
+    return xp.asarray(coverage)
+
+
+@pytest.mark.unit
+def test_normalize_deskew_coverage(tile_coverage):
+    """Restore 512 to 1,024 in half-covered bins and leave padding dark."""
+    stored = 1024 * tile_coverage[..., None]
+    normalized = tilefusion.TileFusion._normalize_coverage(
+        to_host(stored), to_host(tile_coverage)
+    )
+    xp.testing.assert_array_equal(
+        xp.asarray(normalized)[..., 0], xp.where(tile_coverage > 0, 1024, 0)
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "levels", [(1024, 1024), (512, 1024)], ids=["equal", "unequal"]
+)
+def test_depth_overlap_coverage(tile_coverage, levels):
+    """Weight partial Z bins once when blending the two registered depth tiles."""
+    profile = tilefusion.TileFusion._make_1d_profile
+    z, y, x = profile(64, 20), profile(588, 600), profile(1900, 400)
+    first, second = tile_coverage[-13:], tile_coverage[:13]
+    # Coverage is independent of X, so one central column spans all ZY cases.
+    shape = (1, *first.shape, 1)
+    fused = to_host(xp.zeros(shape, dtype=xp.float32))
+    weight = to_host(xp.zeros(shape, dtype=xp.float32))
+    present = to_host(xp.ones(1, dtype=bool))
+    for level, coverage, wz in (
+        (levels[0], first, z[-13:]),
+        (levels[1], second, z[:13]),
+    ):
+        source = to_host(level * coverage[None, ..., None])
+        valid_zy = to_host(coverage)
+        tilefusion._accumulate_tile_block(
+            fused, weight, source, present, valid_zy, wz, y, x[950:951], 0, 0, 0
+        )
+    tilefusion._normalize_block(fused, weight, fused)
+    result = xp.asarray(fused)[0, :, :, 0]
+    if levels[0] == levels[1]:
+        supported = (first > 0) | (second > 0)
+        xp.testing.assert_array_equal(result, xp.where(supported, 1024, 0))
+        return
+
+    # Equal feathering at the midpoint leaves a 1:2 ratio for half vs full coverage.
+    mid = len(first) // 2
+    for first_fraction, second_fraction, expected in (
+        (0.5, 1, (512 + 2 * 1024) / 3),
+        (1, 0.5, (2 * 512 + 1024) / 3),
+    ):
+        rows = (first[mid] == first_fraction) & (second[mid] == second_fraction)
+        assert xp.any(rows)
+        xp.testing.assert_allclose(
+            result[mid, rows], expected, rtol=xp.finfo(result.dtype).eps
+        )
