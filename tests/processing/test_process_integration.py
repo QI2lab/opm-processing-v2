@@ -25,6 +25,7 @@ from opm_processing.dataio.deconvolution import (
 )
 from opm_processing.dataio.ngff import round_spatial_values
 from opm_processing.dataio.position_collection import (
+    open_image_array,
     open_position_collection,
     update_group_attributes,
 )
@@ -32,6 +33,7 @@ from opm_processing.dataio.processing_state import (
     ProcessingState,
     processing_state_path,
 )
+from opm_processing.fuse import register_and_fuse
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
 from opm_processing.imageprocessing.opmpsf import (
     camera_grid_center,
@@ -483,6 +485,60 @@ def test_process(
             assert len(xp.unique(indices, axis=0)) == len(centers)
             peaks.append(indices)
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "target, profile, wavelength_nm, exposure_ms",
+    [("spheres", "uniform", 488, 10.0)],
+    scope="package",
+)
+def test_fuse_spheres(
+    processed_scan, cartesian_camera, lab_scene_factory, target, exposure_ms
+):
+    """Compare the saved mosaic at all 16 physical positions and verify its Z maximum."""
+    acquisition, path, _ = processed_scan(0.4, "mirror", False)
+    register_and_fuse(path, normalize_depth_intensity=False)
+
+    stem = acquisition_stem(acquisition.path)
+    fused = open_image_array(path.parent / f"{stem}_fused.ome.zarr")
+    projection = open_image_array(path.parent / f"{stem}_max_z_fused.ome.zarr")
+    volume = xp.asarray(fused[0, 0].read().result())
+    xp.testing.assert_array_equal(
+        xp.asarray(projection[0, 0, 0].read().result()), volume.max(axis=0)
+    )
+
+    _, center_y, references = cartesian_camera
+    pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
+    shape, step = acquisition.shape[-3:], acquisition.scan_axis_step_um
+    _, cy, _ = camera_grid_center(shape, pitch, step, angle)
+    depth, height, width = references[0].shape
+    y0 = round((cy + center_y) / pitch - (height - 1) / 2)
+    coverage = deskew_coverage(
+        shape,
+        references[0].shape,
+        angle,
+        step,
+        pitch,
+        downsample_factor=2,
+        origin_zy=(0, y0),
+    )
+    covered = xp.asarray(coverage, dtype=bool)
+
+    # Locate each tile from the simulated stage grid, independent of registration.
+    scene = lab_scene_factory(target)
+    assert len(scene.positions) == len(references) == acquisition.tile_count == 16
+    for position, (z, x) in enumerate(scene.positions):
+        z0 = round(float(scene.roi_z_um[z] - scene.roi_z_um[0]) / (2 * pitch))
+        x0 = round(float(scene.roi_x_um[x] - scene.roi_x_um[0]) / pitch)
+        region = volume[z0 : z0 + depth, y0 : y0 + height, x0 : x0 + width]
+        assert_sphere_agreement(
+            region.astype(xp.float32),
+            xp.asarray(references[position]),
+            covered,
+            position,
+            exposure_ms,
+        )
 
 
 @pytest.mark.parametrize(
