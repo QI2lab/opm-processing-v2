@@ -2744,7 +2744,7 @@ class TileFusion:
             for tile, bounds in ((i, bounds_i), (j, bounds_j)):
                 support = (
                     self._tile_support_zy[tile][slice(*bounds[0]), slice(*bounds[1])]
-                    > 0
+                    == 1
                 )
                 support = block_reduce(
                     xp.asarray(support),
@@ -4060,7 +4060,7 @@ class TileFusion:
             "stage_y_reversed": self.reverse_stage_y,
             "stage_z_reversed_to_lab": self.reverse_stage_z,
             "stage_z_to_image_y": "none-orthogonal-stage-placement-v3",
-            "deskew_coverage": "normalize-valid-z-bin-samples-v1",
+            "deskew_coverage": "full-z-bin-support-v2",
             "pair_selection": (
                 "roi-native-contextual-depth-overlaps-v3"
                 if self._variable_roi_tiles
