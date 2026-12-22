@@ -138,7 +138,7 @@ def centered_point(lab_scene_factory):
 
 
 def test_centered_point_image(centered_point, simulation_parameters, optical_settings):
-    """Check point placement, lateral symmetry and absolute photon rate at focus."""
+    """Check oblique point placement, symmetry and the full 3D photon response."""
     step, profile, nm = optical_settings
     config = simulation_parameters
     scan = render_scan(
@@ -164,6 +164,18 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
     expected = optics["source_rate_per_ms"] * power * response * pitch**2
     xp.testing.assert_allclose(central, expected, rtol=1e-3)
+
+    # Direct PSF samples at (x, s + r cos θ, r sin θ) for the single emitter.
+    (point,) = point_photon_rates(centered_point, config, step, profile, nm)
+    (planes, rows, columns), rates = point
+    errors = []
+    for i, plane in enumerate(scan):
+        on_plane = planes[:, 0] == i
+        reference = xp.zeros_like(plane.photons_per_ms, dtype=rates.dtype)
+        reference[rows[on_plane], columns] = rates[on_plane]
+        errors.append(xp.abs(plane.photons_per_ms - reference).max())
+
+    assert xp.stack(errors).max() < 1e-3 * rates.max()
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
