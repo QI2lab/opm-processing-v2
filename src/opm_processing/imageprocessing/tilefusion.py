@@ -666,7 +666,7 @@ def _refine_depth_candidate(
     moving: Any,
     masks: tuple[Any, Any],
     nominal_z: int,
-    lateral_shift: Sequence[float],
+    phase_shift: Sequence[float],
     z_limit: int,
     win_size: int,
 ) -> tuple[Any, float]:
@@ -687,8 +687,8 @@ def _refine_depth_candidate(
         Reference and moving interpolation support.
     nominal_z : int
         Nominal depth displacement in pixels.
-    lateral_shift : sequence of float
-        Measured lateral displacement in pixels.
+    phase_shift : sequence of float
+        Phase estimate in the contextual ZYX grid.
     z_limit : int
         Maximum depth search correction.
     win_size : int
@@ -699,7 +699,11 @@ def _refine_depth_candidate(
     tuple[array-like, float]
         Selected ZYX shift and its structural similarity.
     """
+    lateral_shift = phase_shift[1:]
     lateral = tuple(round(value) for value in lateral_shift)
+    nominal = (nominal_z, 0, 0)
+    nominal_correlation = -math.inf
+    min_correlation = 0.3
     best = None
     best_score = -math.inf
     fixed_axial = xp.diff(fixed, axis=0)
@@ -707,8 +711,10 @@ def _refine_depth_candidate(
     axial_masks = tuple((mask[:-1] > 0.999) & (mask[1:] > 0.999) for mask in masks)
     # Measure a small guard band as well: a peak beyond the requested limit
     # must be rejected by the caller rather than clamped onto the limit.
-    for correction in range(-z_limit - 2, z_limit + 3):
-        shift = (nominal_z + correction, *lateral)
+    shifts = [(nominal_z + dz, *lateral) for dz in range(-z_limit - 2, z_limit + 3)]
+    if nominal not in shifts:
+        shifts.append(nominal)
+    for shift in shifts:
         try:
             a, b = _aligned_registration_views(fixed_axial, moving_axial, shift)
             ma, mb = _aligned_registration_views(*axial_masks, shift)
@@ -727,16 +733,31 @@ def _refine_depth_candidate(
         if float(denominator) <= 0:
             continue
         correlation = float(xp.sum(a * b) / denominator)
-        if correlation > best_score:
+        if shift == nominal:
+            nominal_correlation = correlation
+        if shift[1:] == lateral and correlation > best_score:
             best_score, best = correlation, shift
     # High intensity SSIM or a shared XY illumination pattern does not provide
     # evidence for axial alignment. Require agreement of Z-varying features.
-    if best is None or best_score < 0.3:
+    if best is None or best_score < min_correlation:
         return xp.asarray((nominal_z, *lateral_shift)), -math.inf
     # Preserve the fractional lateral measurement when checking similarity.
-    best = xp.asarray((best[0], *lateral_shift), dtype=xp.float32)
+    best = (best[0], *lateral_shift)
     matched = match_histograms(moving, fixed)
-    return best, _registration_similarity(fixed, matched, best, win_size, masks, 0)
+    score = _registration_similarity(fixed, matched, best, win_size, masks, 0)
+    # Only arbitrate a disagreement. A guard-band peak must still be rejected.
+    if (
+        best[0] != phase_shift[0]
+        and best != nominal
+        and abs(best[0] - nominal_z) <= z_limit
+        and nominal_correlation >= min_correlation
+    ):
+        nominal_score = _registration_similarity(
+            fixed, matched, nominal, win_size, masks, 0
+        )
+        if nominal_score > score:
+            best, score = nominal, nominal_score
+    return xp.asarray(best, dtype=xp.float32), score
 
 
 @njit(nogil=True)
@@ -2793,14 +2814,14 @@ class TileFusion:
                     abs(value) <= limit
                     for value, limit in zip(shift_ds[1:], max_shift_ds[1:], strict=True)
                 )
-                refined = xp.asarray((context_z + shift_ds[0], *shift_ds[1:]))
+                refined = (context_z + shift_ds[0], *shift_ds[1:])
                 if lateral_allowed:
                     refined, score = _refine_depth_candidate(
                         g1,
                         g2,
                         tuple(support_masks),
                         context_z,
-                        shift_ds[1:],
+                        refined,
                         int(max_shift_ds[0]),
                         sw,
                     )
@@ -2835,7 +2856,7 @@ class TileFusion:
                             g2,
                             tuple(support_masks),
                             context_z,
-                            context_seed[1:],
+                            context_seed,
                             int(max_shift_ds[0]),
                             sw,
                         )
@@ -4067,7 +4088,7 @@ class TileFusion:
                 else "all-thick-overlaps-nearest-thin-z-overlaps-v2"
             ),
             "acceptance": "reject-constant-threshold-only-no-forced-bridges-v3",
-            "overlap_roi": "depth-context-lateral-fallback-axial-contrast-refinement-v4",
+            "overlap_roi": "depth-context-lateral-fallback-axial-contrast-refinement-v5",
             "downsample": ("upstream-block-reduce-with-adaptive-zyx-ssim-support-v2"),
             "phase_registration": (
                 "upstream-phase-edge-without-full-masked-correlation-v15"
