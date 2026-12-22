@@ -110,8 +110,9 @@ uv sync --group dev
 uv pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
 ```
 
-Update producer and writer pins together. Hosted CI and manual Science validation
-run `tests/processing/test_camera_correction.py`. The manual workflow provides `cpu-science`,
+Update producer and writer pins together. Hosted CI runs the CPU selection in
+`tests/ci.txt` on Ubuntu and Windows. Manual Science validation runs
+`tests/processing/test_camera_correction.py`. The manual workflow provides `cpu-science`,
 `gpu-science`, `full-cpu`, and `full-gpu` profiles.
 Supply the JSON label or labels of an existing runner with qualified RAM and
 scratch capacity; standard hosted capacity has not been validated for science

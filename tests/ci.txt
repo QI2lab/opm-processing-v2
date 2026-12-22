@@ -1,0 +1,13 @@
+tests/simulator/test_lab_scene.py::test_distributed_points_preserve_positions_and_mass
+tests/simulator/test_optics.py::test_lateral_illumination
+tests/simulator/test_optics.py::test_illumination_application[edge-taper-dip]
+tests/simulator/test_optics.py::test_moving_light_sheet
+tests/simulator/test_optics.py::test_centered_point_image[1.2-uniform-637]
+tests/simulator/test_camera_simulation.py
+tests/processing/test_camera_correction.py
+tests/processing/test_illumination_correction.py::test_illumination_correction
+tests/processing/test_illumination_correction.py::test_shared_illumination_correction
+tests/processing/test_illumination_correction.py::test_mirror_illumination_correction
+tests/processing/test_metadata.py::test_acquisition_metadata[stage-consecutive-row1-once-at-start-system-flat-previous-AO-result]
+tests/processing/test_metadata.py::test_acquisition_metadata[projection-t2-p2-488nm-0.5ms-637nm-0.5ms]
+tests/processing/test_process_integration.py::test_process[points-edge-taper-dip-488-10.0-deskew-0.4-mirror]

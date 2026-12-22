@@ -49,15 +49,14 @@ jobs:
           python -m pip install --group dev ".[simulation]"
           python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
 
-      - name: 🧪 Run Tests
+      - name: Run simulator and processing tests
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
           QT_QPA_PLATFORM: offscreen
           MPLBACKEND: Agg
           CUDA_VISIBLE_DEVICES: "-1"
         run: >-
-          python -m pytest
-          tests/processing/test_camera_correction.py
+          python -m pytest -m cpu "@tests/ci.txt"
           --strict-markers -p pytest_cov --color=yes --cov --cov-report=xml --cov-report=term-missing --junitxml=cpu-core.xml
 
       - name: Preserve test reports

@@ -121,12 +121,16 @@ dev = [
     "ipython",
     "numba",
     "pdbpp",  # https://github.com/pdbpp/pdbpp
+    "psutil",
     "pytest",
     "pytest-cov",
     "prek==0.5.5",
     "rich",  # https://github.com/Textualize/rich
     "ruff==0.16.6",
     "pyfakefs==6.2.0",
+    "ryomen",
+    "tifffile",
+    "tqdm",
 ]
 
 [project.urls]

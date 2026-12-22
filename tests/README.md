@@ -1,4 +1,4 @@
-# Camera correction
+# Simulator and processing tests
 
 | Geometry | Fluorescent target |
 | --- | --- |
@@ -27,8 +27,9 @@
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |
 | Camera correction | 200 × 200 uniform exposures at 1, 24 and 240 expected photons per pixel |
 
-## Run tests
+## Run the hosted CI selection
 
 ```powershell
-uv run --no-sync python -m pytest tests/processing/test_camera_correction.py -q
+$env:CUDA_VISIBLE_DEVICES = "-1"
+uv run --no-sync python -m pytest -m cpu "@tests/ci.txt" -q
 ```

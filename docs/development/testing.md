@@ -1,19 +1,19 @@
-# Camera correction tests
+# Simulator and processing tests
 
-| Test file | Coverage |
+| Hosted CPU checks | Coverage |
 | --- | --- |
-| `tests/processing/test_camera_correction.py` | Corrected mean and variance at 24 and 240 photons, clipping at 1 photon |
+| Simulator units | Point geometry, illumination, moving sheet, oblique point response, photon binning and camera statistics |
+| Processing units | Stage and projection metadata, camera correction, clipping, column gain and illumination correction |
+| Integration | One 488 nm mirror scan of 32 points at 0.4 µm and 10 ms with edge taper and a central dip. Run `process()` on the saved OME-Zarr and compare deskewed peaks with the Cartesian reference. |
 
 [Specimens and acquisition settings](https://github.com/qi2lab/opm-processing-v2/blob/main/tests/README.md)
 
 ```powershell
-uv run --no-sync python -m pytest tests/processing/test_camera_correction.py -q
+$env:CUDA_VISIBLE_DEVICES = "-1"
+uv run --no-sync python -m pytest -m cpu "@tests/ci.txt" -q
 ```
 
-The simulation runs in memory using CuPy when CUDA is available and NumPy
-otherwise. Set `CUDA_VISIBLE_DEVICES=-1` to select the CPU.
-
-Hosted CI runs camera correction on CPU. The manual Science validation
-workflow runs the same tests on a qualified CPU or GPU runner.
+Hosted CI runs `tests/ci.txt` on Ubuntu and Windows. The manual Science
+validation workflow runs camera correction on a qualified CPU or GPU runner.
 
 [Test conventions](https://github.com/qi2lab/opm-processing-v2/blob/main/tests/CONTRIBUTING.md)
