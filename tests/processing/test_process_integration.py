@@ -94,11 +94,11 @@ PROJECTION_STAR_FIRST_CROSSING = {
 }
 
 
-def acquisition_settings(exposures_ms):
+def acquisition_settings(exposures_ms, targets=GEOMETRIES):
     """Parameterize each scene, profile and wavelength at the selected exposures."""
     return pytest.mark.parametrize(
         "target, profile, wavelength_nm, exposure_ms",
-        list(product(GEOMETRIES, PROFILES, CHANNELS_NM, exposures_ms)),
+        list(product(targets, PROFILES, CHANNELS_NM, exposures_ms)),
         scope="package",
     )
 
@@ -380,16 +380,30 @@ def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
     return center_y, images
 
 
+def reconstruction_settings(*, gpu_deskew=False):
+    """Use native deskew at 0.4 µm and GPU reconstruction at every scan step."""
+    marks = pytest.mark.gpu if gpu_deskew else ()
+    return pytest.mark.parametrize(
+        "deconvolve, step",
+        [pytest.param(False, 0.4, marks=marks, id="deskew-0.4")]
+        + [
+            pytest.param(True, step, marks=pytest.mark.gpu, id=f"rlgc-{step}")
+            for step in SCAN_STEPS_UM
+        ],
+        scope="module",
+    )
+
+
+def reconstruction_grid(acquisition, state, path):
+    """Use the recorded grid for coverage since refined scans retain the endpoints."""
+    reconstruction = state.run(path).get("reconstruction", {})
+    shape = tuple(reconstruction.get("shape_syx", acquisition.shape[-3:]))
+    spacing = reconstruction.get("scan_axis_step_um", acquisition.scan_axis_step_um)
+    return shape, spacing
+
+
 @pytest.mark.parametrize("mode", get_args(ScanMode))
-@pytest.mark.parametrize(
-    "deconvolve, step",
-    [pytest.param(False, 0.4, id="deskew-0.4")]
-    + [
-        pytest.param(True, step, marks=pytest.mark.gpu, id=f"rlgc-{step}")
-        for step in SCAN_STEPS_UM
-    ],
-    scope="module",
-)
+@reconstruction_settings()
 @acquisition_settings(EXPOSURES_MS)
 def test_process(
     target,
@@ -419,10 +433,7 @@ def test_process(
     assert acquisition.scan_axis_step_um == step
     center_y, references = cartesian_reference
     assert acquisition.tile_count == len(output.arrays) == len(references) == positions
-    # Refined scans retain the acquired endpoints. Use the actual grid for coverage.
-    reconstruction = state.run(path).get("reconstruction", {})
-    shape = tuple(reconstruction.get("shape_syx", acquisition.shape[-3:]))
-    spacing = reconstruction.get("scan_axis_step_um", step)
+    shape, spacing = reconstruction_grid(acquisition, state, path)
     assert spacing == pytest.approx(0.4 if deconvolve else step)
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
     cz, cy, cx = camera_grid_center(shape, pitch, spacing, angle)
@@ -487,17 +498,21 @@ def test_process(
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize(
-    "target, profile, wavelength_nm, exposure_ms",
-    [("spheres", "uniform", 488, 10.0)],
-    scope="package",
-)
+@pytest.mark.parametrize("mode", get_args(ScanMode))
+@reconstruction_settings(gpu_deskew=True)
+@acquisition_settings(EXPOSURES_MS, targets=("spheres",))
 def test_fuse_spheres(
-    processed_scan, cartesian_camera, lab_scene_factory, target, exposure_ms
+    processed_scan,
+    cartesian_reference,
+    lab_scene_factory,
+    target,
+    exposure_ms,
+    deconvolve,
+    mode,
+    step,
 ):
     """Compare the saved mosaic at all 16 physical positions and verify its Z maximum."""
-    acquisition, path, _ = processed_scan(0.4, "mirror", False)
+    acquisition, path, _ = processed_scan(step, mode, deconvolve)
     register_and_fuse(path, normalize_depth_intensity=False)
 
     stem = acquisition_stem(acquisition.path)
@@ -508,17 +523,18 @@ def test_fuse_spheres(
         xp.asarray(projection[0, 0, 0].read().result()), volume.max(axis=0)
     )
 
-    _, center_y, references = cartesian_camera
+    center_y, references = cartesian_reference
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
-    shape, step = acquisition.shape[-3:], acquisition.scan_axis_step_um
-    _, cy, _ = camera_grid_center(shape, pitch, step, angle)
+    state = ProcessingState.read(processing_state_path(path.parent, stem))
+    shape, spacing = reconstruction_grid(acquisition, state, path)
+    _, cy, _ = camera_grid_center(shape, pitch, spacing, angle)
     depth, height, width = references[0].shape
     y0 = round((cy + center_y) / pitch - (height - 1) / 2)
     coverage = deskew_coverage(
         shape,
         references[0].shape,
         angle,
-        step,
+        spacing,
         pitch,
         downsample_factor=2,
         origin_zy=(0, y0),
