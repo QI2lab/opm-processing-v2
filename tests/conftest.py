@@ -41,7 +41,8 @@ def pytest_collection_modifyitems(items):
             raise pytest.UsageError(
                 f"{item.nodeid}: hardware marker contradicts its directory"
             )
-        item.add_marker(getattr(pytest.mark, execution))
+        if item.get_closest_marker(execution) is None:
+            item.add_marker(getattr(pytest.mark, execution))
         if execution == "cpu" and "cupy_gpu" in item.fixturenames:
             raise pytest.UsageError(f"{item.nodeid}: CUDA fixtures belong in tests/gpu")
         if any(
