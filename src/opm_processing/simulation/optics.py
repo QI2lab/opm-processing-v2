@@ -135,8 +135,14 @@ def _pupil_grid(
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     axes, width = _psf_grid(p, emission_nm)
-    scan, rows, x = _oblique_axes(axes, p)
-    width = max(width, len(scan))
+    # Quadruple each sampled span while keeping the original pitch and center.
+    radii = (4 * (len(axis) // 2) for axis in _oblique_axes(axes, p))
+    scan, rows, x = (xp.arange(-n, n + 1) * pitch for n in radii)
+    # The tilted row shifts the sampled Y coordinate by r cos(theta). Keep
+    # the entire scan inside pyOTF's periodic field even at the outer rows.
+    theta = xp.deg2rad(p["angle_deg"])
+    shift = int(xp.ceil(rows[-1] * xp.abs(xp.cos(theta)) / pitch))
+    width = max(width, len(x), len(scan) + 2 * shift)
     model = HanserPSF(
         wl=emission_nm / 1000,
         na=p["numerical_aperture"],
@@ -149,7 +155,6 @@ def _pupil_grid(
     )
     # Use pyOTF's own unshifted pupil and spatial frequencies in cycles/µm.
     model._gen_kr()
-    theta = xp.deg2rad(p["angle_deg"])
     fy = xp.asarray(model._k)[:, None]
     f_row = fy * xp.cos(theta) + xp.asarray(model._kz) * xp.sin(theta)
     return (scan, rows, x), model, f_row
