@@ -8,6 +8,7 @@ argument-forwarding tests. Cover core numerical processing, scientific accuracy,
 the acquisition/storage lifecycle, numerical projections, video encoding and ROI
 AO geometry. Check actual pixels, physical scales and output fidelity.
 Coordinate-repair utilities, legacy adapters and PTV are outside this suite.
+Depth histogram matching during fusion is temporarily exempt from testing.
 
 Use shared fixtures in `tests/fixtures` for data, acquisition settings, storage
 and cleanup. Reuse those fixtures and parameterize settings rather
