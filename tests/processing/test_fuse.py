@@ -224,6 +224,35 @@ def test_feather_blending(overlap, levels):
         assert result[len(result) // 2] == 768
 
 
+@pytest.mark.unit
+@pytest.mark.gpu
+def test_equal_content_preserves_feathering(lab_scene_factory):
+    """The same meridians at two brightness levels should retain the Z feather weights."""
+    from opm_processing.imageprocessing.content_fusion import content_aware_fusion
+
+    sphere = lab_scene_factory("sphere").density
+    mid = sphere.shape[0] // 2
+    slab = sphere[None, mid - 6 : mid + 7]
+    samples = to_host(xp.stack((512 * slab, 1024 * slab)))
+    z = tilefusion.TileFusion._make_1d_profile(64, 20)
+    profiles = (z[-13:], z[:13])
+    ramps = xp.asarray(profiles)[:, None, :, None, None]
+    weights = xp.broadcast_to(ramps, samples.shape)
+    fused, weight = content_aware_fusion(samples, to_host(weights))
+
+    expected = to_host(xp.zeros_like(slab))
+    expected_weight = to_host(xp.zeros_like(slab))
+    present = to_host(xp.ones(1, dtype=bool))
+    coverage = to_host(xp.ones(slab.shape[1:3], dtype=xp.float32))
+    y, x = (to_host(xp.ones(n, dtype=xp.float32)) for n in slab.shape[-2:])
+    for source, wz in zip(samples, profiles, strict=True):
+        tilefusion._accumulate_tile_block(
+            expected, expected_weight, source, present, coverage, wz, y, x, 0, 0, 0
+        )
+    xp.testing.assert_array_equal(xp.asarray(weight), xp.asarray(expected_weight))
+    xp.testing.assert_array_equal(xp.asarray(fused), xp.asarray(expected))
+
+
 @pytest.fixture(scope="module")
 def tile_coverage(simulation_parameters):
     """Return ZY coverage for the 0.4 µm sphere scan with paired Z planes."""
