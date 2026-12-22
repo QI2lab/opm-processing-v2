@@ -59,7 +59,7 @@ def read_ao_grid(source: Path, timepoint: int, ao_root: Path | None = None) -> d
         raise ValueError("The Grid-AO overlay requires a saved AO plan")
     depth = min(key[1] for key in available)
     saved_time, _ = max(key for key in available if key[1] == depth)
-    layer = layers[saved_time, depth][0]
+    layer, _, _, has_geometry = layers[saved_time, depth]
     ao, _ = read_ao_stage_plan(layer / "ao_stage_positions.json", depth)
     experiment, _ = read_ao_stage_plan(layer / "exp_stage_positions.json", depth)
     if acquisition.mode != "stage" or any(acquisition.stage_axis_flips_xyz):
@@ -93,10 +93,19 @@ def read_ao_grid(source: Path, timepoint: int, ao_root: Path | None = None) -> d
         int(config["acq_config"]["AO"][name])
         for name in ("num_scan_positions", "num_tile_positions")
     ]
-    targets = np.asarray([[-(point["x"] - scan_offset), point["y"]] for point in ao])
-    ranks = [np.unique(targets[:, axis]) for axis in (0, 1)]
-    if list(map(len, ranks)) != shape or len(ao) != np.prod(shape):
-        raise ValueError("AO targets do not match the recorded Cartesian grid")
+    if len(ao) != np.prod(shape):
+        raise ValueError("AO target count does not match the recorded grid")
+    if has_geometry:
+        # opm-v2 stores stage Y bands with scan X varying fastest, even
+        # when a polygon gives each band different sample coordinates.
+        columns, scans = np.divmod(np.arange(len(ao)), shape[0])
+        rows = shape[0] - 1 - scans
+    else:
+        # Older plans identify cells by their Cartesian stage coordinates.
+        scan, rows = np.unique([scan_offset - p["x"] for p in ao], return_inverse=True)
+        tile, columns = np.unique([p["y"] for p in ao], return_inverse=True)
+        if [len(scan), len(tile)] != shape:
+            raise ValueError("AO targets do not match the recorded Cartesian grid")
     stars = []
     for index, point in enumerate(ao):
         recorded = AOOptimizationResult(
@@ -105,8 +114,8 @@ def read_ao_grid(source: Path, timepoint: int, ao_root: Path | None = None) -> d
         stars.append(
             {
                 "index": index,
-                "row_index": int(np.searchsorted(ranks[0], targets[index, 0])),
-                "column_index": int(np.searchsorted(ranks[1], targets[index, 1])),
+                "row_index": int(rows[index]),
+                "column_index": int(columns[index]),
                 "planned_stage_xyz_um": _um([point[axis] for axis in "xyz"]),
                 "stage_readback_xyz_um": _um([recorded[axis] for axis in "xyz"]),
             }
@@ -176,7 +185,7 @@ def _acquisition_polygon(
         delta = np.asarray(tile["origin_zyx_um"], dtype=float) - nominal_origins[index]
         bounds = np.asarray(tile["bounds_yx_um"], dtype=float) - delta[[1, 1, 2, 2]]
         tiles.append((index, delta[1:], bounds[[0, 2]], bounds[[1, 3]]))
-    mapped = []
+    mapped, world_yx = [], []
     for edge, (start, stop) in enumerate(
         zip(vertices, np.roll(vertices, -1, axis=0), strict=True)
     ):
@@ -195,6 +204,8 @@ def _acquisition_polygon(
                 candidates.append((distance_box, distance_center, index, delta))
             candidates.sort(key=lambda item: item[:3])
             distance_box, _, index, delta = candidates[0]
+            registered = nominal + delta
+            world_yx.append(registered)
             mapped.append(
                 {
                     "source_edge_index": edge,
@@ -204,7 +215,7 @@ def _acquisition_polygon(
                     "chosen_position_index": index,
                     "distance_outside_nominal_tile_um": _um(distance_box),
                     "registration_translation_yx_um": _um(delta),
-                    "world_yx_um": _um(nominal + delta),
+                    "world_yx_um": _um(registered),
                 }
             )
     return {
@@ -219,7 +230,7 @@ def _acquisition_polygon(
         "distinct_stage_vertices_xy_um": _um(vertices),
         "convex_hull_requested": bool(region["polygon"].get("convex_hull", False)),
         "edge_maximum_spacing_um": 100.0,
-        "world_yx_um": [point["world_yx_um"] for point in mapped],
+        "world_yx_um": world_yx,
         "mapped_edge_samples": mapped,
         "maximum_nearest_tile_extrapolation_um": max(
             point["distance_outside_nominal_tile_um"] for point in mapped
@@ -300,6 +311,8 @@ def equal_area_polygon_grid(grid_data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("This polygon layout requires nine saved AO positions")
     if not np.isfinite(source_yx).all():
         raise ValueError("Acquisition vertices must be finite")
+    # Partition the full-precision boundary. Round only the serialized coordinates.
+    footprint["world_yx_um"] = _um(source_yx)
     # source YX -> clockwise display Cartesian XY = (-sourceY, sourceX).
     display_xy = np.column_stack((-source_yx[:, 0], source_yx[:, 1]))
     polygon = Polygon(display_xy)

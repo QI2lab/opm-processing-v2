@@ -20,6 +20,7 @@ from opm_v2.utils.position_tools import (
 )
 from opm_v2.utils.script_io import save_json
 from pyfakefs.fake_filesystem_unittest import Patcher
+from shapely.geometry import Polygon, mapping
 
 from opm_processing.dataio.acquisition import inspect_acquisition
 from opm_processing.dataio.ao_grid import read_ao_grid
@@ -35,7 +36,10 @@ from opm_processing.dataio.processing_state import (
     processing_state_path,
 )
 from opm_processing.dataio.roi import roi_from_world_rectangle
-from opm_processing.imageprocessing.coordinates import STAGE_COORDINATE_VERSION
+from opm_processing.imageprocessing.coordinates import (
+    STAGE_COORDINATE_VERSION,
+    stage_positions_to_image_coordinates,
+)
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.lab_scene import _sphere_layout
 from opm_processing.simulation.saving import _camera_events, save_acquisition
@@ -84,7 +88,7 @@ def sphere_scan(simulation_parameters, camera_calibration):
 
 
 @pytest.fixture(scope="module")
-def ao_plans(sphere_scan, simulation_parameters):
+def ao_plans(sphere_scan, simulation_parameters, request):
     """Plan nine measurements at each of the four physical depths."""
     layout, events, _, scan_extent, width = sphere_scan
     start = events[0].metadata["Stage"]["x_pos"]
@@ -108,13 +112,21 @@ def ao_plans(sphere_scan, simulation_parameters):
             camera_scan_extent_um=scan_extent,
             tile_width_um=width,
         )
+        x0, x1 = tiles[0, :2]
+        y0, y1 = tiles[0, 2], tiles[-1, 3]
+        vertices = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        if getattr(request, "param", "rectangle") == "concave":
+            # opm-v2's L-shaped region scaled to the sphere mosaic.
+            x_cut, y_cut = x0 + (x1 - x0) / 5, y0 + (y1 - y0) / 5
+            vertices[2:3] = [(x1, y_cut), (x_cut, y_cut), (x_cut, y1)]
         plans.append(
             plan_ao_grid(
                 positions,
                 position_indices=range(layer * len(x), (layer + 1) * len(x)),
                 num_scan_positions=3,
                 num_tile_positions=3,
-                grid_bounds_um={"x": tiles[0, :2], "y": [tiles[0, 2], tiles[-1, 3]]},
+                grid_bounds_um={"x": [x0, x1], "y": [y0, y1]},
+                spatial_geometry={"roi_geometry_um": mapping(Polygon(vertices))},
                 tile_bounds_um=tiles,
                 angle_deg=simulation_parameters["microscope"]["angle_deg"],
                 camera_zstage_orientation="positive",
@@ -134,7 +146,7 @@ def ao_states():
 
 
 @pytest.fixture(scope="module")
-def memory_folder():
+def memory_folder(ao_plans):
     """Keep Python metadata and the native arrays in one in-memory filesystem."""
     context, open_store = ts.Context(), ts.open
 
@@ -163,11 +175,10 @@ def memory_folder():
 
 @pytest.fixture(scope="module")
 def stage_acquisition(sphere_scan, ao_plans, simulation_parameters, memory_folder):
-    """Save the rectangular stage plan and camera metadata with the real writer."""
+    """Save the planned acquisition polygon and camera metadata with the real writer."""
     _, events, frame, _, _ = sphere_scan
-    x0, x1 = ao_plans[0]["grid_bounds_um"]["x"]
-    y0, y1 = ao_plans[0]["grid_bounds_um"]["y"]
-    polygon = {"vertices": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+    region = ao_plans[0]["spatial_geometry"]["roi_geometry_um"]
+    polygon = {"vertices": region["coordinates"][0][:-1]}
     sizes = {"t": 1, "p": 16, "z": 105, "c": 1}
     save_acquisition(
         memory_folder,
@@ -212,6 +223,7 @@ def recorded_grid(ao_plans, ao_states, stage_acquisition):
                 "correction_scope": "entire_tile",
                 "position_indices": plan["position_indices"],
                 "tile_ao_indices": plan["tile_ao_indices"],
+                "cell_regions_um": plan["cell_regions_um"],
             },
             layer / "ao_grid_geometry.json",
         )
@@ -273,7 +285,7 @@ def test_recorded_ao_corrections(acquisition, ao_plans, ao_states, depth):
 
 
 @pytest.fixture(scope="module")
-def registered_preview(recorded_grid, ao_plans, sphere_scan):
+def registered_preview(recorded_grid, sphere_scan):
     """Record the sphere mosaic at its known unshifted tile origins."""
     folder = recorded_grid.path.parent
     processed = folder / "spheres_deskewed.ome.zarr"
@@ -287,7 +299,7 @@ def registered_preview(recorded_grid, ao_plans, sphere_scan):
             "placement_stage_positions_zxy_um": recorded_grid.stage_positions_zxy,
         }
     }
-    create_position_collection(
+    collection = create_position_collection(
         processed,
         (1, 16, 1, 64, 588, 1900),
         spacing,
@@ -295,19 +307,16 @@ def registered_preview(recorded_grid, ao_plans, sphere_scan):
         stage_positions=recorded_grid.stage_positions_zxy,
         spatial_offset_um=(0, -scan_extent / 2, -width / 2),
     )
+    origins = xp.asarray(
+        stage_positions_to_image_coordinates(recorded_grid.stage_positions_zxy)
+    ) + xp.asarray(collection.spatial_origins_zyx_um)
     tiles = [
         {
             "time_index": 0,
             "position_index": index,
-            "origin_zyx_um": [-point["z"], -bounds[1], bounds[2]],
+            "origin_zyx_um": origin,
         }
-        for plan in ao_plans
-        for index, point, bounds in zip(
-            plan["position_indices"],
-            plan["stage_positions"],
-            plan["tile_bounds_um"],
-            strict=True,
-        )
+        for index, origin in enumerate(origins.tolist())
     ]
     state = ProcessingState.create(
         processing_state_path(folder, "spheres"), recorded_grid.path
@@ -336,6 +345,9 @@ def preview(request):
     return request.getfixturevalue("registered_preview")
 
 
+@pytest.mark.parametrize(
+    "ao_plans", ["rectangle", "concave"], indirect=True, scope="module"
+)
 def test_registered_ao_grid(preview, ao_plans):
     """Compare intended centers with opm-v2, keeping stage readback independent."""
     grid = read_ao_grid(preview, timepoint=0)
