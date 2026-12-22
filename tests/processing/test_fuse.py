@@ -224,7 +224,7 @@ def test_feather_blending(overlap, levels):
         assert result[len(result) // 2] == 768
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 @pytest.mark.gpu
 def test_equal_content_preserves_feathering(lab_scene_factory):
     """The same meridians at two brightness levels should retain the Z feather weights."""

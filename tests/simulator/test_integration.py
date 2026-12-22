@@ -10,6 +10,7 @@ from tests.fixtures.optics import (
     EXPOSURES_MS,
     PROFILES,
     PROJECTION_EXPOSURES_MS,
+    SCAN_STEPS_UM,
 )
 from useq import MDAEvent
 from yaozarrs import open_group
@@ -66,6 +67,31 @@ def test_capture_order_and_seed(
     for plane, frame in zip(optical_volume, repeat, strict=True):
         expected = capture(plane, camera_calibration, exposure_ms=exposure_ms, rng=rng)
         xp.testing.assert_array_equal(frame, expected)
+
+
+@pytest.mark.parametrize(
+    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+)
+@pytest.mark.parametrize(
+    "optical_settings",
+    [pytest.param((step, "uniform", 488), id=f"{step}um") for step in SCAN_STEPS_UM],
+    indirect=True,
+)
+@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
+def test_projection_correlation(
+    optical_volume,
+    simulation_parameters,
+    camera_calibration,
+    cartesian_point_projections,
+    exposure_ms,
+):
+    """Compare the full camera image to the independent Cartesian Z sum."""
+    angle = simulation_parameters["microscope"]["angle_deg"]
+    summed = sum_projection(optical_volume, angle)
+    observed = capture_scan((summed,), camera_calibration, exposure_ms=exposure_ms)[0]
+    reference = cartesian_point_projections[exposure_ms]
+    pearson = xp.corrcoef(observed.ravel(), reference.ravel())
+    assert xp.round(pearson[0, 1], 2) > 0.80
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))

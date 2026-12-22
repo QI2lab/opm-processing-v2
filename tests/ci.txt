@@ -5,6 +5,7 @@ tests/simulator/test_optics.py::test_moving_light_sheet
 tests/simulator/test_optics.py::test_centered_point_image[1.2-uniform-637]
 tests/simulator/test_camera_simulation.py
 tests/processing/test_camera_correction.py
+tests/processing/test_flatfield.py::test_residual_detector_gain
 tests/processing/test_illumination_correction.py::test_illumination_correction
 tests/processing/test_illumination_correction.py::test_shared_illumination_correction
 tests/processing/test_illumination_correction.py::test_mirror_illumination_correction

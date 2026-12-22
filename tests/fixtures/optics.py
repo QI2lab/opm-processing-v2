@@ -162,6 +162,25 @@ def camera_calibration(simulation_parameters):
     return Camera.from_config(simulation_parameters)
 
 
+@pytest.fixture(scope="module")
+def illumination_fields(simulation_parameters, camera_calibration):
+    """Sample each simulator profile at the detector pixel centers."""
+    from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.optics import illumination_profile
+
+    shape = camera_calibration.shape_yx
+    width = shape[1]
+    pitch = simulation_parameters["microscope"]["pixel_size_um"]
+    x_um = (xp.arange(width) - (width - 1) / 2) * pitch
+    return {
+        profile: xp.broadcast_to(
+            illumination_profile(x_um, width * pitch, profile, simulation_parameters),
+            shape,
+        )
+        for profile in PROFILES
+    }
+
+
 @pytest.fixture(scope="package")
 def cartesian_z_um(simulation_parameters, camera_calibration):
     """Sample the Cartesian reference at the centers of paired Z planes."""

@@ -3,15 +3,9 @@
 from dataclasses import replace
 
 import pytest
-from tests.fixtures.optics import (
-    CHANNELS_NM,
-    PROFILES,
-    PROJECTION_EXPOSURES_MS,
-    SCAN_STEPS_UM,
-)
+from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
 
 from opm_processing.simulation.backend import ndimage, xp
-from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
     _source_blocks,
@@ -30,7 +24,7 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("profile", PROFILES)
-def test_lateral_illumination(simulation_parameters, profile):
+def test_lateral_illumination(simulation_parameters, illumination_fields, profile):
     """Check the field center, half-depth of the dip, quarter width and edge."""
     config = simulation_parameters
     width = config["camera_shape_yx"][1] * config["microscope"]["pixel_size_um"]
@@ -50,6 +44,14 @@ def test_lateral_illumination(simulation_parameters, profile):
         taper = illumination_profile(x, width, "edge-taper", config)
         depth = optics["dip_depth"]
         xp.testing.assert_allclose(power[:2] / taper[:2], [1 - depth, 1 - depth / 2])
+
+    field = illumination_fields[profile]
+    if profile == "uniform":
+        xp.testing.assert_array_equal(field, 1)
+    else:
+        assert xp.all(field[:, [0, -1]] < field.max())
+    if profile == "edge-taper-dip":
+        assert xp.all(field[:, field.shape[1] // 2] < field.max())
 
 
 @pytest.mark.parametrize("profile", PROFILES)
@@ -230,33 +232,6 @@ def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings
 )
 class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
-
-    @pytest.mark.parametrize(
-        "optical_settings",
-        [
-            pytest.param((step, "uniform", 488), id=f"{step}um")
-            for step in SCAN_STEPS_UM
-        ],
-        indirect=True,
-    )
-    @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
-    def test_projection_correlation(
-        self,
-        optical_volume,
-        simulation_parameters,
-        camera_calibration,
-        cartesian_point_projections,
-        exposure_ms,
-    ):
-        """Compare the full camera image to the independent Cartesian Z sum."""
-        angle = simulation_parameters["microscope"]["angle_deg"]
-        summed = sum_projection(optical_volume, angle)
-        observed = capture_scan((summed,), camera_calibration, exposure_ms=exposure_ms)[
-            0
-        ]
-        reference = cartesian_point_projections[exposure_ms]
-        pearson = xp.corrcoef(observed.ravel(), reference.ravel())
-        assert xp.round(pearson[0, 1], 2) > 0.80
 
     def test_sum_projection(self, optical_volume, simulation_parameters):
         """Shearing along Y must preserve each X column's total photon rate."""
