@@ -1,8 +1,10 @@
 """Grid-AO extraction from the stage plans of the 4 × 4 sphere mosaic."""
 
+from itertools import product, repeat
 from pathlib import Path
 from types import SimpleNamespace
 
+import opm_v2.handlers.opm_data_handler  # noqa: F401 - import before pyfakefs
 import pytest
 import tensorstore as ts
 import zarr
@@ -10,21 +12,32 @@ from fsspec.implementations.local import LocalFileSystem
 from opm_v2.utils.position_tools import (
     oblique_camera_extents_um,
     plan_ao_grid,
+    rounded_geometry_metadata,
     tile_footprints_um,
 )
 from opm_v2.utils.script_io import save_json
 from pyfakefs.fake_filesystem_unittest import Patcher
 
+from opm_processing.dataio.acquisition import inspect_acquisition
+from opm_processing.dataio.ao_grid import read_ao_grid
 from opm_processing.dataio.ao_results import AOOptimizationResult, read_ao_layers
+from opm_processing.dataio.ngff import tczyx_image_metadata
+from opm_processing.dataio.position_collection import create_position_collection
+from opm_processing.dataio.processing_state import (
+    ProcessingState,
+    processing_state_path,
+)
+from opm_processing.imageprocessing.coordinates import STAGE_COORDINATE_VERSION
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.lab_scene import _sphere_layout
+from opm_processing.simulation.saving import _camera_events, save_acquisition
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(scope="module")
-def ao_plans(simulation_parameters):
-    """Plan nine measurements per depth on the 105-plane, 0.4 µm stage scan."""
+def sphere_scan(simulation_parameters, camera_calibration):
+    """Use the mosaic positions and 105-plane stage trajectory without rendering pixels."""
     settings = simulation_parameters["microscope"]
     pitch, angle = settings["pixel_size_um"], settings["angle_deg"]
     rows, columns = simulation_parameters["camera_shape_yx"]
@@ -35,9 +48,30 @@ def ao_plans(simulation_parameters):
         (depth, width),
         simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"],
     )
-    start = 52 * settings["scan_step_um"]  # 105 planes centered on zero
+    step = settings["scan_step_um"]
+    scans = (xp.arange(-52, 53) * step).tolist()
+    layout = SimpleNamespace(
+        roi_z_um=z.tolist(),
+        roi_x_um=x.tolist(),
+        positions=tuple(product(range(len(z)), range(len(x)))),
+    )
+    events = _camera_events(
+        layout, scans, "stage", 488, step, 10.0, camera_calibration, angle
+    )
+    frame = to_host(
+        xp.full((rows, columns), camera_calibration.offset_adu, dtype=xp.uint16)
+    )
+    return layout, events, frame, scan_extent, width
+
+
+@pytest.fixture(scope="module")
+def ao_plans(sphere_scan, simulation_parameters):
+    """Plan nine measurements at each of the four physical depths."""
+    layout, events, _, scan_extent, width = sphere_scan
+    start = events[0].metadata["Stage"]["x_pos"]
+    x = layout.roi_x_um
     plans = []
-    for layer, height in enumerate(z.tolist()):
+    for layer, height in enumerate(layout.roi_z_um):
         positions = [
             {
                 "x": start,
@@ -47,7 +81,7 @@ def ao_plans(simulation_parameters):
                 "scan_reference_z_um": -height,
                 "depth_index": layer,
             }
-            for y in x.tolist()
+            for y in x
         ]
         tiles = tile_footprints_um(
             positions,
@@ -63,7 +97,7 @@ def ao_plans(simulation_parameters):
                 num_tile_positions=3,
                 grid_bounds_um={"x": tiles[0, :2], "y": [tiles[0, 2], tiles[-1, 3]]},
                 tile_bounds_um=tiles,
-                angle_deg=angle,
+                angle_deg=simulation_parameters["microscope"]["angle_deg"],
                 camera_zstage_orientation="positive",
             )
         )
@@ -81,8 +115,8 @@ def ao_states():
 
 
 @pytest.fixture(scope="module")
-def recorded_grid(ao_plans, ao_states):
-    """Store prescribed modal states in memory under the opm-v2 layer paths."""
+def memory_folder():
+    """Keep Python metadata and the native arrays in one in-memory filesystem."""
     context, open_store = ts.Context(), ts.open
 
     def open_in_memory(spec, **kwargs):
@@ -90,67 +124,103 @@ def recorded_grid(ao_plans, ao_states):
         path = Path(spec["kvstore"]["path"])
         memory = {"driver": "memory", "path": path.as_posix()}
         future = open_store({**spec, "kvstore": memory}, context=context, **kwargs)
-        if kwargs.get("create"):
+        if kwargs.get("create") or spec.get("create"):
             fs.fs.create_file(
                 path / "zarr.json", contents=future.result().kvstore["zarr.json"]
             )
         return future
 
     with Patcher() as fs, pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CUPY_CACHE_IN_MEMORY", "1")
         patch.setattr(ts, "open", open_in_memory)
         patch.setattr(
             LocalFileSystem, "cat_file", lambda _, path, **kw: Path(path).read_bytes()
         )
-        raw = Path("spheres.ome.zarr").resolve()
-        root = raw.with_name(f"{raw.stem}_ao_grid_results")
-        positions = []
-        for depth, plan in enumerate(ao_plans):
-            layer = root / f"time_0_z_{depth}_ao_grid_results"
-            positions.extend(
-                (p["z"], p["lab_scan_um"], p["y"]) for p in plan["stage_positions"]
-            )
-            save_json(plan["stage_positions"], layer / "exp_stage_positions.json")
-            save_json(plan["ao_stage_positions"], layer / "ao_stage_positions.json")
-            save_json(
-                {
-                    "schema_version": 1,
-                    "units": "um",
-                    "correction_scope": "entire_tile",
-                    "position_indices": plan["position_indices"],
-                    "tile_ao_indices": plan["tile_ao_indices"],
+        yield Path("spheres.ome.zarr").resolve()
+
+
+@pytest.fixture(scope="module")
+def stage_acquisition(sphere_scan, ao_plans, simulation_parameters, memory_folder):
+    """Save the rectangular stage plan and camera metadata with the real writer."""
+    _, events, frame, _, _ = sphere_scan
+    x0, x1 = ao_plans[0]["grid_bounds_um"]["x"]
+    y0, y1 = ao_plans[0]["grid_bounds_um"]["y"]
+    polygon = {"vertices": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]}
+    sizes = {"t": 1, "p": 16, "z": 105, "c": 1}
+    save_acquisition(
+        memory_folder,
+        repeat(frame, len(events)),
+        events=events,
+        index_sizes=sizes,
+        acquisition_order=tuple(sizes),
+        pixel_size_um=simulation_parameters["microscope"]["pixel_size_um"],
+        acquisition_metadata={
+            "acq_config": {
+                "opm_mode": "stage",
+                "AO": {
+                    "ao_mode": "grid at start",
+                    "num_scan_positions": 3,
+                    "num_tile_positions": 3,
                 },
-                layer / "ao_grid_geometry.json",
+            },
+            "resolved_spatial_plan": {"regions": [{"polygon": polygon}]},
+        },
+    )
+    return inspect_acquisition(memory_folder)
+
+
+@pytest.fixture(scope="module")
+def recorded_grid(ao_plans, ao_states, stage_acquisition):
+    """Store prescribed modal states under the opm-v2 layer paths."""
+    raw = stage_acquisition.path
+    root = raw.with_name(f"{raw.stem}_ao_grid_results")
+    for depth, plan in enumerate(ao_plans):
+        layer = root / f"time_0_z_{depth}_ao_grid_results"
+        save_json(
+            rounded_geometry_metadata(plan["stage_positions"]),
+            layer / "exp_stage_positions.json",
+        )
+        save_json(plan["ao_stage_positions"], layer / "ao_stage_positions.json")
+        save_json(
+            {
+                "schema_version": 1,
+                "units": "um",
+                "correction_scope": "entire_tile",
+                "position_indices": plan["position_indices"],
+                "tile_ao_indices": plan["tile_ao_indices"],
+            },
+            layer / "ao_grid_geometry.json",
+        )
+        for index, target in enumerate(plan["ao_stage_positions"]):
+            path = layer / f"grid_pos_{index}" / "ao_results.zarr"
+            readback = {axis: target[axis] for axis in "xyz"}
+            # One recorded increment distinguishes readback from command.
+            readback["x"] += 0.001
+            zarr.open_group(
+                path,
+                mode="w",
+                attributes={
+                    "stage_position": readback,
+                    "num_iterations": 1,
+                    "modes_to_optimize": [7, 14, 23],
+                },
             )
-            for index, target in enumerate(plan["ao_stage_positions"]):
-                path = layer / f"grid_pos_{index}" / "ao_results.zarr"
-                readback = {axis: target[axis] for axis in "xyz"}
-                # One recorded increment distinguishes readback from command.
-                readback["x"] += 0.001
-                zarr.open_group(
-                    path,
-                    mode="w",
-                    attributes={
-                        "stage_position": readback,
-                        "num_iterations": 1,
-                        "modes_to_optimize": [7, 14, 23],
+            history = ao_states[depth, index]
+            for name, data in (
+                ("starting_coeffs", history[0]),
+                ("optimal_coeffs", history[1:]),
+            ):
+                array = ts.open(
+                    {
+                        "driver": "zarr3",
+                        "kvstore": {"driver": "file", "path": str(path / name)},
                     },
-                )
-                history = ao_states[depth, index]
-                for name, data in (
-                    ("starting_coeffs", history[0]),
-                    ("optimal_coeffs", history[1:]),
-                ):
-                    array = ts.open(
-                        {
-                            "driver": "zarr3",
-                            "kvstore": {"driver": "file", "path": str(path / name)},
-                        },
-                        shape=data.shape,
-                        dtype=ts.float64,
-                        create=True,
-                    ).result()
-                    array.write(data).result()
-        yield SimpleNamespace(path=raw, stage_positions_zxy=positions)
+                    shape=data.shape,
+                    dtype=ts.float64,
+                    create=True,
+                ).result()
+                array.write(data).result()
+    return stage_acquisition
 
 
 @pytest.mark.parametrize("depth", range(4))
@@ -169,3 +239,82 @@ def test_recorded_ao_corrections(recorded_grid, ao_plans, ao_states, depth):
         xp.testing.assert_array_equal(result.starting_coefficients, history[0])
         xp.testing.assert_array_equal(result.optimal_coefficients, history[1:])
         xp.testing.assert_array_equal(result.final_coefficients, history[-1])
+
+
+@pytest.fixture
+def registered_preview(recorded_grid, ao_plans, sphere_scan):
+    """Record the sphere mosaic at its known unshifted tile origins."""
+    folder = recorded_grid.path.parent
+    processed = folder / "spheres_deskewed.ome.zarr"
+    preview = folder / "spheres_max_z_fused.ome.zarr"
+    pitch = recorded_grid.pixel_size_um
+    spacing = (2 * pitch, pitch, pitch)
+    _, _, _, scan_extent, width = sphere_scan
+    coordinates = {
+        "opm_processing_coordinates": {
+            "version": STAGE_COORDINATE_VERSION,
+            "placement_stage_positions_zxy_um": recorded_grid.stage_positions_zxy,
+        }
+    }
+    create_position_collection(
+        processed,
+        (1, 16, 1, 64, 588, 1900),
+        spacing,
+        attributes=coordinates,
+        stage_positions=recorded_grid.stage_positions_zxy,
+        spatial_offset_um=(0, -scan_extent / 2, -width / 2),
+    )
+    tiles = [
+        {
+            "time_index": 0,
+            "position_index": index,
+            "origin_zyx_um": [-point["z"], -bounds[1], bounds[2]],
+        }
+        for plan in ao_plans
+        for index, point, bounds in zip(
+            plan["position_indices"],
+            plan["stage_positions"],
+            plan["tile_bounds_um"],
+            strict=True,
+        )
+    ]
+    state = ProcessingState.create(
+        processing_state_path(folder, "spheres"), recorded_grid.path
+    )
+    state.initialize_run(processed, configuration={}, overwrite=True)
+    state.save_registration(processed, configuration={}, pairwise_metrics={})
+    state.complete_registration(
+        processed, fused_path=folder / "spheres_fused.ome.zarr", tiles=tiles
+    )
+    state.set_registered_max_projection(processed, max_projection_path=preview)
+    image = tczyx_image_metadata([spacing], [tiles[0]["origin_zyx_um"]])
+    zarr.open_group(
+        preview,
+        mode="w",
+        attributes={
+            **coordinates,
+            "ome": image.model_dump(mode="json", exclude_none=True),
+        },
+    )
+    return preview
+
+
+def test_registered_ao_grid(registered_preview, ao_plans):
+    """Compare intended centers with opm-v2, keeping stage readback independent."""
+    grid = read_ao_grid(registered_preview, timepoint=0)
+    for index, (marker, target) in enumerate(
+        zip(grid["stars"], ao_plans[0]["ao_stage_positions"], strict=True)
+    ):
+        assert marker["index"] == index
+        assert (marker["display_row"], marker["display_column"]) == divmod(index, 3)
+        # Polygon edges and stage commands are each recorded to the nearest nm.
+        center_nm = xp.rint(1000 * xp.asarray(marker["world_yx_um"]))
+        planned_nm = xp.rint(1000 * xp.asarray([-target["lab_scan_um"], target["y"]]))
+        xp.testing.assert_allclose(center_nm, planned_nm, rtol=0, atol=1)
+        saved = marker["saved_actual_sample"]
+        assert saved["planned_stage_xyz_um"] == [target[axis] for axis in "xyz"]
+        assert saved["stage_readback_xyz_um"] == [
+            round(target["x"] + 0.001, 3),
+            target["y"],
+            target["z"],
+        ]
