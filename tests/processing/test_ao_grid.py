@@ -1,5 +1,7 @@
 """Grid-AO extraction from the stage plans of the 4 × 4 sphere mosaic."""
 
+import json
+import warnings
 from itertools import product, repeat
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ import pytest
 import tensorstore as ts
 import zarr
 from fsspec.implementations.local import LocalFileSystem
+from matplotlib import font_manager, get_data_path, pyplot
 from opm_v2.utils.position_tools import (
     oblique_camera_extents_um,
     plan_ao_grid,
@@ -36,6 +39,16 @@ from opm_processing.imageprocessing.coordinates import STAGE_COORDINATE_VERSION
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.lab_scene import _sphere_layout
 from opm_processing.simulation.saving import _camera_events, save_acquisition
+
+# prysm 0.21.1 reads its version through pkg_resources before pyfakefs starts.
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "default",
+        "pkg_resources is deprecated as an API",
+        DeprecationWarning,
+        r"prysm$",
+    )
+    from opm_processing.export_roi_ao import export_roi_ao
 
 pytestmark = pytest.mark.unit
 
@@ -136,13 +149,16 @@ def memory_folder():
             )
         return future
 
-    with Patcher() as fs, pytest.MonkeyPatch.context() as patch:
+    with pyplot.ioff(), Patcher() as fs, pytest.MonkeyPatch.context() as patch:
+        fs.fs.add_real_directory(get_data_path(), read_only=True)
         patch.setenv("CUPY_CACHE_IN_MEMORY", "1")
         patch.setattr(ts, "open", open_in_memory)
         patch.setattr(
             LocalFileSystem, "cat_file", lambda _, path, **kw: Path(path).read_bytes()
         )
         yield Path("spheres.ome.zarr").resolve()
+        # Release cached FreeType handles before the in-memory fonts disappear.
+        font_manager._get_font.cache_clear()
 
 
 @pytest.fixture(scope="module")
@@ -161,10 +177,12 @@ def stage_acquisition(sphere_scan, ao_plans, simulation_parameters, memory_folde
         acquisition_order=tuple(sizes),
         pixel_size_um=simulation_parameters["microscope"]["pixel_size_um"],
         acquisition_metadata={
+            "OPM": {"channel_ids": ["405nm", "488nm", "561nm", "637nm", "730nm"]},
             "acq_config": {
                 "opm_mode": "stage",
                 "AO": {
                     "ao_mode": "grid at start",
+                    "active_channel_id": "561nm",
                     "num_scan_positions": 3,
                     "num_tile_positions": 3,
                 },
@@ -207,6 +225,7 @@ def recorded_grid(ao_plans, ao_states, stage_acquisition):
                 mode="w",
                 attributes={
                     "stage_position": readback,
+                    "channel_states": [False, False, True, False, False],
                     "num_iterations": 1,
                     "modes_to_optimize": [7, 14, 23],
                 },
@@ -338,6 +357,16 @@ def test_registered_ao_grid(preview, ao_plans):
         ]
 
 
+@pytest.fixture
+def sphere_roi(preview, sphere_scan, simulation_parameters, first, last):
+    """Enclose the requested spheres in the registered mosaic."""
+    x = sphere_scan[0].sphere_x_um
+    radius = simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"] / 2
+    return roi_from_world_rectangle(
+        preview, [(-radius, x[first] - radius), (radius, x[last] + radius)]
+    )
+
+
 @pytest.mark.parametrize(
     "first, last, columns, candidate_count",
     [
@@ -356,26 +385,12 @@ def test_registered_ao_grid(preview, ao_plans):
     ],
 )
 def test_select_roi_ao(
-    acquisition,
-    preview,
-    ao_plans,
-    ao_states,
-    sphere_scan,
-    simulation_parameters,
-    first,
-    last,
-    columns,
-    candidate_count,
+    acquisition, sphere_roi, ao_plans, ao_states, columns, candidate_count
 ):
     """Select the dominant recorded correction at every depth, counting overlap once."""
-    x = sphere_scan[0].sphere_x_um
-    radius = simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"] / 2
-    roi = roi_from_world_rectangle(
-        preview, [(-radius, x[first] - radius), (radius, x[last] + radius)]
-    )
-    y0, y1, x0, x1 = roi.bounds_yx_um
+    y0, y1, x0, x1 = sphere_roi.bounds_yx_um
     area = (y1 - y0) * (x1 - x0)
-    records = select_roi_ao(acquisition, roi)
+    records = select_roi_ao(acquisition, sphere_roi)
     for depth, (record, plan) in enumerate(zip(records, ao_plans, strict=True)):
         index = plan["tile_ao_indices"][columns[0]]
         assert record["depth_index"] == depth
@@ -391,3 +406,22 @@ def test_select_roi_ao(
         xp.testing.assert_array_equal(
             result.final_coefficients, ao_states[depth, index, -1]
         )
+
+
+@pytest.mark.parametrize("first, last, column", [(0, 0, 0), (2, 4, 1), (6, 6, 3)])
+def test_export_roi_ao(acquisition, sphere_roi, ao_plans, ao_states, column):
+    """Export each assigned cell relative to its own starting state at depth zero."""
+    output = acquisition.path.parent / f"roi_{column}"
+    export_roi_ao(acquisition, sphere_roi, output)
+    saved = json.loads((output / "ao_corrections.json").read_text(encoding="utf-8"))
+    for depth, (record, plan) in enumerate(
+        zip(saved["corrections"], ao_plans, strict=True)
+    ):
+        index = plan["tile_ao_indices"][column]
+        start = xp.asarray(ao_states[0, index, 0])
+        final = xp.asarray(ao_states[depth, index, -1])
+        assert record["depth_index"] == depth
+        assert record["wavelength_nm"] == 561
+        xp.testing.assert_array_equal(record["final_coefficients"], final)
+        xp.testing.assert_array_equal(record["original_starting_coefficients"], start)
+        xp.testing.assert_array_equal(record["relative_coefficients"], final - start)
