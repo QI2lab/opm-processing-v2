@@ -28,7 +28,7 @@ OME StageLabels use physical XYZ. `opm_processing_coordinates` separately record
 the placement reference and coordinate version. Local image translations include
 the retained scan endpoint, deskew crop, and averaging offsets. Fused transforms
 and ROI footprints use that same version. Older stage previews must be regenerated
-before their absolute coordinates can be used for ROI selection or AO overlays.
+before their absolute coordinates can be used for ROI selection.
 
 ## Output files
 

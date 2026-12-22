@@ -150,49 +150,6 @@ Native blocks are rendered with napari and assembled in RAM, or temporary disk
 space beside the output when RAM is insufficient (four bytes per native pixel).
 JPEGli currently requires the Windows imagecodecs build.
 
-Add `--ao-grid` to draw the approved Grid-AO layout on the full overview alongside
-the ROI boxes. This option implies `--figures`. White dashed lines follow the
-registered acquisition-selection polygon and split it into nine equal-area
-cells; filled white stars mark their intended area centroids. This uses the same
-geometry functions as the SJS plotting script. The outline comes from the saved
-acquisition polygon, rather than intensity segmentation or a tile bounding box.
-The full-Z overview uses the first AO depth and the latest saved plan at or before
-the displayed timepoint. Rotation, flips, JPEG downscaling and the 2 mm scale bar
-remain calibrated. The sidecar records the polygon, cells and marker provenance.
-On resume, an existing overview can receive the grid without rerendering tissue;
-a saved PNG is used as the background when available. `--ao-root` also applies
-to this overlay. Missing polygon/AO metadata is reported instead of inventing a grid.
-
-AO figures are exported automatically, including when calling `process_roi`
-directly; `--figures` is needed only for the tissue overview. Each ROI folder
-receives, for every applicable acquisition time and AO depth:
-
-- `ao_pupil_t###_z###.png`: total correction relative to the saved startup mirror reference.
-- `ao_pupil_grid_contribution_t###_z###.png`: accumulated Grid-AO changes relative
-  to that grid position's starting state at the first saved AO time and depth.
-- `ao_pupil_comparison_t###_z###.png`: the two pupils side by side.
-- `ao_colorbar_t###_z###.png`: the shared phase colorbar for both views.
-
-The original starting reference is retained at every depth, including when its
-tiles do not intersect the ROI. Both pupils use the same linear phase limits of
-±2π. Their coefficient vectors and reference paths are recorded in `ao_corrections.json`.
-
-The selected correction covers the largest area within the requested ROI;
-overlapping tiles assigned to the same correction count only once. Recorded tile
-assignments in `ao_grid_geometry.json` take precedence and are checked against
-the raw stage coordinates. ROI exports and AO tissue overlays share the same
-assignment reader and match source coordinates after rounding micrometers to
-three decimal places. Older acquisitions without that file use their saved
-stage plans; this historical assignment is identified as inferred in
-`ao_corrections.json`. Invalid recorded assignments are rejected without falling
-back to inference. The pupil uses the full final coefficient state, including
-the inherited starting correction, with the validated WaveKit basis and SJS
-publication colors and linear phase limits of ±2π. Phase is evaluated at the
-recorded AO illumination wavelength. Use `--ao-wavelength-nm` when older metadata
-does not identify that wavelength, and `--ao-root` when AO results are elsewhere.
-Missing AO results are reported without preventing ROI processing; inconsistent
-plans or ambiguous wavelengths require correction before processing continues.
-
 On resume, existing overview images retain the original napari appearance. If
 an older selection has no overview, `--figures` reopens its fixed rectangles so
 you can choose channels and contrast without redrawing. A new output directory

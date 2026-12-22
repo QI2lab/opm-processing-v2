@@ -75,8 +75,6 @@ class AcquisitionMetadata:
     z_axis_overlap: float | None = None
     camera_name: str | None = None
     camera_roi_x_start: int | None = None
-    ao_config: dict[str, Any] | None = None
-    confocal_ao: dict[str, Any] | None = None
     iterative_experiment: dict[str, Any] | None = None
     iterative_event: dict[str, Any] | None = None
 
@@ -1071,8 +1069,6 @@ def _inspect_ome_zarr(path: Path, root: ZarrGroup) -> AcquisitionMetadata:
         camera_roi_x_start=None
         if camera.get("camera_center_x") is None
         else _integer(camera["camera_center_x"]),
-        ao_config=config.get("AO"),
-        confocal_ao=config.get("confocal_ao"),
         iterative_experiment=configuration.get("iterative_experiment"),
         iterative_event=first_metadata.get("opm_iterative"),
         deconvolution=deconvolution,
