@@ -1,5 +1,6 @@
-"""Tile selection and registration for the simulated 4 × 4 sphere mosaic."""
+"""Tile selection, registration and blending for the 4 × 4 sphere mosaic."""
 
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -183,3 +184,41 @@ def test_sphere_pair_registration(
     dz, dy, dx, score = fusion.pairwise_metrics[0, 1]
     assert (dz, dy, dx) == tuple(-v for v in error_zyx)
     assert score >= fusion.threshold
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overlap, levels",
+    [
+        pytest.param("x", (1024, 1024), id="uniform-x"),
+        pytest.param("z", (1024, 1024), id="uniform-z"),
+        pytest.param("zx", (1024,) * 4, id="uniform-four-way"),
+        pytest.param("x", (512, 1024), id="ramp-x"),
+        pytest.param("z", (512, 1024), id="ramp-z"),
+    ],
+)
+def test_feather_blending(overlap, levels):
+    """Preserve equal brightness and blend unequal levels toward each tile interior."""
+    profile = tilefusion.TileFusion._make_1d_profile
+    z, y, x = profile(64, 20), profile(588, 600), profile(1900, 400)
+    # Pair opposite tile edges along shared axes. Sample the center on other axes.
+    z_parts = (z[-13:], z[:13]) if "z" in overlap else (z[32:33],)
+    x_parts = (x[-285:], x[:285]) if "x" in overlap else (x[950:951],)
+    shape = (1, len(z_parts[0]), 1, len(x_parts[0]))
+    present = to_host(xp.ones(1, dtype=bool))
+    coverage = to_host(xp.ones(shape[1:3], dtype=xp.float32))
+    fused = to_host(xp.zeros(shape, dtype=xp.float32))
+    weight = to_host(xp.zeros(shape, dtype=xp.float32))
+    for level, (wz, wx) in zip(levels, product(z_parts, x_parts), strict=True):
+        source = to_host(xp.full(shape, level, dtype=xp.float32))
+        tilefusion._accumulate_tile_block(
+            fused, weight, source, present, coverage, wz, y[294:295], wx, 0, 0, 0
+        )
+    tilefusion._normalize_block(fused, weight, fused)
+
+    result = xp.asarray(fused).ravel()
+    if levels[0] == levels[-1]:
+        xp.testing.assert_array_equal(result, 1024)
+    else:
+        assert result[0] < 768 < result[-1]
+        assert result[len(result) // 2] == 768
