@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
-from opm_processing.simulation.backend import PPoly, ndimage, signal, xp
+from opm_processing.simulation.backend import PPoly, ndimage, signal, to_host, xp
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 
 if TYPE_CHECKING:
@@ -44,17 +44,22 @@ def _vectorial_psf(p: Mapping, emission_nm: float, nxy: int, nz: int) -> xp.ndar
     return xp.asarray(psf)
 
 
+def _psf_grid(p: Mapping, emission_nm: float) -> tuple[Axes, int]:
+    """Use the same lab axes and wide focal plane for both detection models."""
+    pitch = p["fine_spacing_um"]
+    axes = tuple(centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
+    # MicroSim uses a focal plane extending to 64 Airy radii for collected light.
+    airy_px = 0.61 * (emission_nm / 1000) / p["numerical_aperture"] / pitch
+    return axes, max(len(axes[2]), int(2 * 64 * airy_px) | 1)
+
+
 def detection_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     """Return the Cartesian PSF in inverse µm², preserving light lost outside the field."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
-    axes = tuple(centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
+    axes, width = _psf_grid(p, emission_nm)
     nxy, nz = len(axes[2]), len(axes[0])
     psf = _vectorial_psf(p, emission_nm, nxy, nz)
-
-    # MicroSim uses a focal plane extending to 64 Airy radii for collected light.
-    airy_px = 0.61 * (emission_nm / 1000) / p["numerical_aperture"] / pitch
-    width = max(nxy, int(2 * 64 * airy_px) | 1)
     reference = _vectorial_psf(p, emission_nm, width, 1)
     # The generator normalizes each volume separately. Match their on-axis values.
     center = psf[nz // 2, nxy // 2, nxy // 2]
@@ -80,15 +85,72 @@ def _sample(
     )
 
 
-def oblique_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
-    """Sample the detection PSF in scan, tilted row and X at the laboratory pitch."""
-    axes, psf = detection_psf(config, emission_nm)
-    p = config["microscope"]
+def _oblique_axes(axes: Axes, p: Mapping) -> Axes:
+    """Return the scan, tilted row and X coordinates of the PSF grid."""
     theta = xp.deg2rad(p["angle_deg"])
     z, y, x = axes
     scan = centered_axis(y[-1] + z[-1] / xp.tan(theta), p["fine_spacing_um"])
     row = centered_axis(z[-1] / xp.sin(theta), p["fine_spacing_um"])
-    return (scan, row, x), _sample(psf, axes, (scan, row, x), p)
+    return scan, row, x
+
+
+def oblique_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
+    """Sample the detection PSF in scan, tilted row and X at the laboratory pitch."""
+    axes, psf = detection_psf(config, emission_nm)
+    p = config["microscope"]
+    oblique = _oblique_axes(axes, p)
+    return oblique, _sample(psf, axes, oblique, p)
+
+
+def pupil_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
+    """Generate the ideal oblique detection PSF directly from a clear pupil.
+
+    Parameters
+    ----------
+    config : mapping
+        Simulator settings for the objective, tilt and fine grid.
+    emission_nm : float
+        Emission wavelength in nanometers.
+
+    Returns
+    -------
+    axes, psf : tuple
+        Scan, tilted row and X coordinates in µm and intensity in inverse µm².
+    """
+    from pyotf.otf import HanserPSF
+
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    axes, width = _psf_grid(p, emission_nm)
+    scan, rows, x = _oblique_axes(axes, p)
+    width = max(width, len(scan))
+    model = HanserPSF(
+        wl=emission_nm / 1000,
+        na=p["numerical_aperture"],
+        ni=dict(p["psf_parameters"])["ni"],
+        res=pitch,
+        size=width,
+        zrange=0.0,
+        vec_corr="total",
+        condition="sine",
+    )
+    # Use pyOTF's own unshifted pupil and spatial frequencies in cycles/µm.
+    model._gen_kr()
+    pupil = xp.asarray(model._gen_pupil())
+    theta = xp.deg2rad(p["angle_deg"])
+    fy = xp.asarray(model._k)[:, None]
+    f_row = fy * xp.cos(theta) + xp.asarray(model._kz) * xp.sin(theta)
+
+    # The row phase includes defocus. The two transform axes are scan Y and X.
+    crop = tuple(slice((width - n) // 2, (width + n) // 2) for n in (len(scan), len(x)))
+    psf = xp.empty((len(scan), len(rows), len(x)), dtype=xp.float64)
+    for i, row in enumerate(rows):
+        model.apply_pupil(to_host(pupil * xp.exp(2j * xp.pi * row * f_row)))
+        plane = model.PSFi[0]
+        if i == len(rows) // 2:
+            focal_integral = xp.asarray(plane).sum() * pitch**2
+        psf[:, i, :] = xp.asarray(plane[crop])
+    return (scan, rows, x), (psf / focal_integral).astype(xp.float32)
 
 
 def illumination_profile(
