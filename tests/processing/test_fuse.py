@@ -24,6 +24,10 @@ from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.lab_scene import _sphere_layout
 from opm_processing.simulation.optics import render_scan
 
+# Acquisition order advances by one along X and by four along Z.
+X_PAIRS = [(i, i + 1) for i in range(16) if i % 4 != 3]
+Z_PAIRS = [(i, i + 4) for i in range(12)]
+
 
 @pytest.mark.unit
 def test_sphere_mosaic_overlaps(simulation_parameters):
@@ -42,15 +46,37 @@ def test_sphere_mosaic_overlaps(simulation_parameters):
     overlaps = _select_registration_pairs(positions, shape, spacing)
     nearest = _select_nearest_registration_pairs(positions, shape, spacing, overlaps)
 
-    # Acquisition order advances by one along X and by four along Z.
-    lateral = [(i, i + 1) for i in range(16) if i % 4 != 3]
-    depth = [(i, i + 4) for i in range(12)]
     diagonals = []
     for i in (0, 1, 2, 4, 5, 6, 8, 9, 10):  # Upper left of each 2 × 2 block.
         diagonals.extend(((i, i + 5), (i + 1, i + 4)))
 
-    assert sorted(overlaps) == sorted(lateral + depth + diagonals)
-    assert sorted(nearest) == sorted(lateral + depth)
+    assert sorted(overlaps) == sorted(X_PAIRS + Z_PAIRS + diagonals)
+    assert sorted(nearest) == sorted(X_PAIRS + Z_PAIRS)
+
+
+@pytest.mark.unit
+def test_global_tile_shifts():
+    """Recover both placement errors while keeping all 14 correct tiles fixed."""
+    errors = xp.zeros((16, 3), dtype=xp.float64)
+    errors[1, 2] = 5  # X pixels
+    errors[4, 0] = 1  # Z plane
+    # The correction of j relative to i cancels their difference in placement error.
+    links = [
+        {
+            "i": i,
+            "j": j,
+            "t": to_host(errors[i] - errors[j]),
+            "w": 1.0,
+            "sampling": sampling,
+        }
+        for pairs, sampling in ((X_PAIRS, (3, 5, 5)), (Z_PAIRS, (1, 5, 5)))
+        for i, j in pairs
+    ]
+    shifts = tilefusion.TileFusion._solve_global(links, n_tiles=16, fixed_indices=[0])
+
+    # Scale float64 roundoff by the 24 link equations, one anchor and largest shift.
+    atol = (len(links) + 1) * xp.finfo(xp.float64).eps * float(errors.max())
+    xp.testing.assert_allclose(xp.asarray(shifts), -errors, rtol=0, atol=atol)
 
 
 @pytest.fixture(scope="module")
