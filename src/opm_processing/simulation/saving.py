@@ -26,7 +26,8 @@ def _camera_events(
     camera: Camera,
     angle: float,
 ) -> list[MDAEvent]:
-    """Record each scan plane or one stationary projection per position."""
+    """Record frames with the same nanometer stage precision as the AO plans."""
+    from opm_v2.utils.position_tools import rounded_geometry_metadata
     from useq import MDAEvent
 
     daq = {"mode": mode, "current_channel": f"{nm}nm"}
@@ -56,11 +57,13 @@ def _camera_events(
                             "read_noise_e": camera.read_noise_e,
                         },
                         "OPM": {"angle_deg": angle},
-                        "Stage": {
-                            "x_pos": -float(scan) if mode == "stage" else 0.0,
-                            "y_pos": float(scene.roi_x_um[x]),
-                            "z_pos": -float(scene.roi_z_um[z]),
-                        },
+                        "Stage": rounded_geometry_metadata(
+                            {
+                                "x_pos": -float(scan) if mode == "stage" else 0.0,
+                                "y_pos": float(scene.roi_x_um[x]),
+                                "z_pos": -float(scene.roi_z_um[z]),
+                            }
+                        ),
                     },
                 )
             )

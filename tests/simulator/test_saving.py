@@ -65,7 +65,9 @@ def test_save_simulation(
 
     records = root.attrs["ome_writers"]["frame_metadata"]
     step_key = "scan_axis_step_um" if mode == "stage" else "image_mirror_step_um"
-    for i, (record, scan) in enumerate(zip(records, scans.tolist(), strict=True)):
+    for i, (record, scan) in enumerate(
+        zip(records, scans.round(3).tolist(), strict=True)
+    ):
         assert record["event_index"] == {"t": 0, "p": 0, "z": i, "c": 0}
         assert record["storage_index"] == [0, 0, i]
         assert record["exposure_time"] == exposure_ms / 1000

@@ -107,13 +107,16 @@ def test_saved_acquisition(
     assert metadata.omero.channels[0].label == f"{nm}nm"
     assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
     records = image.attrs["ome_writers"]["frame_metadata"]
-    for i, (plane, record) in enumerate(zip(optical_volume, records, strict=True)):
+    scans = xp.asarray([plane.scan_um for plane in optical_volume]).round(3).tolist()
+    y_pos = float(lab_scene.roi_x_um[x].round(3))
+    z_pos = -float(lab_scene.roi_z_um[z].round(3))
+    for i, (scan, record) in enumerate(zip(scans, records, strict=True)):
         assert record["event_index"] == {"t": 0, "p": position, "z": i, "c": 0}
         assert record["exposure_time"] == exposure_ms / 1000
         stage = record["event_metadata"]["Stage"]
-        assert stage["x_pos"] == (-float(plane.scan_um) if mode == "stage" else 0)
-        assert stage["y_pos"] == float(lab_scene.roi_x_um[x])
-        assert stage["z_pos"] == -float(lab_scene.roi_z_um[z])
+        assert stage["x_pos"] == (-scan if mode == "stage" else 0)
+        assert stage["y_pos"] == y_pos
+        assert stage["z_pos"] == z_pos
 
     stored = image["0"].to_tensorstore().read().result()
     assert stored.shape == (1, 1, len(optical_volume), 256, 1900)
@@ -254,8 +257,8 @@ def test_saved_projection(
     assert record["event_index"] == {"t": 0, "p": position, "c": 0}
     stage = record["event_metadata"]["Stage"]
     assert stage["x_pos"] == 0
-    assert stage["y_pos"] == float(lab_scene.roi_x_um[x])
-    assert stage["z_pos"] == -float(lab_scene.roi_z_um[z])
+    assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
+    assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
 
     expected = capture(
         sum_projection(
