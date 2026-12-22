@@ -26,7 +26,7 @@ def _camera_events(
     camera: Camera,
     angle: float,
 ) -> list[MDAEvent]:
-    """Record frames with the same nanometer stage precision as the AO plans."""
+    """Record stage coordinates at opm-v2's nanometer precision."""
     from opm_v2.utils.position_tools import rounded_geometry_metadata
     from useq import MDAEvent
 

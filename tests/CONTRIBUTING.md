@@ -6,7 +6,9 @@ tests in `tests/processing`. Collection supplies the hardware marker.
 Do not add smoke, API, regression, snapshot, benchmark or
 argument-forwarding tests. Cover core numerical processing, scientific accuracy,
 the acquisition/storage lifecycle, numerical projections, video encoding and ROI
-AO geometry. Check actual pixels, physical scales and output fidelity.
+geometry. Check actual pixels, physical scales and output fidelity.
+Unit tests may use other modules to prepare inputs. Assert behavior in one
+module only. Check interactions between modules in integration tests.
 Coordinate-repair utilities, legacy adapters and PTV are outside this suite.
 Depth histogram matching during fusion is temporarily exempt from testing.
 
