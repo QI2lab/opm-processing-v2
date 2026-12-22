@@ -12,6 +12,8 @@ from opm_processing.simulation.lab_scene import centered_axis, point_sources
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from pyotf.otf import HanserPSF
+
     from opm_processing.simulation.lab_scene import LabScene
 
 Profile = Literal["uniform", "edge-taper", "edge-taper-dip"]
@@ -117,6 +119,17 @@ def pupil_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     axes, psf : tuple
         Scan, tilted row and X coordinates in µm and intensity in inverse µm².
     """
+    axes, model, f_row = _pupil_grid(
+        config, emission_nm, vec_corr="total", condition="sine"
+    )
+    pupil = xp.asarray(model._gen_pupil())
+    return axes, _propagate_pupils(axes, model, f_row, pupil[None])
+
+
+def _pupil_grid(
+    config: Mapping, emission_nm: float, *, vec_corr: str, condition: str
+) -> tuple[Axes, HanserPSF, xp.ndarray]:
+    """Build the O1 pupil grid and the spatial frequency along a tilted row."""
     from pyotf.otf import HanserPSF
 
     p = config["microscope"]
@@ -130,27 +143,37 @@ def pupil_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
         ni=dict(p["psf_parameters"])["ni"],
         res=pitch,
         size=width,
-        zrange=0.0,
-        vec_corr="total",
-        condition="sine",
+        zrange=[0.0],
+        vec_corr=vec_corr,
+        condition=condition,
     )
     # Use pyOTF's own unshifted pupil and spatial frequencies in cycles/µm.
     model._gen_kr()
-    pupil = xp.asarray(model._gen_pupil())
     theta = xp.deg2rad(p["angle_deg"])
     fy = xp.asarray(model._k)[:, None]
     f_row = fy * xp.cos(theta) + xp.asarray(model._kz) * xp.sin(theta)
+    return (scan, rows, x), model, f_row
 
+
+def _propagate_pupils(
+    axes: Axes, model: HanserPSF, f_row: xp.ndarray, pupils: xp.ndarray
+) -> xp.ndarray:
+    """Add component intensities and normalize once over the wide focal plane."""
+    scan, rows, x = axes
+    width = model.size
     # The row phase includes defocus. The two transform axes are scan Y and X.
     crop = tuple(slice((width - n) // 2, (width + n) // 2) for n in (len(scan), len(x)))
     psf = xp.empty((len(scan), len(rows), len(x)), dtype=xp.float64)
     for i, row in enumerate(rows):
-        model.apply_pupil(to_host(pupil * xp.exp(2j * xp.pi * row * f_row)))
-        plane = model.PSFi[0]
+        phase = xp.exp(2j * xp.pi * row * f_row)
+        plane = xp.zeros((width, width), dtype=xp.float64)
+        for pupil in pupils:
+            model.apply_pupil(to_host(pupil * phase))
+            plane += xp.asarray(model.PSFi[0])
         if i == len(rows) // 2:
-            focal_integral = xp.asarray(plane).sum() * pitch**2
-        psf[:, i, :] = xp.asarray(plane[crop])
-    return (scan, rows, x), (psf / focal_integral).astype(xp.float32)
+            focal_integral = plane.sum() * model.res**2
+        psf[:, i, :] = plane[crop]
+    return (psf / focal_integral).astype(xp.float32)
 
 
 def illumination_profile(
