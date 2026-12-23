@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING
 from pyotf.otf import HanserPSF
 from pyotf.utils import easy_fft
 
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import gpu, xp
 from opm_processing.simulation.coordinates import ObliqueSRX
 from opm_processing.simulation.optics import (
     _glass_index,
@@ -20,9 +21,25 @@ from opm_processing.simulation.optics import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from opm_processing.simulation.optics import Response
+
+
+@contextmanager
+def _uncached_fft() -> Iterator[None]:
+    """Release FFT workspaces without changing the caller's cache setting."""
+    if not gpu:
+        yield
+        return
+    plans = xp.fft.config.get_plan_cache()
+    size = plans.get_size()
+    plans.set_size(0)
+    try:
+        yield
+    finally:
+        plans.set_size(size)
+        xp.get_default_memory_pool().free_all_blocks()
 
 
 def o1_model(
@@ -63,7 +80,8 @@ def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
     amplitude and `xp.angle` for phase in radians wherever the field is nonzero.
     """
     # With only z=0, OTFa is the lateral Fourier transform of the focal field.
-    return o1_model(config, emission_nm).OTFa[:, 0]
+    with _uncached_fft():
+        return o1_model(config, emission_nm).OTFa[:, 0]
 
 
 @dataclass(frozen=True)
@@ -174,7 +192,8 @@ def cartesian_field(remote: O2Pupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
     """
     o2 = copy(remote.o2)
     o2.zrange = z_2_um
-    return o2._pupil_to_psf(remote.channels[:, None] * o2._calc_defocus())
+    with _uncached_fft():
+        return o2._pupil_to_psf(remote.channels[:, None] * o2._calc_defocus())
 
 
 def cartesian_psf(
@@ -193,8 +212,10 @@ def cartesian_psf(
     model.zrange = z_um
     intensity = xp.zeros((len(z_um), model.size, model.size), dtype=xp.float64)
     for channel in channels:
-        model.apply_pupil(channel)
-        intensity += model.PSFi
+        with _uncached_fft():
+            model.apply_pupil(channel)
+            intensity += model.PSFi
+            del model.PSFa, model.PSFi
     return intensity
 
 
@@ -212,7 +233,11 @@ def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> xp.ndarray:
     for start in range(0, n, batch):
         planes = slice(start, start + batch)
         psf[planes] = cartesian_psf(objective, channels, z_um[planes])
-    return xp.fft.rfftn(xp.fft.ifftshift(psf))
+    with _uncached_fft():
+        psf = xp.fft.ifftshift(psf)
+        otf = xp.fft.rfftn(psf)
+        del psf
+    return otf
 
 
 def _remote_spectrum(spectrum: xp.ndarray, size: int) -> xp.ndarray:
@@ -253,11 +278,16 @@ def cartesian_image(
     for length in fluorescence.shape:
         before = o1.size // 2 - length // 2
         pad.append((before, o1.size - length - before))
-    spectrum = xp.fft.rfftn(xp.fft.ifftshift(xp.pad(fluorescence, pad)))
+    with _uncached_fft():
+        spectrum = xp.fft.rfftn(xp.fft.ifftshift(xp.pad(fluorescence, pad)))
     if n != o1.size:
         spectrum = _remote_spectrum(spectrum, n)
     spectrum *= otf
-    return xp.fft.fftshift(xp.fft.irfftn(spectrum, s=(n, n, n), axes=(0, 1, 2)))
+    with _uncached_fft():
+        image = xp.fft.irfftn(spectrum, s=(n, n, n), axes=(0, 1, 2))
+        del spectrum
+        image = xp.fft.fftshift(image)
+    return image
 
 
 def _sample_tilted_field(
