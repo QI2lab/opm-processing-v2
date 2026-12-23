@@ -83,9 +83,11 @@ def save_simulation(
     mode: AcquisitionMode,
 ) -> Path:
     """Write a single-channel simulation in position and scan order to OME-Zarr."""
+    from opm_processing.simulation import _validate_scan_step
     from opm_processing.simulation.camera import Camera
     from opm_processing.simulation.optics import scan_axes
 
+    _validate_scan_step(mode, scan_step_um)
     sizes = {"t": 1, "p": len(scene.positions)}
     if mode == "projection":
         scans = (0.0,)

@@ -11,7 +11,11 @@ from types import MappingProxyType
 import numpy as np
 import pytest
 
-from opm_processing.simulation import load_config, simulate_acquisition
+from opm_processing.simulation import (
+    PROJECTION_STEP_UM,
+    load_config,
+    simulate_acquisition,
+)
 
 GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
 CHANNELS_NM = (488, 637)
@@ -99,15 +103,22 @@ def scene_roi(request):
     return request.param
 
 
-@pytest.fixture(
-    scope="session",
-    params=[
+def optical_cases(steps):
+    """Pair each supported scan step with every profile and wavelength."""
+    return [
         pytest.param((step, profile, nm), id=f"{step}-{profile}-{nm}")
-        for step in SCAN_STEPS_UM
+        for step in steps
         for profile in PROFILES
         for nm in CHANNELS_NM
-    ],
+    ]
+
+
+projection_settings = pytest.mark.parametrize(
+    "optical_settings", optical_cases((PROJECTION_STEP_UM,)), indirect=True
 )
+
+
+@pytest.fixture(scope="session", params=optical_cases(SCAN_STEPS_UM))
 def optical_settings(request):
     """Use one wavelength for both excitation and emission in each scan."""
     return request.param

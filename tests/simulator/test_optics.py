@@ -3,7 +3,12 @@
 from dataclasses import replace
 
 import pytest
-from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
+from tests.fixtures.optics import (
+    CHANNELS_NM,
+    PROFILES,
+    SCAN_STEPS_UM,
+    projection_settings,
+)
 
 from opm_processing.simulation.backend import ndimage, xp
 from opm_processing.simulation.fields import camera_intensity, relay_psf, remote_pupil
@@ -248,6 +253,7 @@ def emitter_reference(
 class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
 
+    @projection_settings
     def test_sum_projection(self, optical_volume, simulation_parameters):
         """Shearing along Y must preserve each X column's total photon rate."""
         angle = simulation_parameters["microscope"]["angle_deg"]

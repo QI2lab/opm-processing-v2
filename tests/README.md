@@ -16,7 +16,8 @@
 | Detection | Vectorial PSF, NA 1.35 |
 | Immersion and sample index | 1.4 |
 | X profiles | Uniform, cosine² taper to 25% at edges, same taper with a 50% central Gaussian dip (FWHM 20% of field width) |
-| Scan steps | 0.4, 0.8 and 1.2 µm |
+| Mirror and stage scan steps | 0.4, 0.8 and 1.2 µm |
+| Projection scan step | 0.4 µm |
 | Detectable rate | 10,000 photons/ms per unit of integrated fluorescence at peak excitation |
 
 | Camera setting | Values |

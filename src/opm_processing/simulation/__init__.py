@@ -15,6 +15,16 @@ if TYPE_CHECKING:
     from opm_processing.simulation.lab_scene import Target
     from opm_processing.simulation.optics import Profile
 
+PROJECTION_STEP_UM = 0.4
+
+
+def _validate_scan_step(mode: AcquisitionMode, scan_step_um: float) -> None:
+    """Keep the simulated projection sweep and its recorded spacing consistent."""
+    if mode == "projection" and scan_step_um != PROJECTION_STEP_UM:
+        raise ValueError(
+            f"Projection mode requires a {PROJECTION_STEP_UM} µm scan step"
+        )
+
 
 def load_config() -> dict:
     """Derive the specimen pixel pitch to the nearest nanometer from both relays."""
@@ -53,7 +63,7 @@ def simulate_acquisition(
     profile
         Lateral illumination, either uniform, edge-taper or edge-taper-dip.
     scan_step_um
-        Distance in micrometers between successive scan planes.
+        Distance in micrometers between successive scan planes. Projection uses 0.4 µm.
     exposure_ms
         Camera integration time in milliseconds.
     mode
@@ -74,6 +84,7 @@ def simulate_acquisition(
     from opm_processing.simulation.optics import render_scan, sum_projection
     from opm_processing.simulation.saving import save_simulation
 
+    _validate_scan_step(mode, scan_step_um)
     if config is None:
         config = load_config()
     scene = make_lab_scene(target, config)

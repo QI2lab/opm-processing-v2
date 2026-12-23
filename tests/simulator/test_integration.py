@@ -10,12 +10,12 @@ from tests.fixtures.optics import (
     EXPOSURES_MS,
     PROFILES,
     PROJECTION_EXPOSURES_MS,
-    SCAN_STEPS_UM,
+    projection_settings,
 )
 from useq import MDAEvent
 from yaozarrs import open_group
 
-from opm_processing.simulation import simulate_acquisition
+from opm_processing.simulation import PROJECTION_STEP_UM, simulate_acquisition
 from opm_processing.simulation.backend import signal, xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -28,7 +28,6 @@ from opm_processing.simulation.optics import sum_projection
 from opm_processing.simulation.saving import save_acquisition
 
 pytestmark = pytest.mark.integration
-PROJECTION_STEP_UM = 0.4
 
 
 def test_sensor_sampling(optical_volume, camera_calibration):
@@ -74,7 +73,7 @@ def test_capture_order_and_seed(
 )
 @pytest.mark.parametrize(
     "optical_settings",
-    [pytest.param((step, "uniform", 488), id=f"{step}um") for step in SCAN_STEPS_UM],
+    [pytest.param((PROJECTION_STEP_UM, "uniform", 488), id=f"{PROJECTION_STEP_UM}um")],
     indirect=True,
 )
 @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
@@ -245,17 +244,7 @@ def test_saved_channel_time_series(
         assert record["exposure_time"] == event.exposure / 1000
 
 
-@pytest.mark.parametrize(
-    "optical_settings",
-    [
-        pytest.param(
-            (PROJECTION_STEP_UM, profile, nm), id=f"{PROJECTION_STEP_UM}-{profile}-{nm}"
-        )
-        for profile in PROFILES
-        for nm in CHANNELS_NM
-    ],
-    indirect=True,
-)
+@projection_settings
 @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_saved_projection(
     saved_acquisitions,
