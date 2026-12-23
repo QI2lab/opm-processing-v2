@@ -273,13 +273,13 @@ def cartesian_psf(
     each component through the complete Z range and add its intensity.
     """
     model = copy(objective)
-    model.vec_corr = "none"
-    model.condition = "none"
     model.zrange = z_um
+    model._gen_kr()
+    defocus = model._calc_defocus()
     intensity = xp.zeros((len(z_um), model.size, model.size), dtype=xp.float64)
     for channel in channels:
         with _uncached_fft():
-            model.apply_pupil(channel)
+            model.PSFa = model._pupil_to_psf((channel * defocus)[None])
             intensity += model.PSFi
             del model.PSFa, model.PSFi
     return intensity
