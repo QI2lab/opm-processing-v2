@@ -2,6 +2,12 @@
   "microscope": {
     "fine_spacing_um": 0.05,
     "sensor_pixel_um": 6.5,
+    "o1_focal_length_mm": 2.0,
+    "o1_tube_lens_mm": 200.0,
+    "dm_input_lens_mm": 400.0,
+    "dm_output_lens_mm": 400.0,
+    "o2_tube_lens_mm": 357.0,
+    "o2_focal_length_mm": 5.0,
     "o2_refractive_index": 1.0,
     "o2_na": 0.95,
     "o3_na": 1.0,

@@ -44,8 +44,12 @@ def load_config() -> dict:
     """Derive the specimen pixel pitch to the nearest nanometer from both relays."""
     config = json.loads(files(__name__).joinpath("simulation.json").read_text("utf-8"))
     p = config["microscope"]
-    n1 = dict(p["psf_parameters"])["ni"]
-    p["remote_magnification"] = n1 / p["o2_refractive_index"]
+    # The matched scan lenses cancel in the two pupil relays.
+    o1_to_dm = p["dm_input_lens_mm"] / p["o1_tube_lens_mm"]
+    dm_to_o2 = p["o2_tube_lens_mm"] / p["dm_output_lens_mm"]
+    p["remote_magnification"] = p["o2_focal_length_mm"] / (
+        p["o1_focal_length_mm"] * o1_to_dm * dm_to_o2
+    )
     p["o3_magnification"] = p["o3_tube_lens_mm"] / p["o3_focal_length_mm"]
     magnification = p["remote_magnification"] * p["o3_magnification"]
     pixel_nm = round(1000 * p["sensor_pixel_um"] / magnification)

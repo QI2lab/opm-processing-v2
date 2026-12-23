@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 from pyotf.otf import HanserPSF
@@ -24,16 +25,15 @@ if TYPE_CHECKING:
     from opm_processing.simulation.optics import Response
 
 
-def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
-    """Return O1's complex pupil for an on-axis point at focus.
-
-    The six pyOTF field components have centered (fy, fx) axes in cycles/µm,
-    sampled at 1 / (size * fine_spacing_um). Use `xp.abs` for relative
-    amplitude and `xp.angle` for phase in radians wherever the field is nonzero.
-    """
+def o1_model(config: Mapping, emission_nm: float) -> HanserPSF:
+    """Build O1 on a frequency grid conjugate to O2 at equal image pitches."""
     p = config["microscope"]
-    _, size = _psf_grid(p, emission_nm)
-    o1 = HanserPSF(
+    _, width = _psf_grid(p, emission_nm)
+    # Conjugate frequencies satisfy f2 = f1 / M. With equal image pitches
+    # the pupil grid lengths must therefore satisfy N2 / N1 = M exactly.
+    multiple = Fraction(p["remote_magnification"]).limit_denominator().denominator
+    size = ((width + multiple - 1) // multiple) * multiple
+    return HanserPSF(
         wl=emission_nm / 1000,
         na=p["numerical_aperture"],
         ni=dict(p["psf_parameters"])["ni"],
@@ -44,16 +44,83 @@ def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
         condition="sine",
         xp=xp,
     )
+
+
+def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
+    """Return O1's complex pupil for an on-axis point at focus.
+
+    The six pyOTF field components have centered (fy, fx) axes in cycles/µm,
+    sampled at 1 / (size * fine_spacing_um). Use `xp.abs` for relative
+    amplitude and `xp.angle` for phase in radians wherever the field is nonzero.
+    """
     # With only z=0, OTFa is the lateral Fourier transform of the focal field.
-    return o1.OTFa[:, 0]
+    return o1_model(config, emission_nm).OTFa[:, 0]
 
 
 @dataclass(frozen=True)
-class RemotePupil:
-    """Complex O2 pupil channels in pyOTF order and the corresponding specimen grid."""
+class O2Pupil:
+    """O2 objective and its six complex pupil components in pyOTF order."""
 
     o2: HanserPSF
     channels: xp.ndarray
+
+
+def o2_pupil(
+    config: Mapping,
+    emission_nm: float,
+    pupil_1: xp.ndarray,
+    dm_phase_rad: xp.ndarray | float = 0.0,
+) -> O2Pupil:
+    """Relay O1 through a conjugate phase mirror onto O2 at the O1 image pitch.
+
+    The centered DM phase map shares O1's pupil indices. Each index follows
+    the same ray through both relays. Zero padding increases the image field
+    of view by the lateral magnification without changing the pixel pitch.
+    """
+    p = config["microscope"]
+    size = round(pupil_1.shape[-1] * p["remote_magnification"])
+    return _relay_to_o2(
+        p, emission_nm, pupil_1, dm_phase_rad, size=size, pitch=p["fine_spacing_um"]
+    )
+
+
+def _relay_to_o2(
+    p: Mapping,
+    emission_nm: float,
+    pupil_1: xp.ndarray,
+    dm_phase_rad: xp.ndarray | float,
+    *,
+    size: int,
+    pitch: float,
+) -> O2Pupil:
+    """Apply the DM phase before O2's aperture, keeping zero frequency centered."""
+    o2 = HanserPSF(
+        wl=emission_nm / 1000,
+        na=p["o2_na"],
+        ni=p["o2_refractive_index"],
+        res=pitch,
+        size=size,
+        zrange=[0.0],
+        vec_corr="none",
+        condition="none",
+        xp=xp,
+    )
+    field = pupil_1 * xp.exp(1j * xp.asarray(dm_phase_rad))
+    n = field.shape[-1]
+    if o2.size != n:
+        before = o2.size // 2 - n // 2
+        pad = (before, o2.size - n - before)
+        field = xp.pad(field, ((0, 0), pad, pad))
+    o2._gen_kr()
+    channels = xp.fft.ifftshift(field, axes=(-2, -1))
+    channels *= o2._gen_pupil()
+    return O2Pupil(o2, channels)
+
+
+@dataclass(frozen=True)
+class RemotePupil(O2Pupil):
+    """O2 pupil with the specimen grid and objective settings for tilted imaging."""
+
     axes_1_um: ObliqueSRX
     magnification: float
     angle_deg: float
@@ -66,33 +133,23 @@ def remote_pupil(
 ) -> RemotePupil:
     """Relay O1's total amplitude response through the DM to the air objective.
 
-    The mirror phase is in radians on O1's centered YX pupil grid. A flat
-    mirror leaves all six pyOTF channels unchanged. The matched relay scales
-    the spatial pitch by n1/n2, so conjugate pupil samples share an index.
+    For the tilted O3 renderer the grid is specified in specimen coordinates,
+    so each step in the remote volume spans the magnified specimen pitch.
     """
     axes_1, o1 = _pupil_grid(config, emission_nm, vec_corr="total", condition="sine")
     p = config["microscope"]
     magnification = p["remote_magnification"]
-    o2 = HanserPSF(
-        wl=o1.wl,
-        na=p["o2_na"],
-        ni=p["o2_refractive_index"],
-        res=o1.res * magnification,
+    pupil = _relay_to_o2(
+        p,
+        emission_nm,
+        o1.OTFa[:, 0],
+        dm_phase_rad,
         size=o1.size,
-        zrange=[0.0],
-        vec_corr="none",
-        condition="none",
-        xp=xp,
+        pitch=o1.res * magnification,
     )
-    o2._gen_kr()
-    # OTFa at a single focal plane is the centered complex pupil. O1 has
-    # already supplied the vector response and sine-condition weighting.
-    channels = o1.OTFa[:, 0] * xp.exp(1j * xp.asarray(dm_phase_rad))
-    channels = xp.fft.ifftshift(channels, axes=(-2, -1))
-    channels *= o2._gen_pupil()
     return RemotePupil(
-        o2=o2,
-        channels=channels,
+        o2=pupil.o2,
+        channels=pupil.channels,
         axes_1_um=axes_1,
         magnification=magnification,
         angle_deg=p["angle_deg"],
@@ -101,7 +158,7 @@ def remote_pupil(
     )
 
 
-def cartesian_field(remote: RemotePupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
+def cartesian_field(remote: O2Pupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
     """Return complex (channel, Z2, Y2, X2) samples at the requested remote depths.
 
     The centered X2 and Y2 axes both have pitch `remote.o2.res` in µm.
@@ -109,6 +166,27 @@ def cartesian_field(remote: RemotePupil, z_2_um: float | xp.ndarray) -> xp.ndarr
     o2 = copy(remote.o2)
     o2.zrange = z_2_um
     return o2._pupil_to_psf(remote.channels[:, None] * o2._calc_defocus())
+
+
+def cartesian_psf(
+    objective: HanserPSF, channels: xp.ndarray, z_um: xp.ndarray
+) -> xp.ndarray:
+    """Reconstruct the ZYX intensity PSF from complex pupils in pyOTF order.
+
+    Use evenly spaced depths in µm. For O1, apply `xp.fft.ifftshift` to
+    `o1_pupil` along the last two axes. O2's `channels` are already ordered.
+    O1 has already applied the vectorial and sine-condition factors. Propagate
+    each component through the complete Z range and add its intensity.
+    """
+    model = copy(objective)
+    model.vec_corr = "none"
+    model.condition = "none"
+    model.zrange = z_um
+    intensity = xp.zeros((len(z_um), model.size, model.size), dtype=xp.float64)
+    for channel in channels:
+        model.apply_pupil(channel)
+        intensity += model.PSFi
+    return intensity
 
 
 def _sample_tilted_field(
