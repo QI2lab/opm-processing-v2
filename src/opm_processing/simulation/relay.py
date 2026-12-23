@@ -39,14 +39,14 @@ def _relay_pupils(model: HanserPSF, f_row: xp.ndarray, angle_deg: float) -> xp.n
     # Matched remote focusing preserves ray directions in the air volume.
     # The O1 and O2 lens rotations and angular apodizations cancel.
     k = model.ni / model.wl
-    fy = xp.asarray(model._k)[:, None]
-    fz = xp.asarray(model._kz)
+    fy = model._k[:, None]
+    fz = model._kz
     normal = fz * c - fy * s
-    o1 = xp.asarray(model._gen_pupil(), dtype=bool)
-    o2 = xp.asarray(model._kr) <= 0.95 * k
+    o1 = model._gen_pupil().astype(bool)
+    o2 = model._kr <= 0.95 * k
     # O3's 1.0 NA accepts the forward air hemisphere at its glass tip.
     iy, ix = xp.nonzero(o1 & o2 & (normal > 0))
-    x = xp.asarray(model._k)[ix] / k
+    x = model._k[ix] / k
     row = f_row[iy, ix] / k
     cos_air = normal[iy, ix] / k
     sin_air = xp.hypot(x, row)

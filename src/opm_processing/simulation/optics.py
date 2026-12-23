@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
-from opm_processing.simulation.backend import PPoly, ndimage, signal, to_host, xp
+from opm_processing.simulation.backend import PPoly, ndimage, signal, xp
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 
 if TYPE_CHECKING:
@@ -122,7 +122,7 @@ def pupil_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     axes, model, f_row = _pupil_grid(
         config, emission_nm, vec_corr="total", condition="sine"
     )
-    pupil = xp.asarray(model._gen_pupil())
+    pupil = model._gen_pupil()
     return axes, _propagate_pupils(axes, model, f_row, pupil[None])
 
 
@@ -152,11 +152,12 @@ def _pupil_grid(
         zrange=[0.0],
         vec_corr=vec_corr,
         condition=condition,
+        xp=xp,
     )
     # Use pyOTF's own unshifted pupil and spatial frequencies in cycles/µm.
     model._gen_kr()
-    fy = xp.asarray(model._k)[:, None]
-    f_row = fy * xp.cos(theta) + xp.asarray(model._kz) * xp.sin(theta)
+    fy = model._k[:, None]
+    f_row = fy * xp.cos(theta) + model._kz * xp.sin(theta)
     return (scan, rows, x), model, f_row
 
 
@@ -173,8 +174,8 @@ def _propagate_pupils(
         phase = xp.exp(2j * xp.pi * row * f_row)
         plane = xp.zeros((width, width), dtype=xp.float64)
         for pupil in pupils:
-            model.apply_pupil(to_host(pupil * phase))
-            plane += xp.asarray(model.PSFi[0])
+            model.apply_pupil(pupil * phase)
+            plane += model.PSFi[0]
         if i == len(rows) // 2:
             focal_integral = plane.sum() * model.res**2
         psf[:, i, :] = plane[crop]
