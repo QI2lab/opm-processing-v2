@@ -24,6 +24,14 @@ to report, not permission to rewrite the algorithm.
 - Keep ROI registration limited to the required overlaps and context. Preserve
   working GPU uploads and GPU downsampling. Memory fixes must consider both the
   peak within an operation and release between operations.
+- On this workstation, use the GPU for all GPU-capable simulation, processing,
+  tests, diagnostics, and benchmarks. Before starting the workload, verify the
+  active backend in the run environment. For the simulator, confirm that
+  `opm_processing.simulation.backend.xp` is CuPy and CUDA is available.
+- If the GPU is unavailable, the backend selects CPU, or approval for a GPU
+  run is missing or denied, stop and tell the user what blocked the run.
+  Never disable CUDA or switch to CPU to work around a block. Run GPU-capable
+  work on CPU only for an explicitly requested CPU cross-check or a CPU CI job.
 - Keep GPU diagnostics small. Do not replay full production ROIs or run large
   GPU workloads unless requested.
   Stop agent GPU work when the user needs the GPU for processing.
