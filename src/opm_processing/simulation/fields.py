@@ -112,6 +112,20 @@ class O2Pupil:
     channels: xp.ndarray
 
 
+def dm_coefficients(amplitudes_um: Mapping[str, float]) -> xp.ndarray:
+    """Build the opm-v2 mirror vector from named wavefront amplitudes in µm RMS.
+
+    For example, `dm_coefficients({"3rd Spherical": 0.1})` sets 100 nm RMS
+    of third-order spherical aberration and leaves all other modes at zero.
+    """
+    from opm_v2.hardware.AOMirror import ZERNIKE_MODE_NAMES
+
+    coefficients = xp.zeros(len(ZERNIKE_MODE_NAMES), dtype=xp.float32)
+    for name, amplitude in amplitudes_um.items():
+        coefficients[ZERNIKE_MODE_NAMES.index(name)] = amplitude
+    return coefficients
+
+
 def _apply_dm(
     pupil: xp.ndarray, p: Mapping, emission_nm: float, coefficients: xp.ndarray | None
 ) -> xp.ndarray:
@@ -141,8 +155,8 @@ def o2_pupil(
 ) -> O2Pupil:
     """Relay O1 through a conjugate phase mirror onto O2 at the O1 image pitch.
 
-    Use WaveKit mode order and µm RMS of wavefront. For example, element 7
-    is mode 8 (third-order spherical). A flat mirror leaves the pupil unchanged.
+    Use `dm_coefficients` to supply named opm-v2 modes in µm RMS of wavefront.
+    A flat mirror leaves the pupil unchanged.
     """
     p = config["microscope"]
     size = round(pupil_1.shape[-1] * p["remote_magnification"])
@@ -370,8 +384,8 @@ def relay_scan(
     """Yield sample Y displacement in µm, optional O1 image and O2 remote image.
 
     Each step excites the specimen once in the fixed sheet. The O1 pupil
-    passes through the conjugate DM to O2. Supply `dm_zernike_um` in WaveKit
-    order (µm RMS). Set `include_o1` to also image the pre-DM pupil.
+    passes through the conjugate DM to O2. Use `dm_coefficients` to prepare
+    `dm_zernike_um` from named modes. Set `include_o1` to also image the pre-DM pupil.
     Both ZYX volumes stay in specimen coordinates.
     """
     z, y, _ = scene.axes_zyx_um
