@@ -12,20 +12,22 @@ pytestmark = pytest.mark.unit
 
 
 def test_sensor_photon_sums(camera_calibration):
-    """A 4×4 bin collects 1,600 photons from 16 pixels with 100 photons each."""
+    """A 4×4 bin collects the sum of photons from its input pixels."""
     camera = replace(camera_calibration, shape_yx=(16, 16))
-    sensor = bin_sensor_pixels(xp.full((64, 64), 100.0), camera)
-    assert sensor.shape == (16, 16)
-    xp.testing.assert_allclose(sensor.mean(), 1600, rtol=0.02)
+    fine = xp.full((64, 64), 100.0)
+    sensor = bin_sensor_pixels(fine, camera)
+    assert sensor.shape == camera.shape_yx
+    xp.testing.assert_allclose(sensor.mean(), fine.sum() / sensor.size, rtol=0.02)
 
 
-@pytest.mark.parametrize(("photons", "mean_adu"), [(24, 200), (240, 1100)])
-def test_capture(camera_calibration, exposure_ms, photons, mean_adu):
+@pytest.mark.parametrize("photons", [24, 240])
+def test_capture(camera_calibration, exposure_ms, photons):
     """Check the raw ADC mean and variance of a uniformly exposed 200×200 sensor."""
     camera = replace(camera_calibration, shape_yx=(200, 200))
     rates = xp.full(camera.shape_yx, photons / exposure_ms)
     plane = SimpleNamespace(photons_per_ms=rates)
     raw = capture(plane, camera, exposure_ms=exposure_ms, rng=xp.random.default_rng(0))
+    mean_adu = camera.offset_adu + photons / camera.electrons_per_adu
     # Shot and read noise in ADU², plus rounding to the nearest ADU.
     variance = (photons + camera.read_noise_e**2) / camera.electrons_per_adu**2 + 1 / 12
 

@@ -14,11 +14,12 @@ def test_poisson_log_ratio_moments(exposure_ms):
     alternative = rates[::-1]
     baseline = xp.asarray(poisson_log_ratio_moments(rates, alternative))
     assert xp.all(baseline > 0)
-    # Swapping the rates makes the log ratio the count difference times ln(10).
-    log_ratio = xp.log(10.0)
+    # Swapping the rates makes the log ratio proportional to the count difference.
+    low, high = rates
+    log_ratio = xp.log(high / low)
     xp.testing.assert_allclose(
         baseline,
-        xp.stack(((240 - 24) * log_ratio, (240 + 24) * log_ratio**2)),
+        xp.stack(((high - low) * log_ratio, (high + low) * log_ratio**2)),
         rtol=xp.finfo(rates.dtype).resolution,
     )
     moments = poisson_log_ratio_moments(rates * exposure_ms, alternative * exposure_ms)

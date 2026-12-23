@@ -17,8 +17,16 @@ if TYPE_CHECKING:
 
 
 def load_config() -> dict:
-    """Load a fresh copy of the packaged specimen, optical and detector settings."""
-    return json.loads(files(__name__).joinpath("simulation.json").read_text("utf-8"))
+    """Derive the specimen pixel pitch to the nearest nanometer from both relays."""
+    config = json.loads(files(__name__).joinpath("simulation.json").read_text("utf-8"))
+    p = config["microscope"]
+    n1 = dict(p["psf_parameters"])["ni"]
+    p["remote_magnification"] = n1 / p["o2_refractive_index"]
+    p["o3_magnification"] = p["o3_tube_lens_mm"] / p["o3_focal_length_mm"]
+    magnification = p["remote_magnification"] * p["o3_magnification"]
+    pixel_nm = round(1000 * p["sensor_pixel_um"] / magnification)
+    p["pixel_size_um"] = pixel_nm / 1000
+    return config
 
 
 def simulate_acquisition(

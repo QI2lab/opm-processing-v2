@@ -27,6 +27,8 @@ class RemotePupil:
     axes_1_um: Axes
     magnification: float
     angle_deg: float
+    o3_na: float
+    o3_magnification: float
 
 
 def remote_pupil(
@@ -39,12 +41,12 @@ def remote_pupil(
     the spatial pitch by n1/n2, so conjugate pupil samples share an index.
     """
     axes_1, o1 = _pupil_grid(config, emission_nm, vec_corr="total", condition="sine")
-    n_2 = 1.0
-    magnification = o1.ni / n_2
+    p = config["microscope"]
+    magnification = p["remote_magnification"]
     o2 = HanserPSF(
         wl=o1.wl,
-        na=0.95,
-        ni=n_2,
+        na=p["o2_na"],
+        ni=p["o2_refractive_index"],
         res=o1.res * magnification,
         size=o1.size,
         zrange=[0.0],
@@ -59,7 +61,13 @@ def remote_pupil(
     channels = xp.fft.ifftshift(channels, axes=(-2, -1))
     channels *= o2._gen_pupil()
     return RemotePupil(
-        o2, channels, axes_1, magnification, config["microscope"]["angle_deg"]
+        o2=o2,
+        channels=channels,
+        axes_1_um=axes_1,
+        magnification=magnification,
+        angle_deg=p["angle_deg"],
+        o3_na=p["o3_na"],
+        o3_magnification=p["o3_magnification"],
     )
 
 
@@ -93,7 +101,7 @@ def _sample_tilted_field(
 def camera_intensity(
     remote: RemotePupil, *, scans: slice = slice(None)
 ) -> tuple[Axes, xp.ndarray]:
-    """Image the tilted remote field with the AMS-AGY v1 and 200 mm tube lens.
+    """Image the tilted remote field through O3 and its tube lens.
 
     Select scan planes by index on the specimen grid. Return scan position
     in specimen µm, row and X in camera µm, and relative intensity before
@@ -108,7 +116,7 @@ def camera_intensity(
     size = max(len(row_1), len(x_1))
     o3 = HanserPSF(
         wl=o2.wl,
-        na=1.0,
+        na=remote.o3_na,
         ni=_glass_index(o2.wl),
         res=o2.res,
         size=size,
@@ -130,5 +138,5 @@ def camera_intensity(
             spectrum = xp.fft.ifftshift(easy_fft(plane, xp=xp))
             o3.apply_pupil(spectrum * aperture)
             intensity[i] += o3.PSFi[0][crop]
-    magnification = remote.magnification * (200.0 / 5.0)
+    magnification = remote.magnification * remote.o3_magnification
     return (scan_1[scans], row_1 * magnification, x_1 * magnification), intensity

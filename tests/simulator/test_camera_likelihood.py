@@ -12,14 +12,15 @@ from opm_processing.simulation.camera_likelihood import (
 
 pytestmark = [
     pytest.mark.unit,
-    pytest.mark.parametrize(("photons", "mean_adu"), [(24, 200), (240, 1100)]),
+    pytest.mark.parametrize("photons", [24, 240]),
 ]
 
 
-def test_read_noise_moments(camera_calibration, camera_codes, photons, mean_adu):
+def test_read_noise_moments(camera_calibration, camera_codes, photons):
     """At an integer ADC center the symmetric readout has zero mean error."""
     camera = camera_calibration
     codes = camera_codes
+    mean_adu = camera.offset_adu + photons / camera.electrons_per_adu
     probability, mse, mean, variance = read_noise_moments(codes, codes, photons, camera)
     precision = xp.finfo(probability.dtype).resolution
     xp.testing.assert_allclose(probability.sum(), 1, rtol=precision)
@@ -29,7 +30,9 @@ def test_read_noise_moments(camera_calibration, camera_codes, photons, mean_adu)
     # Gaussian probability between the two edges of the central ADC code.
     half_bin = camera.electrons_per_adu / 2
     mass = special.erf(half_bin / (xp.sqrt(2) * camera.read_noise_e))
-    xp.testing.assert_allclose(probability[mean_adu], mass, atol=precision, rtol=0)
+    xp.testing.assert_allclose(
+        probability[round(mean_adu)], mass, atol=precision, rtol=0
+    )
 
 
 @pytest.mark.parametrize("variable_gain", [False, True], ids=["uniform", "column-gain"])
@@ -38,7 +41,6 @@ def test_camera_log_likelihood(
     camera_codes,
     camera_gain_profile,
     photons,
-    mean_adu,
     variable_gain,
 ):
     """Check total probability, mean and variance over all ADC codes per column."""
@@ -53,7 +55,7 @@ def test_camera_log_likelihood(
         )
         gain = camera.detector_gain_x
         codes = xp.broadcast_to(camera_codes[:, None], camera.shape_yx)
-        mean_adu = camera.offset_adu + photons * gain / camera.electrons_per_adu
+    mean_adu = camera.offset_adu + photons * gain / camera.electrons_per_adu
     tail_probability = 1e-13
     log_probability = camera_log_likelihood(
         codes, photons, camera, tail_probability=tail_probability

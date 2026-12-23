@@ -80,19 +80,25 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
 @pytest.mark.parametrize("scan_um", SCAN_STEPS_UM)
 def test_moving_light_sheet(simulation_parameters, nm, scan_um):
     """Check the axis and local 1/e² radius at the waist and one Rayleigh length."""
+    p = simulation_parameters["microscope"]
     wavelength = nm / 1000
     waist = wavelength / (xp.pi * simulation_parameters["optics"]["illumination_na"])
-    index = dict(simulation_parameters["microscope"]["psf_parameters"])["ns"]
+    index = dict(p["psf_parameters"])["ns"]
     rayleigh = xp.pi * index * waist**2 / wavelength
-    cosine = float(xp.sqrt(3)) / 2
+    theta = xp.deg2rad(p["angle_deg"])
+    sine, cosine = xp.sin(theta), xp.cos(theta)
     root_two = float(xp.sqrt(2))
     along = xp.asarray([0, 0, rayleigh, rayleigh])
     across = xp.asarray([0, waist, 0, waist * root_two])
-    y = scan_um + along * cosine - across / 2
-    z = along / 2 + across * cosine
+    y = scan_um + along * cosine - across * sine
+    z = along * sine + across * cosine
     power = light_sheet(y, z, scan_um, nm, simulation_parameters)
     edge = float(xp.exp(-2))
-    xp.testing.assert_allclose(power, [1, edge, 1 / root_two, edge / root_two])
+    expected = [1, edge, 1 / root_two, edge / root_two]
+    xp.testing.assert_allclose(power, expected)
+    # Moving the sample by -scan_um through a fixed sheet gives the same excitation.
+    fixed = light_sheet(y - scan_um, z, 0, nm, simulation_parameters)
+    xp.testing.assert_allclose(fixed, expected)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
@@ -149,18 +155,23 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
     assert focus.scan_um == 0
-    row = len(focus.row_um) // 2
-    line = focus.photons_per_ms[row]
-    mid = len(line) // 2
-    # The even-width field straddles the origin with two central X samples.
-    central = line[mid - 1 : mid + 1]
+    # An even-length axis has two samples equidistant from the origin.
+    rows = abs(focus.row_um) == abs(focus.row_um).min()
+    cols = abs(focus.x_um) == abs(focus.x_um).min()
+    lines = focus.photons_per_ms[rows]
+    central = lines[:, cols]
     assert central.max() == peaks.max()
-    xp.testing.assert_allclose(line, line[::-1], atol=1e-5 * float(peaks.max()))
+    xp.testing.assert_allclose(lines, lines[:, ::-1], atol=1e-5 * float(peaks.max()))
 
-    (z, y, x), psf = detection_psf(config, nm)
+    # At scan zero the central detector samples lie at (r sin θ, r cos θ, x).
+    _, psf = detection_psf(config, nm)
     pitch = config["microscope"]["fine_spacing_um"]
-    response = xp.interp(
-        xp.asarray([-0.5, 0.5]) * pitch, x, psf[len(z) // 2, len(y) // 2]
+    theta = xp.deg2rad(config["microscope"]["angle_deg"])
+    r, x = xp.meshgrid(focus.row_um[rows], focus.x_um[cols], indexing="ij")
+    offsets = xp.stack((r * xp.sin(theta), r * xp.cos(theta), x))
+    origin = xp.asarray(psf.shape) // 2
+    response = ndimage.map_coordinates(
+        psf, origin[:, None, None] + offsets / pitch, order=1
     )
     optics = config["optics"]
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
@@ -213,10 +224,11 @@ def test_cartesian_point_image(
 
 @pytest.fixture(scope="session")
 def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings):
-    """Store the 30° projections and each isolated PSF peak before rendering."""
+    """Store the oblique projections and each isolated PSF peak before rendering."""
     scene = lab_scene_factory("points")
     x, y, z = scene.centers_xyz_um.T
-    positions = xp.column_stack((y - xp.sqrt(3.0) * z, 2 * z, x))
+    theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
+    positions = xp.column_stack((y - z / xp.tan(theta), z / xp.sin(theta), x))
     step, profile, nm = optical_settings
     peaks = [
         (indices, rate.argmax())
@@ -254,7 +266,7 @@ class TestDistributedPoints:
         optical_settings,
         simulation_parameters,
     ):
-        """At 30°, the sheet crosses each point at s = y − √3 z."""
+        """The sheet crosses each point at s = y − z cot θ."""
         step, _, nm = optical_settings
         scans = xp.stack([plane.scan_um for plane in optical_volume])
         rows, x = optical_volume[0].row_um, optical_volume[0].x_um
@@ -266,7 +278,10 @@ class TestDistributedPoints:
         positions, _ = emitter_reference
         _, y, z = lab_scene.centers_xyz_um.T
         distance, _, _ = sheet_geometry(y, z, scans[:, None], nm, simulation_parameters)
-        xp.testing.assert_allclose(distance, (scans[:, None] - positions[:, 0]) / 2)
+        theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
+        xp.testing.assert_allclose(
+            distance, (scans[:, None] - positions[:, 0]) * xp.sin(theta)
+        )
 
     def test_sampled_emitter_positions(self, emitter_reference, optical_volume):
         """Locate each emitter in its own PSF window on the recorded grid."""

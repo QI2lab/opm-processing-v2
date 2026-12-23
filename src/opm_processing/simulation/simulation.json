@@ -1,7 +1,12 @@
 {
   "microscope": {
     "fine_spacing_um": 0.05,
-    "pixel_size_um": 0.115,
+    "sensor_pixel_um": 6.5,
+    "o2_refractive_index": 1.0,
+    "o2_na": 0.95,
+    "o3_na": 1.0,
+    "o3_focal_length_mm": 5.0,
+    "o3_tube_lens_mm": 200.0,
     "scan_step_um": 0.4,
     "angle_deg": 30.0,
     "numerical_aperture": 1.35,

@@ -427,7 +427,8 @@ def test_process(
     positions = len(scene.positions)
     assert state.completed_tiles(path) == {(0, p) for p in range(positions)}
     output = open_position_collection(path)
-    assert output.voxel_size_um == (0.23, 0.115, 0.115)
+    pixel = simulation_parameters["microscope"]["pixel_size_um"]
+    assert output.voxel_size_um == (2 * pixel, pixel, pixel)
 
     assert acquisition.mode == mode
     assert acquisition.scan_axis_step_um == step
@@ -590,7 +591,8 @@ def test_process_projection(
     output = open_position_collection(path)
     camera = camera_calibration
     assert output.shape == (1, len(positions), 1, 1, *camera.shape_yx)
-    assert output.voxel_size_um == (1.0, 0.115, 0.115)
+    pixel = simulation_parameters["microscope"]["pixel_size_um"]
+    assert output.voxel_size_um == (1.0, pixel, pixel)
     assert output.channel_names == acquisition.channel_names
     assert output.stage_positions_zxy == tuple(
         round_spatial_values(p) for p in acquisition.stage_positions_zxy

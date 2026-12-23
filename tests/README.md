@@ -10,9 +10,9 @@
 
 | Optical setting | Values |
 | --- | --- |
-| Grid and field | 50 nm pitch, 1900 × 256 sensor at 115 nm per pixel |
+| Grid and field | 50 nm pitch, 1900 × 256 sensor at 116 nm per specimen pixel |
 | Excitation and emission | 488 and 637 nm, acquired separately |
-| Moving Gaussian sheet | 30°, NA 0.3 |
+| Gaussian sheet | 30°, NA 0.3 |
 | Detection | Vectorial PSF, NA 1.35 |
 | Immersion and sample index | 1.4 |
 | X profiles | Uniform, cosine² taper to 25% at edges, same taper with a 50% central Gaussian dip (FWHM 20% of field width) |
@@ -21,7 +21,7 @@
 
 | Camera setting | Values |
 | --- | --- |
-| Sensor | 1900 × 256, 6.5 µm pixels, ≈56.5× magnification |
+| Sensor | 1900 × 256, 6.5 µm pixels, 56× magnification |
 | Exposure | 0.5 and 10 ms |
 | Readout | 100 ADU offset, 0.24 e⁻/ADU, 16-bit unsigned |
 | Noise | Poisson shot noise and 1.6 e⁻ RMS Gaussian read noise |

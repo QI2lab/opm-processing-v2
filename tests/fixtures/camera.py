@@ -6,12 +6,12 @@ from opm_processing.simulation.backend import xp
 
 
 @pytest.fixture
-def camera_gain_profile():
+def camera_gain_profile(camera_calibration):
     """Provide a prescribed nonuniform detector response for calibration tests."""
-    return xp.linspace(0.7, 1.3, 1900, dtype=xp.float32)
+    return xp.linspace(0.7, 1.3, camera_calibration.shape_yx[1], dtype=xp.float32)
 
 
 @pytest.fixture
-def camera_codes():
-    """All recorded uint16 values for physical gain, offset and saturation checks."""
-    return xp.arange(65536, dtype=xp.uint16)
+def camera_codes(camera_calibration):
+    """All ADC codes at the configured bit depth."""
+    return xp.arange(2**camera_calibration.bit_depth, dtype=xp.uint16)

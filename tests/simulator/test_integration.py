@@ -145,7 +145,8 @@ def test_saved_acquisition(
         assert stage["z_pos"] == z_pos
 
     stored = image["0"].to_tensorstore().read().result()
-    assert stored.shape == (1, 1, len(optical_volume), 256, 1900)
+    sensor_shape = simulation_parameters["camera_shape_yx"]
+    assert stored.shape == (1, 1, len(optical_volume), *sensor_shape)
     assert stored.dtype == xp.uint16
     xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), camera_volume)
 
