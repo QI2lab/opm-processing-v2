@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from opm_processing.simulation.backend import xp
     from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import Target
     from opm_processing.simulation.optics import Profile
@@ -77,21 +77,47 @@ def simulate_acquisition(
     pathlib.Path
         Finalized acquisition containing all target positions.
     """
+    simulate_acquisitions(
+        {(mode, exposure_ms): path},
+        target,
+        wavelength_nm=wavelength_nm,
+        profile=profile,
+        scan_step_um=scan_step_um,
+        config=config,
+    )
+    return path
+
+
+def simulate_acquisitions(
+    outputs: Mapping[tuple[AcquisitionMode, float], Path],
+    target: Target,
+    *,
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+    config: Mapping | None = None,
+) -> None:
+    """Render each ROI once for the requested (mode, exposure in ms) paths.
+
+    Mirror and stage scans share camera frames at a given exposure. Projection
+    integrates the fine optical sweep before its separate camera exposure.
+    """
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
     from opm_processing.simulation.fields import relay_psf
     from opm_processing.simulation.lab_scene import make_lab_scene
     from opm_processing.simulation.optics import render_scan, sum_projection
-    from opm_processing.simulation.saving import save_simulation
+    from opm_processing.simulation.saving import simulation_writer
 
-    _validate_scan_step(mode, scan_step_um)
+    for mode, _ in outputs:
+        _validate_scan_step(mode, scan_step_um)
     if config is None:
         config = load_config()
     scene = make_lab_scene(target, config)
     camera = Camera.from_config(config)
     response = relay_psf(config, wavelength_nm)
 
-    def capture_roi(roi: tuple[int, int]) -> xp.ndarray:
+    def capture_roi(roi: tuple[int, int]) -> None:
         planes = render_scan(
             scene,
             config,
@@ -101,19 +127,29 @@ def simulate_acquisition(
             roi_zx=roi,
             response=response,
         )
-        if mode == "projection":
-            planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
-        return capture_scan(planes, camera, exposure_ms=exposure_ms, roi_zx=roi)
+        for (project, exposure_ms), writers in streams.items():
+            images = (sum_projection(planes, angle),) if project else planes
+            frames = capture_scan(images, camera, exposure_ms=exposure_ms, roi_zx=roi)
+            for frame in to_host(frames):
+                for write in writers:
+                    write(frame)
 
-    frames = (to_host(frame) for roi in scene.positions for frame in capture_roi(roi))
-    return save_simulation(
-        path,
-        frames,
-        scene,
-        config,
-        wavelength_nm=wavelength_nm,
-        profile=profile,
-        scan_step_um=scan_step_um,
-        exposure_ms=exposure_ms,
-        mode=mode,
-    )
+    angle = config["microscope"]["angle_deg"]
+    streams = {}
+    with ExitStack() as stack:
+        for (mode, ms), path in outputs.items():
+            writer = simulation_writer(
+                path,
+                scene,
+                config,
+                wavelength_nm=wavelength_nm,
+                profile=profile,
+                scan_step_um=scan_step_um,
+                exposure_ms=ms,
+                mode=mode,
+            )
+            streams.setdefault((mode == "projection", ms), []).append(
+                stack.enter_context(writer)
+            )
+        for roi in scene.positions:
+            capture_roi(roi)

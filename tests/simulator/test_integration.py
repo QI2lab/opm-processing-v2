@@ -15,7 +15,7 @@ from tests.fixtures.optics import (
 from useq import MDAEvent
 from yaozarrs import open_group
 
-from opm_processing.simulation import PROJECTION_STEP_UM, simulate_acquisition
+from opm_processing.simulation import PROJECTION_STEP_UM
 from opm_processing.simulation.backend import signal, xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -160,8 +160,7 @@ def test_saved_acquisition(
     indirect=True,
 )
 def test_saved_column_gain(
-    tmp_path,
-    simulation_parameters,
+    saved_acquisitions,
     camera_calibration,
     camera_gain_profile,
     optical_settings,
@@ -170,19 +169,12 @@ def test_saved_column_gain(
     mode,
 ):
     """Preserve the detector response in every plane of a complete point scan."""
-    step, profile, nm = optical_settings
-    microscope = simulation_parameters["microscope"]
-    settings = dict(microscope["camera"], detector_gain_x=camera_gain_profile)
-    config = dict(simulation_parameters, microscope=dict(microscope, camera=settings))
-    path = simulate_acquisition(
-        tmp_path / "column-gain.ome.zarr",
+    path = saved_acquisitions(
         "points",
-        wavelength_nm=nm,
-        profile=profile,
-        scan_step_um=step,
-        exposure_ms=exposure_ms,
-        mode=mode,
-        config=config,
+        optical_settings,
+        exposure_ms,
+        mode,
+        detector_gain_x=camera_gain_profile,
     )
     camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
     expected = capture_scan(optical_volume, camera, exposure_ms=exposure_ms)

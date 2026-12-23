@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     import numpy as np
@@ -83,6 +85,33 @@ def save_simulation(
     mode: AcquisitionMode,
 ) -> Path:
     """Write a single-channel simulation in position and scan order to OME-Zarr."""
+    with simulation_writer(
+        path,
+        scene,
+        config,
+        wavelength_nm=wavelength_nm,
+        profile=profile,
+        scan_step_um=scan_step_um,
+        exposure_ms=exposure_ms,
+        mode=mode,
+    ) as write:
+        for frame in frames:
+            write(frame)
+    return path
+
+
+def simulation_writer(
+    path: Path,
+    scene: LabScene,
+    config: Mapping,
+    *,
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+    exposure_ms: float,
+    mode: AcquisitionMode,
+) -> AbstractContextManager[Callable[[np.ndarray], None]]:
+    """Open a single-channel frame stream with its own opm-v2 event plan."""
     from opm_processing.simulation import _validate_scan_step
     from opm_processing.simulation.camera import Camera
     from opm_processing.simulation.optics import scan_axes
@@ -117,9 +146,8 @@ def save_simulation(
     if mode == "projection":
         # The simulated sweep has a step, but the recorded image has no Z axis.
         metadata["scan_step_um"] = scan_step_um
-    return save_acquisition(
+    return _frame_writer(
         path,
-        frames,
         events=events,
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
@@ -144,28 +172,52 @@ def save_acquisition(
     The caller supplies the scan plan and an iterable of digitized YX frames.
     Each frame goes directly to opm-v2 before the next frame is requested.
     """
+    with _frame_writer(
+        path,
+        events=events,
+        index_sizes=index_sizes,
+        acquisition_order=acquisition_order,
+        pixel_size_um=pixel_size_um,
+        acquisition_metadata=acquisition_metadata,
+        live_manifest=live_manifest,
+    ) as write:
+        for frame in frames:
+            write(frame)
+    return path
+
+
+@contextmanager
+def _frame_writer(
+    path: Path,
+    *,
+    events: Sequence[MDAEvent],
+    pixel_size_um: float,
+    **options: object,
+) -> Iterator[Callable[[np.ndarray], None]]:
+    """Stream frames in event order and finalize only a complete acquisition."""
     from opm_v2.handlers.opm_data_handler import OpmDataHandler
     from useq import MDASequence
 
-    writer = OpmDataHandler(
-        path=path,
-        index_sizes=index_sizes,
-        acquisition_order=acquisition_order,
-        events=events,
-        acquisition_metadata=acquisition_metadata,
-        live_manifest=live_manifest,
-    )
+    writer = OpmDataHandler(path=path, events=events, **options)
+    pending = iter(events)
+
+    def write(frame: np.ndarray) -> None:
+        event = next(pending, None)
+        if event is None:
+            raise ValueError("More frames than planned events")
+        meta = {} if event.exposure is None else {"exposure_ms": event.exposure}
+        writer.frameReady(frame, event, meta)
+
     sequence = MDASequence()
     try:
         writer.sequenceStarted(
             sequence, {"image_infos": [{"pixel_size_um": pixel_size_um}]}
         )
-        for event, frame in zip(events, frames, strict=True):
-            meta = {} if event.exposure is None else {"exposure_ms": event.exposure}
-            writer.frameReady(frame, event, meta)
+        yield write
+        if next(pending, None) is not None:
+            raise ValueError("Fewer frames than planned events")
         writer.sequenceFinished(sequence)
     finally:
         writer.close()
     if not writer._is_finalized:
         raise RuntimeError(f"opm-v2 did not finalize {path}")
-    return path

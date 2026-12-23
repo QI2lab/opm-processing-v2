@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 from opm_processing.simulation import (
     PROJECTION_STEP_UM,
     load_config,
-    simulate_acquisition,
+    simulate_acquisitions,
 )
 
 GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
@@ -47,28 +48,78 @@ def simulation_parameters():
     return PARAMETERS
 
 
+def _selected_outputs(items):
+    """Group selected stores by optical setup and camera calibration."""
+    requested = defaultdict(set)
+    for item in items:
+        if "saved_acquisitions" not in item.fixturenames:
+            continue
+        params = item.callspec.params
+        if "scene_roi" in params:
+            target, _ = params["scene_roi"]
+            settings = params["optical_settings"]
+        elif "target" in params:
+            target = params["target"]
+            settings = (
+                params.get("step", PROJECTION_STEP_UM),
+                params["profile"],
+                params["wavelength_nm"],
+            )
+        elif "mode" in params:
+            # The two-timepoint series reads both exposures of each point scan.
+            for nm in CHANNELS_NM:
+                key = "points", (0.4, "uniform", nm), False
+                requested[key].update((params["mode"], ms) for ms in EXPOSURES_MS)
+            continue
+        else:
+            continue
+        gain = "camera_gain_profile" in item.fixturenames
+        requested[target, settings, gain].add(
+            (params.get("mode", "projection"), params["exposure_ms"])
+        )
+    return requested
+
+
 @pytest.fixture(scope="session")
-def saved_acquisitions(tmp_path_factory, simulation_parameters):
+def saved_acquisitions(request, tmp_path_factory, simulation_parameters):
     """Share new OME-Zarr scans or reuse those in OPM_SIMULATION_DIR when set."""
     existing = os.environ.get("OPM_SIMULATION_DIR")
-    directory = Path(existing) if existing else tmp_path_factory.mktemp("simulation")
+    directory = tmp_path_factory.mktemp("simulation")
+    requested = _selected_outputs(request.session.items)
+    saved = {}
 
-    @cache
-    def acquire(target, settings, exposure_ms, mode):
+    def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
         step, profile, nm = settings
-        name = f"{target}_{profile}_{nm}nm_{step}um_{exposure_ms}ms_{mode}.ome.zarr"
-        if existing:
-            return directory / name
-        return simulate_acquisition(
-            directory / name,
+        prefix = f"{target}_{profile}_{nm}nm_{step}um"
+        gain = detector_gain_x is not None
+        key = target, settings, gain
+        if existing and not gain:
+            return Path(existing) / f"{prefix}_{exposure_ms}ms_{mode}.ome.zarr"
+        if (key, mode, exposure_ms) in saved:
+            return saved[key, mode, exposure_ms]
+        config = simulation_parameters
+        if gain:
+            prefix += "_column-gain"
+            microscope = config["microscope"]
+            camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
+            config = dict(config, microscope=dict(microscope, camera=camera))
+        variants = requested.pop(key, set())
+        variants.add((mode, exposure_ms))
+        paths = {
+            (kind, ms): directory / f"{prefix}_{ms}ms_{kind}.ome.zarr"
+            for kind, ms in variants
+        }
+        simulate_acquisitions(
+            paths,
             target,
             wavelength_nm=nm,
             profile=profile,
             scan_step_um=step,
-            exposure_ms=exposure_ms,
-            mode=mode,
-            config=simulation_parameters,
+            config=config,
         )
+        for (kind, ms), path in paths.items():
+            saved[key, kind, ms] = path
+        return saved[key, mode, exposure_ms]
 
     return acquire
 
