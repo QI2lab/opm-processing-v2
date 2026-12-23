@@ -11,12 +11,41 @@ from pyotf.utils import easy_fft
 
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.coordinates import ObliqueSRX
-from opm_processing.simulation.optics import _glass_index, _pupil_grid, _row_frequency
+from opm_processing.simulation.optics import (
+    _glass_index,
+    _psf_grid,
+    _pupil_grid,
+    _row_frequency,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from opm_processing.simulation.optics import Response
+
+
+def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
+    """Return O1's complex pupil for an on-axis point at focus.
+
+    The six pyOTF field components have centered (fy, fx) axes in cycles/µm,
+    sampled at 1 / (size * fine_spacing_um). Use `xp.abs` for relative
+    amplitude and `xp.angle` for phase in radians wherever the field is nonzero.
+    """
+    p = config["microscope"]
+    _, size = _psf_grid(p, emission_nm)
+    o1 = HanserPSF(
+        wl=emission_nm / 1000,
+        na=p["numerical_aperture"],
+        ni=dict(p["psf_parameters"])["ni"],
+        res=p["fine_spacing_um"],
+        size=size,
+        zrange=[0.0],
+        vec_corr="total",
+        condition="sine",
+        xp=xp,
+    )
+    # With only z=0, OTFa is the lateral Fourier transform of the focal field.
+    return o1.OTFa[:, 0]
 
 
 @dataclass(frozen=True)
