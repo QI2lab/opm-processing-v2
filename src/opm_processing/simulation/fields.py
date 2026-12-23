@@ -19,11 +19,14 @@ from opm_processing.simulation.optics import (
     _psf_grid,
     _pupil_grid,
     _row_frequency,
+    light_sheet,
+    scan_axes,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
+    from opm_processing.simulation.lab_scene import LabScene
     from opm_processing.simulation.optics import Response
 
 if gpu:
@@ -301,6 +304,7 @@ def cartesian_image(
         before = o1.size // 2 - length // 2
         pad.append((before, o1.size - length - before))
     source = xp.fft.ifftshift(xp.pad(xp.asarray(fluorescence), pad))
+    del fluorescence
     with _uncached_fft():
         spectrum = xp.fft.rfftn(source)
         del source
@@ -314,6 +318,36 @@ def cartesian_image(
         image = xp.fft.fftshift(image)
         image = to_host(image)
     return image
+
+
+def relay_scan(
+    scene: LabScene,
+    config: Mapping,
+    o1: HanserPSF,
+    otf: np.ndarray,
+    *,
+    excitation_nm: float,
+    scan_step_um: float,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Yield sample Y displacement in µm and the corresponding Cartesian ZYX image.
+
+    Translate the sample through the fixed sheet in the laboratory frame.
+    The shift-invariant relay images each excited volume in specimen coordinates,
+    so the same voxel tracks the same location throughout the scan.
+    """
+    z, y, _ = scene.axes_zyx_um
+    n = otf.shape[0]
+    radii = (round((length // 2) * n / o1.size) for length in scene.density.shape)
+    field = tuple(slice(n // 2 - r, n // 2 + r + 1) for r in radii)
+    for sample_y in scan_axes(scene, config, scan_step_um).s:
+        sheet = light_sheet(
+            y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
+        )
+        padded = cartesian_image(xp.asarray(scene.density) * sheet[..., None], o1, otf)
+        image = padded[field].copy()
+        del padded
+        yield float(sample_y), image
+        del image
 
 
 def _sample_tilted_field(
