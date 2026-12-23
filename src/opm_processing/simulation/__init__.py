@@ -12,8 +12,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from opm_processing.simulation.camera import AcquisitionMode
-    from opm_processing.simulation.lab_scene import Target
-    from opm_processing.simulation.optics import Profile
+    from opm_processing.simulation.lab_scene import LabScene, Target
+    from opm_processing.simulation.optics import Profile, Response
 
 PROJECTION_STEP_UM = 0.4
 
@@ -77,25 +77,31 @@ def simulate_acquisition(
     pathlib.Path
         Finalized acquisition containing all target positions.
     """
+    from opm_processing.simulation.lab_scene import make_lab_scene
+
+    _validate_scan_step(mode, scan_step_um)
+    if config is None:
+        config = load_config()
     simulate_acquisitions(
         {(mode, exposure_ms): path},
-        target,
+        make_lab_scene(target, config),
+        config,
         wavelength_nm=wavelength_nm,
         profile=profile,
         scan_step_um=scan_step_um,
-        config=config,
     )
     return path
 
 
 def simulate_acquisitions(
     outputs: Mapping[tuple[AcquisitionMode, float], Path],
-    target: Target,
+    scene: LabScene,
+    config: Mapping,
     *,
     wavelength_nm: int,
     profile: Profile,
     scan_step_um: float,
-    config: Mapping | None = None,
+    response: Response | None = None,
 ) -> None:
     """Render each ROI once for the requested (mode, exposure in ms) paths.
 
@@ -105,17 +111,14 @@ def simulate_acquisitions(
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
     from opm_processing.simulation.fields import relay_psf
-    from opm_processing.simulation.lab_scene import make_lab_scene
     from opm_processing.simulation.optics import render_scan, sum_projection
     from opm_processing.simulation.saving import simulation_writer
 
     for mode, _ in outputs:
         _validate_scan_step(mode, scan_step_um)
-    if config is None:
-        config = load_config()
-    scene = make_lab_scene(target, config)
     camera = Camera.from_config(config)
-    response = relay_psf(config, wavelength_nm)
+    if response is None:
+        response = relay_psf(config, wavelength_nm)
 
     def capture_roi(roi: tuple[int, int]) -> None:
         planes = render_scan(

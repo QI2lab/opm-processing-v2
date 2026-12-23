@@ -81,14 +81,18 @@ def _selected_outputs(items):
 
 
 @pytest.fixture(scope="session")
-def saved_acquisitions(request, tmp_path_factory, simulation_parameters):
+def saved_acquisitions(
+    request, tmp_path_factory, simulation_parameters, lab_scene_factory
+):
     """Share new OME-Zarr scans or reuse those in OPM_SIMULATION_DIR when set."""
     existing = os.environ.get("OPM_SIMULATION_DIR")
     directory = tmp_path_factory.mktemp("simulation")
     requested = _selected_outputs(request.session.items)
     saved = {}
 
-    def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
+    def acquire(
+        target, settings, exposure_ms, mode, *, response=None, detector_gain_x=None
+    ):
         step, profile, nm = settings
         prefix = f"{target}_{profile}_{nm}nm_{step}um"
         gain = detector_gain_x is not None
@@ -111,11 +115,12 @@ def saved_acquisitions(request, tmp_path_factory, simulation_parameters):
         }
         simulate_acquisitions(
             paths,
-            target,
+            lab_scene_factory(target),
+            config,
             wavelength_nm=nm,
             profile=profile,
             scan_step_um=step,
-            config=config,
+            response=response,
         )
         for (kind, ms), path in paths.items():
             saved[key, kind, ms] = path
