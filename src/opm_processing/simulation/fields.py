@@ -508,8 +508,8 @@ def o3_scan(
     The three objectives act coherently on each point. The resulting intensity
     OTF acts once on the illuminated specimen. The sensor axes use the specimen
     pixel pitch calibrated from the relay and tube lens magnifications.
-    Omit the step for a single centered frame. Widefield gives one frame
-    under uniform excitation. A scan moves the sample by minus the scan coordinate.
+    Omit the step for a single centered frame. For either illumination, a scan
+    moves the sample by minus the scan coordinate.
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
@@ -536,10 +536,16 @@ def o3_scan(
         scene, config, size, excitation_nm, scan_step_um, widefield
     ):
         volume = _image_from_spectrum(xp.asarray(spectrum), otf, valid_shape)
-        grid = ObliqueSRX(-sample_y, rows[:, None], columns)
-        rates = _o3_plane(volume, grid, p)
-        del spectrum, volume
-        yield OpticalPlane(-sample_y, rows, columns, xp.maximum(rates, 0) * scale)
+        del spectrum
+        # Under uniform excitation the same volume moves past O3's fixed plane.
+        positions = (sample_y,)
+        if widefield and scan_step_um is not None:
+            positions = scan_axes(scene, config, scan_step_um).s
+        for position in positions:
+            grid = ObliqueSRX(-float(position), rows[:, None], columns)
+            rates = _o3_plane(volume, grid, p)
+            yield OpticalPlane(grid.s, rows, columns, xp.maximum(rates, 0) * scale)
+        del volume
 
 
 def _sample_tilted_field(
