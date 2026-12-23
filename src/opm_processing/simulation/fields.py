@@ -397,35 +397,24 @@ def _image_from_spectrum(
     return image
 
 
-def _excited_objects(
+def _illumination(
     scene: LabScene,
     config: Mapping,
     excitation_nm: float,
-    scan_step_um: float | None,
+    positions: xp.ndarray,
     widefield: bool,
-) -> Iterator[tuple[float, xp.ndarray]]:
-    """Illuminate the original 3D object at each sample displacement."""
+) -> xp.ndarray:
+    """Return the ZY excitation at each displacement, or one shared widefield value."""
+    if widefield:
+        # Integrate the Gaussian across its thickness. Both beams share X.
+        _, _, waist = sheet_geometry(0.0, 0.0, 0.0, excitation_nm, config)
+        height = config["camera_shape_yx"][0] * config["microscope"]["pixel_size_um"]
+        irradiance = waist * xp.sqrt(xp.pi / 2) / height
+        return irradiance.astype(xp.float32).reshape(1, 1, 1)
     z, y, _ = scene.axes_zyx_um
-    positions = (0.0,)
-    if not widefield and scan_step_um is not None:
-        positions = scan_axes(scene, config, scan_step_um).s
-    for sample_y in positions:
-        if widefield:
-            # Integrate the Gaussian across its thickness. Both beams share X.
-            _, _, waist = sheet_geometry(0.0, 0.0, 0.0, excitation_nm, config)
-            height = (
-                config["camera_shape_yx"][0] * config["microscope"]["pixel_size_um"]
-            )
-            irradiance = waist * xp.sqrt(xp.pi / 2) / height
-            fluorescence = xp.asarray(scene.density) * irradiance.astype(xp.float32)
-        else:
-            sheet = light_sheet(
-                y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
-            )
-            fluorescence = xp.asarray(scene.density) * sheet[..., None]
-            del sheet
-        yield float(sample_y), fluorescence
-        del fluorescence
+    return light_sheet(
+        y + positions[:, None, None], z[:, None], 0.0, excitation_nm, config
+    )
 
 
 def relay_scan(
@@ -462,16 +451,20 @@ def relay_scan(
     otf_2 = cartesian_otf(remote.o2, remote.channels)
     del remote
 
-    for sample_y, fluorescence in _excited_objects(
-        scene, config, excitation_nm, scan_step_um, widefield
-    ):
+    positions = xp.zeros(1)
+    if not widefield and scan_step_um is not None:
+        positions = scan_axes(scene, config, scan_step_um).s
+    illumination = _illumination(scene, config, excitation_nm, positions, widefield)
+    for sample_y, sheet in zip(positions, illumination, strict=True):
+        fluorescence = xp.asarray(scene.density) * sheet[..., None]
         spectrum = to_host(_object_spectrum(fluorescence, size))
+        del fluorescence
         image_1 = None
         if include_o1:
             image_1 = _image_from_spectrum(xp.array(spectrum), otf_1, focal_shape)[0]
         image_2 = _image_from_spectrum(xp.asarray(spectrum), otf_2, shape)
         del spectrum
-        yield sample_y, image_1, image_2
+        yield float(sample_y), image_1, image_2
 
 
 def _o3_model(o2: HanserPSF, na: float, size: int) -> HanserPSF:
@@ -588,7 +581,8 @@ def _o3_transfer(
 
 
 def _o3_images(
-    fluorescence: xp.ndarray,
+    density: xp.ndarray,
+    illumination: xp.ndarray,
     otf: np.ndarray,
     bins: tuple[xp.ndarray, xp.ndarray, int],
     shape_1: tuple[int, int, int],
@@ -597,46 +591,50 @@ def _o3_images(
     *,
     batch: int = 64,
 ) -> Iterator[xp.ndarray]:
-    """Sample the tilted YZ lines before inverting X, which is common to both frames."""
+    """Use each X frequency batch for the entire scan before moving to the next."""
     kz, ky, kx = bins
     nz, ny, nx = shape_2
     pad = []
-    for n, length in zip(shape_1, fluorescence.shape, strict=True):
+    for n, length in zip(shape_1, density.shape, strict=True):
         before = n // 2 - length // 2
         pad.append((before, n - length - before))
 
+    # The sheet only varies in YZ, so the density's X transform is shared.
     with _uncached_fft():
-        source = xp.pad(fluorescence, [(0, 0), (0, 0), pad[2]])
+        source = xp.pad(density, [(0, 0), (0, 0), pad[2]])
         source = xp.fft.rfft(xp.fft.ifftshift(source, axes=2))
         source = xp.ascontiguousarray(source.transpose(2, 0, 1))
 
     lines = xp.empty((*points.y.shape, kx), dtype=xp.complex64)
     for start in range(0, kx, batch):
         block = slice(start, start + batch)
-        with _uncached_fft():
-            yz = xp.pad(source[block], [(0, 0), *pad[:2]])
-            yz = xp.fft.fft2(xp.fft.ifftshift(yz, axes=(1, 2)))
-            # Split shared O1 Nyquist bins when expanding onto the O2 grid.
-            if shape_1[0] % 2 == 0:
-                yz[:, shape_1[0] // 2] *= 0.5
-            if shape_1[1] % 2 == 0:
-                yz[:, :, shape_1[1] // 2] *= 0.5
-            if shape_1[2] % 2 == 0 and start + batch >= kx:
-                yz[-1] *= 0.5
-            product = yz[:, kz[:, None], ky] * xp.asarray(otf[block])
-            del yz
-            remote = xp.zeros((len(product), nz, ny), dtype=product.dtype)
-            remote[:, kz[:, None], ky] = product
-            del product
-            yz = xp.fft.fftshift(xp.fft.ifft2(remote), axes=(1, 2))
-            del remote
-            frequencies = xp.arange(len(yz))[:, None, None]
-            coords = xp.broadcast_arrays(frequencies, points.z, points.y)
-            samples = ndimage.map_coordinates(
-                yz, xp.stack(coords), order=1, mode="grid-constant", prefilter=False
-            )
-            lines[..., block] = samples.transpose(1, 2, 0)
-            del yz, samples
+        transfer = xp.array(otf[block])
+        # Split shared O1 Nyquist bins once on expansion onto the O2 grid.
+        if shape_1[0] % 2 == 0:
+            transfer[:, [0, -1]] *= 0.5
+        if shape_1[1] % 2 == 0:
+            transfer[:, :, [0, -1]] *= 0.5
+        if shape_1[2] % 2 == 0 and start + batch >= kx:
+            transfer[-1] *= 0.5
+        frequencies = xp.arange(len(transfer))[:, None, None]
+        for i, sheet in enumerate(illumination):
+            # A single widefield excitation serves every detector position.
+            positions = slice(None) if len(illumination) == 1 else slice(i, i + 1)
+            with _uncached_fft():
+                yz = xp.pad(source[block] * sheet, [(0, 0), *pad[:2]])
+                yz = xp.fft.fft2(xp.fft.ifftshift(yz, axes=(1, 2)))
+                remote = xp.zeros((len(transfer), nz, ny), dtype=yz.dtype)
+                remote[:, kz[:, None], ky] = yz[:, kz[:, None], ky] * transfer
+                del yz
+                yz = xp.fft.fftshift(xp.fft.ifft2(remote), axes=(1, 2))
+                del remote
+                coords = xp.broadcast_arrays(frequencies, points.z, points.y[positions])
+                samples = ndimage.map_coordinates(
+                    yz, xp.stack(coords), order=1, mode="grid-constant", prefilter=False
+                )
+                lines[positions, :, block] = samples.transpose(1, 2, 0)
+                del yz, samples
+        del transfer
     del source
     rows = xp.arange(points.y.shape[1])[:, None]
     coords = xp.stack(xp.broadcast_arrays(rows, points.x))
@@ -672,8 +670,11 @@ def o3_scan(
     pitch = p["fine_spacing_um"]
     mag = p["remote_magnification"]
     theta = xp.deg2rad(p["angle_deg"])
-    rows, columns = _sensor_axes(config)
-    scans = (0.0,) if scan_step_um is None else scan_axes(scene, config, scan_step_um).s
+    if scan_step_um is None:
+        rows, columns = _sensor_axes(config)
+        scans = xp.zeros(1)
+    else:
+        scans, rows, columns = scan_axes(scene, config, scan_step_um)
     corner = ObliqueSRX(scans[-1], rows[-1], columns[-1]).to_cartesian(theta)
     # Cover every detector-to-source displacement throughout the sweep.
     shape_1 = tuple(
@@ -684,23 +685,21 @@ def o3_scan(
     otf, bins, scale = _o3_transfer(
         config, emission_nm, shape_1, shape_2, dm_zernike_um
     )
-    for sample_y, fluorescence in _excited_objects(
-        scene, config, excitation_nm, scan_step_um, widefield
-    ):
-        # Widefield uses the same fluorescence for every focal plane.
-        positions = xp.asarray(scans if widefield else (sample_y,))
-        grid = ObliqueSRX(-positions[:, None], rows[None, :], columns)
-        points = CartesianZYX(
-            *(
-                n // 2 + v * mag / pitch
-                for n, v in zip(shape_2, grid.to_cartesian(theta), strict=True)
-            )
+    illumination = _illumination(scene, config, excitation_nm, scans, widefield)
+    grid = ObliqueSRX(-scans[:, None], rows[None, :], columns)
+    points = CartesianZYX(
+        *(
+            n // 2 + v * mag / pitch
+            for n, v in zip(shape_2, grid.to_cartesian(theta), strict=True)
         )
-        planes = _o3_images(fluorescence, otf, bins, shape_1, shape_2, points)
-        for position, rates in zip(positions, planes, strict=True):
-            yield OpticalPlane(
-                -float(position), rows, columns, xp.maximum(rates, 0) * scale
-            )
+    )
+    planes = _o3_images(
+        xp.asarray(scene.density), illumination, otf, bins, shape_1, shape_2, points
+    )
+    for position, rates in zip(scans, planes, strict=True):
+        yield OpticalPlane(
+            -float(position), rows, columns, xp.maximum(rates, 0) * scale
+        )
 
 
 def _sample_tilted_field(
