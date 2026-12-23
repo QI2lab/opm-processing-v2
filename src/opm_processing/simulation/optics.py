@@ -119,17 +119,16 @@ def pupil_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
     axes, psf : tuple
         Scan, tilted row and X coordinates in µm and intensity in inverse µm².
     """
-    axes, model, f_row = _pupil_grid(
-        config, emission_nm, vec_corr="total", condition="sine"
-    )
+    axes, model = _pupil_grid(config, emission_nm, vec_corr="total", condition="sine")
+    f_row = _row_frequency(model, config["microscope"]["angle_deg"])
     pupil = model._gen_pupil()
     return axes, _propagate_pupils(axes, model, f_row, pupil[None])
 
 
 def _pupil_grid(
     config: Mapping, emission_nm: float, *, vec_corr: str, condition: str
-) -> tuple[Axes, HanserPSF, xp.ndarray]:
-    """Build the O1 pupil grid and the spatial frequency along a tilted row."""
+) -> tuple[Axes, HanserPSF]:
+    """Build the O1 pupil and the sampling grid for the point response."""
     from pyotf.otf import HanserPSF
 
     p = config["microscope"]
@@ -154,11 +153,26 @@ def _pupil_grid(
         condition=condition,
         xp=xp,
     )
-    # Use pyOTF's own unshifted pupil and spatial frequencies in cycles/µm.
     model._gen_kr()
-    fy = model._k[:, None]
-    f_row = fy * xp.cos(theta) + model._kz * xp.sin(theta)
-    return (scan, rows, x), model, f_row
+    return (scan, rows, x), model
+
+
+def _row_frequency(model: HanserPSF, angle_deg: float) -> xp.ndarray:
+    """Project pyOTF's pupil frequencies onto a tilted row, in cycles/µm."""
+    theta = xp.deg2rad(angle_deg)
+    return model._k[:, None] * xp.cos(theta) + model._kz * xp.sin(theta)
+
+
+def _glass_index(wavelength_um: float) -> float:
+    """Evaluate OHARA's S-LAM2 Sellmeier dispersion at the emission wavelength."""
+    # https://oharacorp.com/wp-content/uploads/2025/04/eslam02.pdf
+    w2 = wavelength_um**2
+    return (
+        1
+        + 1.77130000 * w2 / (w2 - 0.00976652444)
+        + 0.195814230 * w2 / (w2 - 0.0412718628)
+        + 1.19487834 * w2 / (w2 - 110.458122)
+    ) ** 0.5
 
 
 def _propagate_pupils(

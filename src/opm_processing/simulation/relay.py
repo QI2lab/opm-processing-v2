@@ -10,7 +10,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.optics import _propagate_pupils, _pupil_grid
+from opm_processing.simulation.optics import (
+    _glass_index,
+    _propagate_pupils,
+    _pupil_grid,
+    _row_frequency,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,18 +23,6 @@ if TYPE_CHECKING:
     from pyotf.otf import HanserPSF
 
     from opm_processing.simulation.optics import Axes
-
-
-def _glass_index(wavelength_um: float) -> float:
-    """Evaluate OHARA's S-LAM2 Sellmeier dispersion at the emission wavelength."""
-    # https://oharacorp.com/wp-content/uploads/2025/04/eslam02.pdf
-    w2 = wavelength_um**2
-    return (
-        1
-        + 1.77130000 * w2 / (w2 - 0.00976652444)
-        + 0.195814230 * w2 / (w2 - 0.0412718628)
-        + 1.19487834 * w2 / (w2 - 110.458122)
-    ) ** 0.5
 
 
 def _relay_pupils(model: HanserPSF, f_row: xp.ndarray, angle_deg: float) -> xp.ndarray:
@@ -92,8 +85,8 @@ def three_objective_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.n
         Scan, tilted row and X coordinates in µm and intensity in inverse µm².
         Equal dipole weights cancel in the common focal-plane normalization.
     """
-    axes, model, f_row = _pupil_grid(
-        config, emission_nm, vec_corr="none", condition="none"
-    )
-    pupils = _relay_pupils(model, f_row, config["microscope"]["angle_deg"])
+    axes, model = _pupil_grid(config, emission_nm, vec_corr="none", condition="none")
+    angle = config["microscope"]["angle_deg"]
+    f_row = _row_frequency(model, angle)
+    pupils = _relay_pupils(model, f_row, angle)
     return axes, _propagate_pupils(axes, model, f_row, pupils)
