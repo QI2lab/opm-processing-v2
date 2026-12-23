@@ -11,7 +11,9 @@ from opm_processing.simulation.backend import PPoly, sparse, xp
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from opm_processing.simulation.optics import OpticalPlane
+    from opm_processing.simulation.optics import CartesianPlane, OpticalPlane
+
+    SensorPlane = CartesianPlane | OpticalPlane
 
 ScanMode = Literal["mirror", "stage"]
 AcquisitionMode = Literal[ScanMode, "projection"]
@@ -73,13 +75,13 @@ def bin_sensor_pixels(values: xp.ndarray, camera: Camera) -> xp.ndarray:
     return values
 
 
-def bin_photon_rate(plane: OpticalPlane, camera: Camera) -> xp.ndarray:
+def bin_photon_rate(plane: SensorPlane, camera: Camera) -> xp.ndarray:
     """Sum the optical photon rates over the sensor pixel footprints."""
     return bin_sensor_pixels(plane.photons_per_ms, camera)
 
 
 def capture(
-    plane: OpticalPlane, camera: Camera, *, exposure_ms: float, rng: xp.random.Generator
+    plane: SensorPlane, camera: Camera, *, exposure_ms: float, rng: xp.random.Generator
 ) -> xp.ndarray:
     """Sum rates over each pixel, integrate for the shutter interval and digitize."""
     if not xp.isfinite(exposure_ms) or exposure_ms <= 0:
@@ -89,7 +91,7 @@ def capture(
 
 
 def capture_scan(
-    planes: Sequence[OpticalPlane],
+    planes: Sequence[SensorPlane],
     camera: Camera,
     *,
     exposure_ms: float,

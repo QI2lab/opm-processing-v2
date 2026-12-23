@@ -10,12 +10,13 @@ from pyotf.otf import HanserPSF
 from pyotf.utils import easy_fft
 
 from opm_processing.simulation.backend import xp
+from opm_processing.simulation.coordinates import ObliqueSRX
 from opm_processing.simulation.optics import _glass_index, _pupil_grid, _row_frequency
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from opm_processing.simulation.optics import Axes
+    from opm_processing.simulation.optics import Response
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ class RemotePupil:
 
     o2: HanserPSF
     channels: xp.ndarray
-    axes_1_um: Axes
+    axes_1_um: ObliqueSRX
     magnification: float
     angle_deg: float
     o3_na: float
@@ -100,7 +101,7 @@ def _sample_tilted_field(
 
 def camera_intensity(
     remote: RemotePupil, *, scans: slice = slice(None), full_field: bool = False
-) -> tuple[Axes, xp.ndarray]:
+) -> tuple[tuple[xp.ndarray, xp.ndarray, xp.ndarray], xp.ndarray]:
     """Image the tilted remote field through O3 and its tube lens.
 
     Select scan planes by index on the specimen grid. Return scan position
@@ -145,18 +146,16 @@ def camera_intensity(
     return (scan_1[scans], row_1 * magnification, x_1 * magnification), intensity
 
 
-def relay_psf(
-    config: Mapping, emission_nm: float, *, scan_stride: int = 1
-) -> tuple[Axes, xp.ndarray]:
+def relay_psf(config: Mapping, emission_nm: float, *, scan_stride: int = 1) -> Response:
     """Return the flat-mirror O3 response per fine cell in specimen coordinates.
 
     Sample every `scan_stride` planes about focus. Normalize once over the
     entire in-focus O3 image, before limiting the field to the camera.
     """
     remote = remote_pupil(config, emission_nm)
-    center = len(remote.axes_1_um[0]) // 2
+    center = len(remote.axes_1_um.s) // 2
     scans = slice(center % scan_stride, None, scan_stride)
     (s, r, x), intensity = camera_intensity(remote, scans=scans, full_field=True)
     intensity /= intensity[len(s) // 2].sum()
     magnification = remote.magnification * remote.o3_magnification
-    return (s, r / magnification, x / magnification), intensity
+    return ObliqueSRX(s, r / magnification, x / magnification), intensity

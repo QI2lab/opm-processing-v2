@@ -64,13 +64,14 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     """Check the illuminated point density before sheet excitation and blur."""
     scene = lab_scene_factory("points")
     p = simulation_parameters["microscope"]
-    support = tuple(
-        centered_axis(h, p["fine_spacing_um"]) for h in p["psf_half_extent_zyx_um"]
+    radius_zx = tuple(
+        centered_axis(h, p["fine_spacing_um"])[-1]
+        for h in p["psf_half_extent_zyx_um"][::2]
     )
     z, y, x = scene.axes_zyx_um
     illuminated = xp.zeros_like(scene.density)
     for (bz, by, bx), block in _source_blocks(
-        scene, (0, 0), support, simulation_parameters, profile
+        scene, (0, 0), radius_zx, simulation_parameters, profile
     ):
         indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
         illuminated[indices] = block
@@ -212,7 +213,7 @@ def test_cartesian_point_image(
     for z, plane in zip(cartesian_z_um, scan, strict=True):
         coordinates = xp.broadcast_arrays(
             (z - hz[0]) / pitch,
-            (plane.row_um[:, None] - hy[0]) / pitch,
+            (plane.y_um[:, None] - hy[0]) / pitch,
             (plane.x_um - hx[0]) / pitch,
         )
         response = ndimage.map_coordinates(

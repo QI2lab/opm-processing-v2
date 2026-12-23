@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from opm_processing.simulation.backend import ndimage, signal, special, xp
+from opm_processing.simulation.coordinates import CartesianZYX
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -101,8 +102,8 @@ def cartesian_point_peaks(
 
 def isolated_point_windows(
     centers_xyz_um: xp.ndarray,
-    shape_syx: tuple[int, int, int],
-    spacing_syx_um: tuple[float, float, float],
+    shape_srx: tuple[int, int, int],
+    spacing_srx_um: tuple[float, float, float],
     microscope: Mapping,
 ) -> tuple[tuple[slice, ...], ...]:
     """Locate complete, isolated point responses on the oblique camera grid.
@@ -111,17 +112,18 @@ def isolated_point_windows(
     either image. Reserve one voxel around each response for local background.
     """
     theta = xp.deg2rad(microscope["angle_deg"])
-    spacing = xp.asarray(spacing_syx_um)
-    shape = xp.asarray(shape_syx)
+    spacing = xp.asarray(spacing_srx_um)
+    shape = xp.asarray(shape_srx)
     x, y, z = centers_xyz_um.T
-    positions = xp.column_stack((y - z / xp.tan(theta), z / xp.sin(theta), x))
+    positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
     centers = xp.rint(positions / spacing + (shape - 1) / 2).astype(int)
 
     # One fine cell each for point deposition and optical interpolation.
     pitch = microscope["fine_spacing_um"]
     extent = xp.asarray(microscope["psf_half_extent_zyx_um"])
     dz, dy, dx = (xp.ceil(extent / pitch) + 2) * pitch
-    support = xp.stack((dy + dz / xp.tan(theta), dz / xp.sin(theta), dx))
+    corner = CartesianZYX(-dz, dy, dx).to_oblique(theta)
+    support = xp.abs(xp.stack(corner))
     radius = xp.ceil(support / spacing).astype(int)
     outer = radius + 1
     complete = xp.all((centers >= outer) & (centers + outer < shape), axis=1)
@@ -164,7 +166,7 @@ def _first_half_crossing(curve: xp.ndarray, frequency: xp.ndarray) -> float | No
 
 
 def mtf_profiles(
-    mtf: xp.ndarray, spacing_syx_um: tuple[float, float, float]
+    mtf: xp.ndarray, spacing_srx_um: tuple[float, float, float]
 ) -> dict[str, tuple[xp.ndarray, xp.ndarray, float | None]]:
     """Return native-axis frequency (cycles/µm), modulation and first MTF50.
 
@@ -174,7 +176,7 @@ def mtf_profiles(
     profiles = {}
     lines = (mtf[:, 0, 0], mtf[0, :, 0], mtf[0, 0, :])
     for name, line, pitch in zip(
-        ("scan", "row", "x"), lines, spacing_syx_um, strict=True
+        ("scan", "row", "x"), lines, spacing_srx_um, strict=True
     ):
         frequency = xp.fft.rfftfreq(line.size, d=pitch)
         curve = line[: frequency.size]
@@ -184,15 +186,15 @@ def mtf_profiles(
 
 def mtf50_areas(
     mtf: xp.ndarray,
-    spacing_syx_um: tuple[float, float, float],
+    spacing_srx_um: tuple[float, float, float],
     *,
     angular_intervals: int = 720,
     radial_intervals: int = 400,
 ) -> dict[str, float]:
-    """Measure central XY, XZ and YZ areas in (cycles/µm)² on the native grid.
+    """Measure central XR, XS and RS areas in (cycles/µm)² on the native grid.
 
-    Use the odd-sized, unshifted grid from `mean_point_mtf`. X is the camera
-    column, Y the tilted row and Z the scan. Follow each ray from DC to its
+    Use the odd-sized, unshifted grid from `mean_point_mtf`. The result keys
+    xy, xz and yz denote XR, XS and RS respectively. Follow each ray from DC to its
     first half-contrast crossing or the last sampled frequency. Integrate
     half the squared radius over angle, excluding disconnected lobes.
     """
@@ -204,12 +206,12 @@ def mtf50_areas(
         crossing = _first_half_crossing(ray, fraction)
         return 1.0 if crossing is None else crossing
 
-    ds, dy, dx = spacing_syx_um
+    ds, dr, dx = spacing_srx_um
     areas = {}
     for name, cut, pitch in (
-        ("xy", mtf[0], (dy, dx)),
+        ("xy", mtf[0], (dr, dx)),
         ("xz", mtf[:, 0, :], (ds, dx)),
-        ("yz", mtf[:, :, 0], (ds, dy)),
+        ("yz", mtf[:, :, 0], (ds, dr)),
     ):
         shape = xp.asarray(cut.shape)
         center = (shape // 2)[:, None]

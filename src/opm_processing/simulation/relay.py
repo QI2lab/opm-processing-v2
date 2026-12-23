@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from pyotf.otf import HanserPSF
 
-    from opm_processing.simulation.optics import Axes
+    from opm_processing.simulation.optics import Response
 
 
 def _relay_pupils(model: HanserPSF, f_row: xp.ndarray, angle_deg: float) -> xp.ndarray:
@@ -69,7 +69,7 @@ def _relay_pupils(model: HanserPSF, f_row: xp.ndarray, angle_deg: float) -> xp.n
     return pupils
 
 
-def three_objective_psf(config: Mapping, emission_nm: float) -> tuple[Axes, xp.ndarray]:
+def three_objective_psf(config: Mapping, emission_nm: float) -> Response:
     """Return the isotropic emitter's detection PSF on the simulator's scan grid.
 
     Parameters

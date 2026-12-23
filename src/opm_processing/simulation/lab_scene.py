@@ -7,6 +7,7 @@ from itertools import product
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.simulation.backend import xp
+from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -22,7 +23,7 @@ class LabScene:
     meridian tubes. All ROIs share the same density and laboratory origin.
     """
 
-    axes_zyx_um: tuple[xp.ndarray, ...]
+    axes_zyx_um: CartesianZYX
     density: xp.ndarray
     centers_xyz_um: xp.ndarray
     roi_z_um: xp.ndarray
@@ -50,7 +51,8 @@ def _point_layout(
     lower = xp.maximum(-half, (-half - scan) / cosine)
     upper = xp.minimum(half, (half - scan) / cosine)
     row = xp.random.default_rng(layout["point_seed"]).uniform(lower, upper, size=count)
-    return xp.column_stack((x, scan + row * cosine, row * xp.sin(theta)))
+    point = ObliqueSRX(scan, row, x).to_cartesian(theta)
+    return xp.column_stack((point.x, point.y, point.z))
 
 
 def _sphere_layout(
@@ -133,9 +135,11 @@ def specimen_density(
     spacing: float,
     half_extent_zyx_um: Sequence[float],
     features: Mapping,
-) -> tuple[tuple[xp.ndarray, ...], xp.ndarray, Mapping]:
+) -> tuple[CartesianZYX, xp.ndarray, Mapping]:
     """Build the shared ZYX specimen and its landmarks before optical simulation."""
-    axes = tuple(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
+    axes = CartesianZYX(
+        *(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
+    )
     if kind == "points":
         density = point_sources(axes, features["centers_xyz_um"])
     elif kind == "line-pairs":
