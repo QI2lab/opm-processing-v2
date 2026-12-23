@@ -404,10 +404,17 @@ def optical_scan(
     for (z, y, x), density in _source_blocks(scene, roi_zx, support, config, profile):
         left = int(columns.searchsorted(x[0] + hx[0] - pitch))
         right = int(columns.searchsorted(x[-1] + hx[-1] + pitch, side="right"))
-        for k in xp.flatnonzero(density.any(axis=(1, 2))).tolist():
+        layers = xp.flatnonzero(density.any(axis=(1, 2)))
+        # Keep the translated O3 support and its adjacent interpolation cells.
+        centers = z[layers] / xp.sin(theta)
+        first = rows.searchsorted(centers + hr[0] - pitch)
+        last = rows.searchsorted(centers + hr[-1] + pitch, side="right")
+        for k, start, stop in xp.stack((layers, first, last), axis=1).tolist():
+            if start == stop:
+                continue
             _image_layer(
-                rates[:, :, left:right],
-                (scans, rows, columns[left:right]),
+                rates[:, start:stop, left:right],
+                (scans, rows[start:stop], columns[left:right]),
                 density[k],
                 (z[k], y, x),
                 response,
