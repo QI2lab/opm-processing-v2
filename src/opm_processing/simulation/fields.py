@@ -13,13 +13,17 @@ from pyotf.otf import HanserPSF
 from pyotf.utils import cart2pol, easy_fft
 from pyotf.zernike import fringe2degrees, zernike
 
-from opm_processing.simulation.backend import gpu, to_host, xp
-from opm_processing.simulation.coordinates import ObliqueSRX
+from opm_processing.simulation.backend import gpu, ndimage, to_host, xp
+from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
+from opm_processing.simulation.lab_scene import centered_axis
 from opm_processing.simulation.optics import (
+    OpticalPlane,
     _glass_index,
     _psf_grid,
     _pupil_grid,
     _row_frequency,
+    _sample_cartesian,
+    _sensor_axes,
     light_sheet,
     scan_axes,
 )
@@ -273,13 +277,8 @@ def cartesian_psf(
     return intensity
 
 
-def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> np.ndarray:
-    """Return the 3D intensity OTF in real-FFT order in host memory.
-
-    Pass the unshifted complex channels used by `cartesian_psf`. Only the
-    pyOTF defocus calculation is batched. The transform covers the full
-    intensity PSF at the objective's isotropic pitch.
-    """
+def _psf_volume(objective: HanserPSF, channels: xp.ndarray) -> np.ndarray:
+    """Reconstruct the full isotropic intensity PSF in batches of pyOTF depths."""
     n = objective.size
     z_um = (xp.arange(n) - n // 2) * objective.res
     # Stage completed batches in host RAM until the full 3D transform.
@@ -290,12 +289,22 @@ def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> np.ndarray:
         psf[planes] = to_host(
             cartesian_psf(objective, channels, z_um[planes]).astype(xp.float32)
         )
+    return psf
+
+
+def _intensity_otf(psf: np.ndarray) -> np.ndarray:
+    """Transform the centered intensity PSF and return the OTF in host memory."""
     psf = xp.fft.ifftshift(xp.asarray(psf))
     with _uncached_fft():
         otf = xp.fft.rfftn(psf)
         del psf
         otf = to_host(otf)
     return otf
+
+
+def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> np.ndarray:
+    """Return the 3D intensity OTF of the unshifted pupil channels in real-FFT order."""
+    return _intensity_otf(_psf_volume(objective, channels))
 
 
 def _remote_spectrum(spectrum: xp.ndarray, size: int) -> xp.ndarray:
@@ -371,6 +380,34 @@ def _image_from_spectrum(
     return image
 
 
+def _fluorescence_spectra(
+    scene: LabScene,
+    config: Mapping,
+    size: int,
+    excitation_nm: float,
+    scan_step_um: float | None,
+    widefield: bool,
+) -> Iterator[tuple[float, np.ndarray]]:
+    """Transform the 3D specimen under widefield or fixed light-sheet excitation."""
+    z, y, _ = scene.axes_zyx_um
+    positions = (0.0,)
+    if not widefield and scan_step_um is not None:
+        positions = scan_axes(scene, config, scan_step_um).s
+    for sample_y in positions:
+        if widefield:
+            fluorescence = xp.asarray(scene.density, dtype=xp.float32)
+        else:
+            sheet = light_sheet(
+                y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
+            )
+            fluorescence = xp.asarray(scene.density) * sheet[..., None]
+            del sheet
+        spectrum = to_host(_object_spectrum(fluorescence, size))
+        del fluorescence
+        yield float(sample_y), spectrum
+        del spectrum
+
+
 def relay_scan(
     scene: LabScene,
     config: Mapping,
@@ -392,7 +429,6 @@ def relay_scan(
     magnified volume at the original grid pitch. The optional O1 detector
     records irradiance at Z1 = 0 from the same excited volume.
     """
-    z, y, _ = scene.axes_zyx_um
     shape = scene.density.shape
     # The optical transfer stays fixed as the sample moves.
     pupil = o1_pupil(config, emission_nm, object_shape=shape)
@@ -406,26 +442,104 @@ def relay_scan(
     otf_2 = cartesian_otf(remote.o2, remote.channels)
     del remote
 
-    positions = (0.0,)
-    if not widefield and scan_step_um is not None:
-        positions = scan_axes(scene, config, scan_step_um).s
-    for sample_y in positions:
-        if widefield:
-            fluorescence = xp.asarray(scene.density, dtype=xp.float32)
-        else:
-            sheet = light_sheet(
-                y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
-            )
-            fluorescence = xp.asarray(scene.density) * sheet[..., None]
-            del sheet
-        spectrum = to_host(_object_spectrum(fluorescence, size))
-        del fluorescence
+    for sample_y, spectrum in _fluorescence_spectra(
+        scene, config, size, excitation_nm, scan_step_um, widefield
+    ):
         image_1 = None
         if include_o1:
             image_1 = _image_from_spectrum(xp.array(spectrum), otf_1, focal_shape)[0]
         image_2 = _image_from_spectrum(xp.asarray(spectrum), otf_2, shape)
         del spectrum
-        yield float(sample_y), image_1, image_2
+        yield sample_y, image_1, image_2
+
+
+def _o3_model(o2: HanserPSF, na: float, size: int) -> HanserPSF:
+    """Model the glass-tipped AMS-AGY v1 at its focal plane (doi:10.5281/zenodo.14339989)."""
+    return HanserPSF(
+        wl=o2.wl,
+        na=na,
+        ni=_glass_index(o2.wl),
+        res=o2.res,
+        size=size,
+        zrange=[0.0],
+        vec_corr="none",
+        condition="sine",
+        xp=xp,
+    )
+
+
+def _o3_channels(remote: O2Pupil, p: Mapping) -> xp.ndarray:
+    """Apply O3's coherent transfer to the complex O2 point response."""
+    o2 = remote.o2
+    o3 = _o3_model(o2, p["o3_na"], o2.size)
+    # Tangential frequencies are continuous across the tilted air/glass face.
+    row = _row_frequency(o2, p["angle_deg"])
+    frequencies = xp.stack(xp.broadcast_arrays(row, o2._k[None, :]))
+    indices = o3.size // 2 + frequencies * (o3.size * o3.res)
+    with _uncached_fft():
+        transfer = ndimage.map_coordinates(o3.OTFa[0, 0], indices, order=1)
+    # Only rays travelling into the glass reach O3 (Sapoznik et al., Appendix 2).
+    theta = xp.deg2rad(p["angle_deg"])
+    normal = o2._kz * xp.cos(theta) - o2._k[:, None] * xp.sin(theta)
+    return remote.channels * (transfer * (normal > 0))
+
+
+def _o3_plane(volume: np.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
+    """Sample O3's focal plane on the magnified Cartesian grid in remote space."""
+    pitch = p["fine_spacing_um"]
+    axes = CartesianZYX(*((xp.arange(n) - n // 2) * pitch for n in volume.shape))
+    remote = ObliqueSRX(*(v * p["remote_magnification"] for v in grid))
+    points = remote.to_cartesian(xp.deg2rad(p["angle_deg"]))
+    return _sample_cartesian(xp.asarray(volume), axes, points, pitch)
+
+
+def o3_scan(
+    scene: LabScene,
+    config: Mapping,
+    *,
+    excitation_nm: float,
+    emission_nm: float,
+    scan_step_um: float | None = None,
+    widefield: bool = False,
+    dm_zernike_um: xp.ndarray | None = None,
+) -> Iterator[OpticalPlane]:
+    """Yield fine-grid photon rates at the tube lens detector for camera.capture_scan.
+
+    The three objectives act coherently on each point. The resulting intensity
+    OTF acts once on the illuminated specimen. The sensor axes use the specimen
+    pixel pitch calibrated from the relay and tube lens magnifications.
+    Omit the step for a single centered frame. Widefield gives one frame
+    under uniform excitation. A scan moves the sample by minus the scan coordinate.
+    """
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    pupil = o1_pupil(config, emission_nm, object_shape=scene.density.shape)
+    size = pupil.shape[-1]
+    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
+    del pupil
+    psf = _psf_volume(remote.o2, _o3_channels(remote, p))
+    del remote
+
+    # Integrate the full tilted point response before limiting it to the sensor.
+    half = size * pitch / 2
+    r = centered_axis(xp.hypot(half, half), pitch)
+    x = centered_axis(half, pitch)
+    total = _o3_plane(psf, ObliqueSRX(0.0, r[:, None], x), p).sum(dtype=xp.float64)
+    scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
+    otf = _intensity_otf(psf)
+    del psf
+
+    rows, columns = _sensor_axes(config)
+    # Keep displacements to every source inside the nonperiodic part of the PSF.
+    valid_shape = tuple(size - n for n in scene.density.shape)
+    for sample_y, spectrum in _fluorescence_spectra(
+        scene, config, size, excitation_nm, scan_step_um, widefield
+    ):
+        volume = _image_from_spectrum(xp.asarray(spectrum), otf, valid_shape)
+        grid = ObliqueSRX(-sample_y, rows[:, None], columns)
+        rates = _o3_plane(volume, grid, p)
+        del spectrum, volume
+        yield OpticalPlane(-sample_y, rows, columns, xp.maximum(rates, 0) * scale)
 
 
 def _sample_tilted_field(
@@ -459,22 +573,11 @@ def camera_intensity(
     scan_1, row_1, x_1 = remote.axes_1_um
     indices = xp.arange(len(scan_1))[scans] + (o2.size - len(scan_1)) // 2
     f_row_2 = _row_frequency(o2, remote.angle_deg)
-    # AMS-AGY v1 specifications, https://doi.org/10.5281/zenodo.14339989
     # Use the square O3 field for the coherent transform before cropping X.
     size = max(len(row_1), len(x_1))
     if full_field:
         row_1 = x_1 = (xp.arange(size) - size // 2) * o2.res / remote.magnification
-    o3 = HanserPSF(
-        wl=o2.wl,
-        na=remote.o3_na,
-        ni=_glass_index(o2.wl),
-        res=o2.res,
-        size=size,
-        zrange=[0.0],
-        vec_corr="none",
-        condition="sine",
-        xp=xp,
-    )
+    o3 = _o3_model(o2, remote.o3_na, size)
     o3._gen_kr()
     aperture = o3._gen_pupil()
     crop = tuple(

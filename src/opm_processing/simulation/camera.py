@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, Self
 from opm_processing.simulation.backend import PPoly, sparse, xp
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping
 
     from opm_processing.simulation.optics import CartesianPlane, OpticalPlane
 
@@ -91,7 +91,7 @@ def capture(
 
 
 def capture_scan(
-    planes: Sequence[SensorPlane],
+    planes: Iterable[SensorPlane],
     camera: Camera,
     *,
     exposure_ms: float,
