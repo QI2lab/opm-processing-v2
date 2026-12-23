@@ -289,6 +289,8 @@ def _psf_volume(
     objective: HanserPSF,
     channels: xp.ndarray,
     shape: tuple[int, int, int] | None = None,
+    *,
+    batch: int = 50,
 ) -> np.ndarray:
     """Reconstruct the full isotropic intensity PSF in batches of pyOTF depths."""
     n = objective.size
@@ -297,7 +299,6 @@ def _psf_volume(
     y, x = n // 2 - ny // 2, n // 2 - nx // 2
     # pyOTF propagates square planes. Keep only the required Cartesian support.
     psf = np.empty((nz, ny, nx), dtype=np.float32)
-    batch = max(1, 50_000_000 // n**2)
     for start in range(0, nz, batch):
         planes = slice(start, start + batch)
         psf[planes] = to_host(
@@ -652,7 +653,7 @@ def o3_scan(
     channels = _o3_channels(remote, p)
     objective = remote.o2
     del remote
-    psf = _psf_volume(objective, channels, shape_2)
+    psf = _psf_volume(objective, channels, shape_2, batch=3)
     del channels, objective
     _release_buffers()
 
