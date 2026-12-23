@@ -6,7 +6,7 @@ import pytest
 from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
 
 from opm_processing.simulation.backend import ndimage, xp
-from opm_processing.simulation.fields import relay_psf
+from opm_processing.simulation.fields import camera_intensity, relay_psf, remote_pupil
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
     _source_blocks,
@@ -14,7 +14,6 @@ from opm_processing.simulation.optics import (
     detection_psf,
     illumination_profile,
     light_sheet,
-    oblique_psf,
     point_photon_rates,
     render_scan,
     sheet_geometry,
@@ -104,34 +103,26 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
 def test_oblique_psf_is_centered(simulation_parameters, nm):
-    """The detection peak is at the physical origin on all three oblique axes."""
-    axes, psf = oblique_psf(simulation_parameters, nm)
+    """The relay peaks at the origin and its full in-focus O3 image sums to one."""
+    axes, psf = relay_psf(simulation_parameters, nm)
     peak = xp.unravel_index(xp.argmax(psf), psf.shape)
     for axis, index in zip(axes, peak, strict=True):
         assert len(axis) == 2 * index + 1
         assert axis[index] == 0
-    xp.testing.assert_allclose(psf, psf[..., ::-1], atol=1e-5 * float(psf.max()))
+    assert xp.allclose(psf, psf[..., ::-1], rtol=1e-7, atol=1e-5 * psf.max())
+    xp.testing.assert_allclose(psf[peak[0]].sum(), 1, rtol=1e-6)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
 def test_psf_normalization_independent_of_width(simulation_parameters, nm):
-    """A narrower field collects less light at the same peak intensity."""
-    p = simulation_parameters["microscope"]
-    pitch = p["fine_spacing_um"]
-
-    def focal_plane(width):
-        half = (width // 2) * pitch
-        extent = (p["psf_half_extent_zyx_um"][0], half, half)
-        microscope = dict(p, psf_half_extent_zyx_um=extent)
-        config = dict(simulation_parameters, microscope=microscope)
-        (_, rows, _), psf = oblique_psf(config, nm)
-        # At tilted row zero the scan and X axes span the Cartesian focal plane.
-        return psf[:, len(rows) // 2, :]
-
-    small, large = focal_plane(15), focal_plane(101)
+    """Cropping the O3 image at focus collects less light at the same peak."""
+    remote = remote_pupil(simulation_parameters, nm)
+    center = len(remote.axes_1_um[0]) // 2
+    focus = slice(center, center + 1)
+    _, small = camera_intensity(remote, scans=focus)
+    _, large = camera_intensity(remote, scans=focus, full_field=True)
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
-    assert large.sum() * pitch**2 <= 1
 
 
 @pytest.fixture(scope="module")
