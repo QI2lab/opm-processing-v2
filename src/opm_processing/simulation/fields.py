@@ -1,4 +1,4 @@
-"""Complex point response through O1, the conjugate mirror, O2 and tilted O3."""
+"""Cartesian fluorescence imaging and complex point responses through the relay."""
 
 from __future__ import annotations
 
@@ -25,10 +25,19 @@ if TYPE_CHECKING:
     from opm_processing.simulation.optics import Response
 
 
-def o1_model(config: Mapping, emission_nm: float) -> HanserPSF:
-    """Build O1 on a frequency grid conjugate to O2 at equal image pitches."""
+def o1_model(
+    config: Mapping, emission_nm: float, *, object_shape: tuple[int, ...] | None = None
+) -> HanserPSF:
+    """Build O1 on a frequency grid conjugate to O2 at equal image pitches.
+
+    For a centered volume, include every possible object-to-image displacement
+    within its field before rounding up to a conjugate grid size.
+    """
     p = config["microscope"]
-    _, width = _psf_grid(p, emission_nm)
+    if object_shape is None:
+        _, width = _psf_grid(p, emission_nm)
+    else:
+        width = 2 * max(object_shape) - 1
     # Conjugate frequencies satisfy f2 = f1 / M. With equal image pitches
     # the pupil grid lengths must therefore satisfy N2 / N1 = M exactly.
     multiple = Fraction(p["remote_magnification"]).limit_denominator().denominator
@@ -187,6 +196,68 @@ def cartesian_psf(
         model.apply_pupil(channel)
         intensity += model.PSFi
     return intensity
+
+
+def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> xp.ndarray:
+    """Return the 3D intensity OTF in real-FFT order on the objective grid.
+
+    Pass the unshifted complex channels used by `cartesian_psf`. Only the
+    pyOTF defocus calculation is batched. The transform covers the full
+    intensity PSF at the objective's isotropic pitch.
+    """
+    n = objective.size
+    z_um = (xp.arange(n) - n // 2) * objective.res
+    psf = xp.empty((n, n, n), dtype=xp.float32)
+    batch = 50
+    for start in range(0, n, batch):
+        planes = slice(start, start + batch)
+        psf[planes] = cartesian_psf(objective, channels, z_um[planes])
+    return xp.fft.rfftn(xp.fft.ifftshift(psf))
+
+
+def _remote_spectrum(spectrum: xp.ndarray, size: int) -> xp.ndarray:
+    """Place O1 bins at their conjugate O2 frequencies, preserving DC.
+
+    The real FFT stores both frequency signs in Z and Y and only the
+    nonnegative half in X. On expansion, an even grid's Nyquist sample
+    is shared equally between the two now-distinct signed frequencies.
+    """
+    n = spectrum.shape[0]
+    spectrum = xp.fft.fftshift(spectrum, axes=(0, 1))
+    if n % 2 == 0:
+        spectrum[0] *= 0.5
+        spectrum[:, 0] *= 0.5
+        spectrum[:, :, -1] *= 0.5
+        spectrum = xp.pad(spectrum, ((0, 1), (0, 1), (0, 0)), mode="wrap")
+    before = size // 2 - n // 2
+    after = size - before - spectrum.shape[0]
+    pad = (before, after)
+    return xp.fft.ifftshift(xp.pad(spectrum, (pad, pad, (0, before))), axes=(0, 1))
+
+
+def cartesian_image(
+    fluorescence: xp.ndarray, o1: HanserPSF, otf: xp.ndarray
+) -> xp.ndarray:
+    """Image centered ZYX fluorescence through a single 3D intensity OTF.
+
+    Build `o1` with the fluorescence shape and use `cartesian_otf` for the
+    selected objective. The O2 transfer already includes O1 and the mirror.
+    Apply it directly to the original object's spectrum on the conjugate
+    frequency grid.
+
+    Return the full padded intensity in relative units, centered at n // 2.
+    The original field spans its input dimensions scaled by n / o1.size.
+    """
+    n = otf.shape[0]
+    pad = []
+    for length in fluorescence.shape:
+        before = o1.size // 2 - length // 2
+        pad.append((before, o1.size - length - before))
+    spectrum = xp.fft.rfftn(xp.fft.ifftshift(xp.pad(fluorescence, pad)))
+    if n != o1.size:
+        spectrum = _remote_spectrum(spectrum, n)
+    spectrum *= otf
+    return xp.fft.fftshift(xp.fft.irfftn(spectrum, s=(n, n, n), axes=(0, 1, 2)))
 
 
 def _sample_tilted_field(
