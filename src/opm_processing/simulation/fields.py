@@ -124,7 +124,7 @@ def _apply_dm(
         return pupil
     # The pupil radius and ray coordinates scale together in the relay to the DM.
     k = xp.fft.fftshift(xp.fft.fftfreq(pupil.shape[-1], p["fine_spacing_um"]))
-    r, theta = cart2pol(k[None, :], k[:, None], xp=xp)
+    r, theta = cart2pol(k[:, None], k[None, :], xp=xp)
     rho = r * (emission_nm / 1000) / p["numerical_aperture"]
     modes = zernike(rho, theta, *noll2degrees(active + 1, xp=xp), xp=xp)
     phase = (weights[active, None, None] * modes).sum(axis=0)
