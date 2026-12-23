@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
+import numpy as np
 from pyotf.otf import HanserPSF
 from pyotf.utils import easy_fft
 
-from opm_processing.simulation.backend import gpu, xp
+from opm_processing.simulation.backend import gpu, to_host, xp
 from opm_processing.simulation.coordinates import ObliqueSRX
 from opm_processing.simulation.optics import (
     _glass_index,
@@ -25,6 +26,18 @@ if TYPE_CHECKING:
 
     from opm_processing.simulation.optics import Response
 
+if gpu:
+    from cupyx.scipy.fft import irfftn
+else:
+    from scipy.fft import irfftn
+
+
+def _release_buffers() -> None:
+    """Release unused device and pinned transfer buffers between operations."""
+    if gpu:
+        xp.get_default_memory_pool().free_all_blocks()
+        xp.get_default_pinned_memory_pool().free_all_blocks()
+
 
 @contextmanager
 def _uncached_fft() -> Iterator[None]:
@@ -36,10 +49,11 @@ def _uncached_fft() -> Iterator[None]:
     size = plans.get_size()
     plans.set_size(0)
     try:
+        _release_buffers()
         yield
     finally:
         plans.set_size(size)
-        xp.get_default_memory_pool().free_all_blocks()
+        _release_buffers()
 
 
 def o1_model(
@@ -72,7 +86,9 @@ def o1_model(
     )
 
 
-def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
+def o1_pupil(
+    config: Mapping, emission_nm: float, *, object_shape: tuple[int, ...] | None = None
+) -> xp.ndarray:
     """Return O1's complex pupil for an on-axis point at focus.
 
     The six pyOTF field components have centered (fy, fx) axes in cycles/µm,
@@ -81,7 +97,7 @@ def o1_pupil(config: Mapping, emission_nm: float) -> xp.ndarray:
     """
     # With only z=0, OTFa is the lateral Fourier transform of the focal field.
     with _uncached_fft():
-        return o1_model(config, emission_nm).OTFa[:, 0]
+        return o1_model(config, emission_nm, object_shape=object_shape).OTFa[:, 0]
 
 
 @dataclass(frozen=True)
@@ -219,8 +235,8 @@ def cartesian_psf(
     return intensity
 
 
-def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> xp.ndarray:
-    """Return the 3D intensity OTF in real-FFT order on the objective grid.
+def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> np.ndarray:
+    """Return the 3D intensity OTF in real-FFT order in host memory.
 
     Pass the unshifted complex channels used by `cartesian_psf`. Only the
     pyOTF defocus calculation is batched. The transform covers the full
@@ -228,15 +244,19 @@ def cartesian_otf(objective: HanserPSF, channels: xp.ndarray) -> xp.ndarray:
     """
     n = objective.size
     z_um = (xp.arange(n) - n // 2) * objective.res
-    psf = xp.empty((n, n, n), dtype=xp.float32)
+    # Stage completed batches in host RAM until the full 3D transform.
+    psf = np.empty((n, n, n), dtype=np.float32)
     batch = 50
     for start in range(0, n, batch):
         planes = slice(start, start + batch)
-        psf[planes] = cartesian_psf(objective, channels, z_um[planes])
+        psf[planes] = to_host(
+            cartesian_psf(objective, channels, z_um[planes]).astype(xp.float32)
+        )
+    psf = xp.fft.ifftshift(xp.asarray(psf))
     with _uncached_fft():
-        psf = xp.fft.ifftshift(psf)
         otf = xp.fft.rfftn(psf)
         del psf
+        otf = to_host(otf)
     return otf
 
 
@@ -254,15 +274,17 @@ def _remote_spectrum(spectrum: xp.ndarray, size: int) -> xp.ndarray:
         spectrum[:, 0] *= 0.5
         spectrum[:, :, -1] *= 0.5
         spectrum = xp.pad(spectrum, ((0, 1), (0, 1), (0, 0)), mode="wrap")
-    before = size // 2 - n // 2
-    after = size - before - spectrum.shape[0]
-    pad = (before, after)
-    return xp.fft.ifftshift(xp.pad(spectrum, (pad, pad, (0, before))), axes=(0, 1))
+    # Negative bins index from the end in FFT order. Fill the destination
+    # directly to avoid shifting a second copy of the entire remote grid.
+    bins = xp.arange(-(n // 2), n // 2 + 1)
+    remote = xp.zeros((size, size, size // 2 + 1), dtype=spectrum.dtype)
+    remote[bins[:, None], bins, : spectrum.shape[-1]] = spectrum
+    return remote
 
 
 def cartesian_image(
-    fluorescence: xp.ndarray, o1: HanserPSF, otf: xp.ndarray
-) -> xp.ndarray:
+    fluorescence: np.ndarray | xp.ndarray, o1: HanserPSF, otf: np.ndarray
+) -> np.ndarray:
     """Image centered ZYX fluorescence through a single 3D intensity OTF.
 
     Build `o1` with the fluorescence shape and use `cartesian_otf` for the
@@ -270,7 +292,7 @@ def cartesian_image(
     Apply it directly to the original object's spectrum on the conjugate
     frequency grid.
 
-    Return the full padded intensity in relative units, centered at n // 2.
+    Return the padded intensity in host RAM in relative units, centered at n // 2.
     The original field spans its input dimensions scaled by n / o1.size.
     """
     n = otf.shape[0]
@@ -278,15 +300,19 @@ def cartesian_image(
     for length in fluorescence.shape:
         before = o1.size // 2 - length // 2
         pad.append((before, o1.size - length - before))
+    source = xp.fft.ifftshift(xp.pad(xp.asarray(fluorescence), pad))
     with _uncached_fft():
-        spectrum = xp.fft.rfftn(xp.fft.ifftshift(xp.pad(fluorescence, pad)))
+        spectrum = xp.fft.rfftn(source)
+        del source
     if n != o1.size:
         spectrum = _remote_spectrum(spectrum, n)
-    spectrum *= otf
+        _release_buffers()
+    spectrum *= xp.asarray(otf)
     with _uncached_fft():
-        image = xp.fft.irfftn(spectrum, s=(n, n, n), axes=(0, 1, 2))
+        image = irfftn(spectrum, s=(n, n, n), overwrite_x=True)
         del spectrum
         image = xp.fft.fftshift(image)
+        image = to_host(image)
     return image
 
 
