@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from pyotf.otf import HanserPSF
-from pyotf.utils import easy_fft
+from pyotf.utils import cart2pol, easy_fft
+from pyotf.zernike import noll2degrees, zernike
 
 from opm_processing.simulation.backend import gpu, to_host, xp
 from opm_processing.simulation.coordinates import ObliqueSRX
@@ -111,22 +112,40 @@ class O2Pupil:
     channels: xp.ndarray
 
 
+def _apply_dm(
+    pupil: xp.ndarray, p: Mapping, emission_nm: float, coefficients: xp.ndarray | None
+) -> xp.ndarray:
+    """Apply Noll-ordered wavefront phase in radians at the conjugate O1 pupil."""
+    if coefficients is None:
+        return pupil
+    weights = xp.asarray(coefficients)
+    (active,) = xp.nonzero(weights)
+    if not active.size:
+        return pupil
+    # The pupil radius and ray coordinates scale together in the relay to the DM.
+    k = xp.fft.fftshift(xp.fft.fftfreq(pupil.shape[-1], p["fine_spacing_um"]))
+    r, theta = cart2pol(k[None, :], k[:, None], xp=xp)
+    rho = r * (emission_nm / 1000) / p["numerical_aperture"]
+    modes = zernike(rho, theta, *noll2degrees(active + 1, xp=xp), xp=xp)
+    phase = (weights[active, None, None] * modes).sum(axis=0)
+    return pupil * xp.exp(1j * phase)
+
+
 def o2_pupil(
     config: Mapping,
     emission_nm: float,
     pupil_1: xp.ndarray,
-    dm_phase_rad: xp.ndarray | float = 0.0,
+    dm_zernike_rad: xp.ndarray | None = None,
 ) -> O2Pupil:
     """Relay O1 through a conjugate phase mirror onto O2 at the O1 image pitch.
 
-    The centered DM phase map shares O1's pupil indices. Each index follows
-    the same ray through both relays. Zero padding increases the image field
-    of view by the lateral magnification without changing the pixel pitch.
+    The DM coefficients start at Noll index 1 and specify wavefront phase
+    in radians. A flat mirror passes the complex O1 pupil unchanged.
     """
     p = config["microscope"]
     size = round(pupil_1.shape[-1] * p["remote_magnification"])
     return _relay_to_o2(
-        p, emission_nm, pupil_1, dm_phase_rad, size=size, pitch=p["fine_spacing_um"]
+        p, emission_nm, pupil_1, dm_zernike_rad, size=size, pitch=p["fine_spacing_um"]
     )
 
 
@@ -134,7 +153,7 @@ def _relay_to_o2(
     p: Mapping,
     emission_nm: float,
     pupil_1: xp.ndarray,
-    dm_phase_rad: xp.ndarray | float,
+    dm_zernike_rad: xp.ndarray | None,
     *,
     size: int,
     pitch: float,
@@ -151,7 +170,7 @@ def _relay_to_o2(
         condition="none",
         xp=xp,
     )
-    field = pupil_1 * xp.exp(1j * xp.asarray(dm_phase_rad))
+    field = _apply_dm(pupil_1, p, emission_nm, dm_zernike_rad)
     n = field.shape[-1]
     if o2.size != n:
         before = o2.size // 2 - n // 2
@@ -175,7 +194,7 @@ class RemotePupil(O2Pupil):
 
 
 def remote_pupil(
-    config: Mapping, emission_nm: float, dm_phase_rad: xp.ndarray | float = 0.0
+    config: Mapping, emission_nm: float, dm_zernike_rad: xp.ndarray | None = None
 ) -> RemotePupil:
     """Relay O1's total amplitude response through the DM to the air objective.
 
@@ -189,7 +208,7 @@ def remote_pupil(
         p,
         emission_nm,
         o1.OTFa[:, 0],
-        dm_phase_rad,
+        dm_zernike_rad,
         size=o1.size,
         pitch=o1.res * magnification,
     )
@@ -298,17 +317,30 @@ def cartesian_image(
     Return the padded intensity in host RAM in relative units, centered at n // 2.
     The original field spans its input dimensions scaled by n / o1.size.
     """
-    n = otf.shape[0]
+    return _image_from_spectrum(_object_spectrum(fluorescence, o1.size), otf)
+
+
+def _object_spectrum(fluorescence: np.ndarray | xp.ndarray, size: int) -> xp.ndarray:
+    """Transform the entire excited volume on the centered O1 grid."""
     pad = []
     for length in fluorescence.shape:
-        before = o1.size // 2 - length // 2
-        pad.append((before, o1.size - length - before))
+        before = size // 2 - length // 2
+        pad.append((before, size - length - before))
     source = xp.fft.ifftshift(xp.pad(xp.asarray(fluorescence), pad))
     del fluorescence
     with _uncached_fft():
         spectrum = xp.fft.rfftn(source)
         del source
-    if n != o1.size:
+    return spectrum
+
+
+def _image_from_spectrum(
+    spectrum: xp.ndarray, otf: np.ndarray, shape: tuple[int, ...] | None = None
+) -> np.ndarray:
+    """Form one Cartesian image, optionally retaining just the specimen field."""
+    size = spectrum.shape[0]
+    n = otf.shape[0]
+    if n != size:
         spectrum = _remote_spectrum(spectrum, n)
         _release_buffers()
     spectrum *= xp.asarray(otf)
@@ -316,6 +348,9 @@ def cartesian_image(
         image = irfftn(spectrum, s=(n, n, n), overwrite_x=True)
         del spectrum
         image = xp.fft.fftshift(image)
+        if shape is not None:
+            radii = (round((length // 2) * n / size) for length in shape)
+            image = image[tuple(slice(n // 2 - r, n // 2 + r + 1) for r in radii)]
         image = to_host(image)
     return image
 
@@ -323,31 +358,46 @@ def cartesian_image(
 def relay_scan(
     scene: LabScene,
     config: Mapping,
-    o1: HanserPSF,
-    otf: np.ndarray,
     *,
     excitation_nm: float,
+    emission_nm: float,
     scan_step_um: float,
-) -> Iterator[tuple[float, np.ndarray]]:
-    """Yield sample Y displacement in µm and the corresponding Cartesian ZYX image.
+    dm_zernike_rad: xp.ndarray | None = None,
+    include_o1: bool = False,
+) -> Iterator[tuple[float, np.ndarray | None, np.ndarray]]:
+    """Yield sample Y displacement in µm, optional O1 image and O2 remote image.
 
-    Translate the sample through the fixed sheet in the laboratory frame.
-    The shift-invariant relay images each excited volume in specimen coordinates,
-    so the same voxel tracks the same location throughout the scan.
+    Each step excites the specimen once in the fixed sheet. The O1 pupil
+    passes through the conjugate DM to O2. Set `include_o1` to also image
+    the pre-DM pupil. Both ZYX volumes stay in specimen coordinates.
     """
     z, y, _ = scene.axes_zyx_um
-    n = otf.shape[0]
-    radii = (round((length // 2) * n / o1.size) for length in scene.density.shape)
-    field = tuple(slice(n // 2 - r, n // 2 + r + 1) for r in radii)
+    shape = scene.density.shape
+    # The optical transfer stays fixed as the sample moves.
+    pupil = o1_pupil(config, emission_nm, object_shape=shape)
+    size = pupil.shape[-1]
+    if include_o1:
+        o1 = o1_model(config, emission_nm, object_shape=shape)
+        otf_1 = cartesian_otf(o1, xp.fft.ifftshift(pupil, axes=(-2, -1)))
+    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_rad)
+    del pupil
+    otf_2 = cartesian_otf(remote.o2, remote.channels)
+    del remote
+
     for sample_y in scan_axes(scene, config, scan_step_um).s:
         sheet = light_sheet(
             y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
         )
-        padded = cartesian_image(xp.asarray(scene.density) * sheet[..., None], o1, otf)
-        image = padded[field].copy()
-        del padded
-        yield float(sample_y), image
-        del image
+        spectrum = to_host(
+            _object_spectrum(xp.asarray(scene.density) * sheet[..., None], size)
+        )
+        del sheet
+        image_1 = None
+        if include_o1:
+            image_1 = _image_from_spectrum(xp.array(spectrum), otf_1, shape)
+        image_2 = _image_from_spectrum(xp.asarray(spectrum), otf_2, shape)
+        del spectrum
+        yield float(sample_y), image_1, image_2
 
 
 def _sample_tilted_field(
