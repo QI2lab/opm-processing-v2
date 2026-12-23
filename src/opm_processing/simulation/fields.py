@@ -528,90 +528,126 @@ def _o3_plane(volume: np.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
     return xp.concatenate(rows)
 
 
-def _o3_spectrum(
-    volume: np.ndarray | xp.ndarray,
-    shape: tuple[int, int, int],
-    bins: tuple[xp.ndarray, xp.ndarray, int],
-) -> np.ndarray:
-    """Transform the full Cartesian volume, staging XY and Z FFTs in host RAM.
-
-    The expanded object spectrum is zero outside its O1 frequency bins. Keep
-    those same bins of the O3 transfer, including both signs of Nyquist.
-    """
-    nz, ny, nx = shape
+def _o3_otf(psf: np.ndarray, bins: tuple[xp.ndarray, xp.ndarray, int]) -> np.ndarray:
+    """Transform the fixed PSF once and store conjugate YZ spectra grouped by X."""
     kz, ky, kx = bins
-    depth = len(volume)
-    work = np.empty((max(depth, len(kz)), len(ky), kx), dtype=np.complex64)
-    pad = []
-    for n, length in zip(shape, volume.shape, strict=True):
-        before = n // 2 - length // 2
-        pad.append((before, n - length - before))
-    for start in range(0, depth, 8):
-        planes = slice(start, min(start + 8, depth))
-        with _uncached_fft():
-            xy = xp.asarray(volume[planes])
-            if xy.shape[1:] != (ny, nx):
-                xy = xp.pad(xy, [(0, 0), *pad[1:]])
-            xy = xp.fft.rfft2(xp.fft.ifftshift(xy, axes=(1, 2)))
-            work[planes] = to_host(xy[:, ky, :kx])
-            del xy
-    for start in range(0, len(ky), 32):
-        rows = slice(start, start + 32)
-        with _uncached_fft():
-            z = xp.asarray(work[:depth, rows])
-            if depth != nz:
-                z = xp.pad(z, [pad[0], (0, 0), (0, 0)])
-            z = xp.fft.fft(xp.fft.ifftshift(z, axes=0), axis=0)
-            work[: len(kz), rows] = to_host(z[kz])
-            del z
-    return work[: len(kz)]
-
-
-def _o3_volume(
-    spectrum: np.ndarray,
-    otf: np.ndarray,
-    shape_1: tuple[int, int, int],
-    shape_2: tuple[int, int, int],
-    bins: tuple[xp.ndarray, xp.ndarray, int],
-    radii: tuple[int, int, int],
-) -> np.ndarray:
-    """Multiply conjugate bins once and invert all axes before taking the camera field."""
-    nz, ny, nx = shape_2
-    kz, ky, kx = bins
-    rz, ry, rx = radii
-    # As in _remote_spectrum, split shared Nyquist bins on even O1 axes.
-    depth = xp.arange(-rz, rz + 1)
-    work = np.empty((len(depth), len(ky), kx), dtype=np.complex64)
-    for start in range(0, len(ky), 32):
-        rows = slice(start, start + 32)
-        with _uncached_fft():
-            product = xp.asarray(spectrum[:, rows]) * xp.asarray(otf[:, rows])
-            if shape_1[0] % 2 == 0:
-                product[[0, -1]] *= 0.5
-            if shape_1[2] % 2 == 0:
-                product[:, :, -1] *= 0.5
-            z = xp.zeros((nz, *product.shape[1:]), dtype=product.dtype)
-            z[kz] = product
-            del product
-            work[:, rows] = to_host(xp.fft.ifft(z, axis=0)[depth])
-            del z
-
-    volume = np.empty((len(depth), 2 * ry + 1, 2 * rx + 1), dtype=np.float32)
-    y, x = xp.arange(-ry, ry + 1), xp.arange(-rx, rx + 1)
-    for start in range(0, len(depth), 8):
+    work = np.empty((kx, len(psf), len(ky)), dtype=np.complex64)
+    for start in range(0, len(psf), 8):
         planes = slice(start, start + 8)
         with _uncached_fft():
-            block = xp.asarray(work[planes])
-            if shape_1[1] % 2 == 0:
-                block[:, [0, -1]] *= 0.5
-            xy = xp.zeros((len(block), ny, nx // 2 + 1), dtype=block.dtype)
-            xy[:, ky, :kx] = block
-            del block
-            image = irfftn(xy, s=(ny, nx), axes=(1, 2), overwrite_x=True)
+            xy = xp.fft.ifftshift(xp.asarray(psf[planes]), axes=(1, 2))
+            xy = xp.fft.rfft2(xy)[:, ky, :kx]
+            work[:, planes] = to_host(xy.transpose(2, 0, 1))
             del xy
-            volume[planes] = to_host(image[:, y[:, None], x])
+    for start in range(0, kx, 32):
+        block = slice(start, start + 32)
+        with _uncached_fft():
+            z = xp.fft.ifftshift(xp.asarray(work[block]), axes=1)
+            z = xp.fft.fft(z, axis=1)
+            work[block, : len(kz)] = to_host(z[:, kz])
+            del z
+    return work[:, : len(kz)]
+
+
+def _o3_transfer(
+    config: Mapping,
+    emission_nm: float,
+    shape_1: tuple[int, int, int],
+    shape_2: tuple[int, int, int],
+    dm_zernike_um: xp.ndarray | None,
+) -> tuple[np.ndarray, tuple[xp.ndarray, xp.ndarray, int], xp.ndarray]:
+    """Build the combined pupil response and focal-plane photon calibration for one scan."""
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    mag = p["remote_magnification"]
+    theta = xp.deg2rad(p["angle_deg"])
+    with _uncached_fft():
+        pupil = _o1_objective(p, emission_nm, max(shape_1[1:])).OTFa[:, 0]
+    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
+    del pupil
+    channels = _o3_channels(remote, p)
+    objective = remote.o2
+    del remote
+    psf = _psf_volume(objective, channels, shape_2, batch=3)
+    del channels, objective
+    _release_buffers()
+
+    # Integrate the full tilted point response before limiting it to the sensor.
+    nz, ny, nx = shape_2
+    half_row = min(nz / xp.sin(theta), ny / xp.cos(theta)) * pitch / (2 * mag)
+    r = centered_axis(half_row, pitch)
+    x = centered_axis(nx * pitch / (2 * mag), pitch)
+    total = _o3_plane(psf, ObliqueSRX(0.0, r[:, None], x), p).sum(dtype=xp.float64)
+    scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
+    bins = (
+        xp.arange(-(shape_1[0] // 2), shape_1[0] // 2 + 1),
+        xp.arange(-(shape_1[1] // 2), shape_1[1] // 2 + 1),
+        shape_1[2] // 2 + 1,
+    )
+    return _o3_otf(psf, bins), bins, scale
+
+
+def _o3_images(
+    fluorescence: xp.ndarray,
+    otf: np.ndarray,
+    bins: tuple[xp.ndarray, xp.ndarray, int],
+    shape_1: tuple[int, int, int],
+    shape_2: tuple[int, int, int],
+    points: CartesianZYX,
+    *,
+    batch: int = 64,
+) -> Iterator[xp.ndarray]:
+    """Sample the tilted YZ lines before inverting X, which is common to both frames."""
+    kz, ky, kx = bins
+    nz, ny, nx = shape_2
+    pad = []
+    for n, length in zip(shape_1, fluorescence.shape, strict=True):
+        before = n // 2 - length // 2
+        pad.append((before, n - length - before))
+
+    with _uncached_fft():
+        source = xp.pad(fluorescence, [(0, 0), (0, 0), pad[2]])
+        source = xp.fft.rfft(xp.fft.ifftshift(source, axes=2))
+        source = xp.ascontiguousarray(source.transpose(2, 0, 1))
+
+    lines = xp.empty((*points.y.shape, kx), dtype=xp.complex64)
+    for start in range(0, kx, batch):
+        block = slice(start, start + batch)
+        with _uncached_fft():
+            yz = xp.pad(source[block], [(0, 0), *pad[:2]])
+            yz = xp.fft.fft2(xp.fft.ifftshift(yz, axes=(1, 2)))
+            # Split shared O1 Nyquist bins when expanding onto the O2 grid.
+            if shape_1[0] % 2 == 0:
+                yz[:, shape_1[0] // 2] *= 0.5
+            if shape_1[1] % 2 == 0:
+                yz[:, :, shape_1[1] // 2] *= 0.5
+            if shape_1[2] % 2 == 0 and start + batch >= kx:
+                yz[-1] *= 0.5
+            product = yz[:, kz[:, None], ky] * xp.asarray(otf[block])
+            del yz
+            remote = xp.zeros((len(product), nz, ny), dtype=product.dtype)
+            remote[:, kz[:, None], ky] = product
+            del product
+            yz = xp.fft.fftshift(xp.fft.ifft2(remote), axes=(1, 2))
+            del remote
+            frequencies = xp.arange(len(yz))[:, None, None]
+            coords = xp.broadcast_arrays(frequencies, points.z, points.y)
+            samples = ndimage.map_coordinates(
+                yz, xp.stack(coords), order=1, mode="grid-constant", prefilter=False
+            )
+            lines[..., block] = samples.transpose(1, 2, 0)
+            del yz, samples
+    del source
+    rows = xp.arange(points.y.shape[1])[:, None]
+    coords = xp.stack(xp.broadcast_arrays(rows, points.x))
+    for line in lines:
+        with _uncached_fft():
+            image = xp.fft.fftshift(xp.fft.irfft(line, n=nx), axes=1)
+            rates = ndimage.map_coordinates(
+                image, coords, order=1, mode="grid-constant", prefilter=False
+            )
             del image
-    return volume
+        yield rates
 
 
 def o3_scan(
@@ -639,52 +675,32 @@ def o3_scan(
     rows, columns = _sensor_axes(config)
     scans = (0.0,) if scan_step_um is None else scan_axes(scene, config, scan_step_um).s
     corner = ObliqueSRX(scans[-1], rows[-1], columns[-1]).to_cartesian(theta)
-    radii = tuple(int(xp.ceil(v * mag / pitch)) for v in corner)
     # Cover every detector-to-source displacement throughout the sweep.
     shape_1 = tuple(
         _pupil_size(n + 2 * int(xp.ceil(v / pitch)), p)
         for n, v in zip(scene.density.shape, corner, strict=True)
     )
     shape_2 = tuple(round(n * mag) for n in shape_1)
-    with _uncached_fft():
-        pupil = _o1_objective(p, emission_nm, max(shape_1[1:])).OTFa[:, 0]
-    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
-    del pupil
-    channels = _o3_channels(remote, p)
-    objective = remote.o2
-    del remote
-    psf = _psf_volume(objective, channels, shape_2, batch=3)
-    del channels, objective
-    _release_buffers()
-
-    # Integrate the full tilted point response before limiting it to the sensor.
-    nz, ny, nx = shape_2
-    half_row = min(nz / xp.sin(theta), ny / xp.cos(theta)) * pitch / (2 * mag)
-    r = centered_axis(half_row, pitch)
-    x = centered_axis(nx * pitch / (2 * mag), pitch)
-    total = _o3_plane(psf, ObliqueSRX(0.0, r[:, None], x), p).sum(dtype=xp.float64)
-    scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
-    bins = (
-        xp.arange(-(shape_1[0] // 2), shape_1[0] // 2 + 1),
-        xp.arange(-(shape_1[1] // 2), shape_1[1] // 2 + 1),
-        shape_1[2] // 2 + 1,
+    otf, bins, scale = _o3_transfer(
+        config, emission_nm, shape_1, shape_2, dm_zernike_um
     )
-    otf = _o3_spectrum(psf, shape_2, bins)
-    del psf
-
     for sample_y, fluorescence in _excited_objects(
         scene, config, excitation_nm, scan_step_um, widefield
     ):
-        spectrum = _o3_spectrum(fluorescence, shape_1, bins)
-        volume = _o3_volume(spectrum, otf, shape_1, shape_2, bins, radii)
-        del spectrum
-        # Under uniform excitation the same volume moves past O3's fixed plane.
-        positions = scans if widefield else (sample_y,)
-        for position in positions:
-            grid = ObliqueSRX(-float(position), rows[:, None], columns)
-            rates = _o3_plane(volume, grid, p)
-            yield OpticalPlane(grid.s, rows, columns, xp.maximum(rates, 0) * scale)
-        del volume
+        # Widefield uses the same fluorescence for every focal plane.
+        positions = xp.asarray(scans if widefield else (sample_y,))
+        grid = ObliqueSRX(-positions[:, None], rows[None, :], columns)
+        points = CartesianZYX(
+            *(
+                n // 2 + v * mag / pitch
+                for n, v in zip(shape_2, grid.to_cartesian(theta), strict=True)
+            )
+        )
+        planes = _o3_images(fluorescence, otf, bins, shape_1, shape_2, points)
+        for position, rates in zip(positions, planes, strict=True):
+            yield OpticalPlane(
+                -float(position), rows, columns, xp.maximum(rates, 0) * scale
+            )
 
 
 def _sample_tilted_field(
