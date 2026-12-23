@@ -26,6 +26,7 @@ from opm_processing.simulation.optics import (
     _sensor_axes,
     light_sheet,
     scan_axes,
+    sheet_geometry,
 )
 
 if TYPE_CHECKING:
@@ -388,14 +389,20 @@ def _fluorescence_spectra(
     scan_step_um: float | None,
     widefield: bool,
 ) -> Iterator[tuple[float, np.ndarray]]:
-    """Transform the 3D specimen under widefield or fixed light-sheet excitation."""
+    """Transform fluorescence under equal-power widefield or light-sheet excitation."""
     z, y, _ = scene.axes_zyx_um
     positions = (0.0,)
     if not widefield and scan_step_um is not None:
         positions = scan_axes(scene, config, scan_step_um).s
     for sample_y in positions:
         if widefield:
-            fluorescence = xp.asarray(scene.density, dtype=xp.float32)
+            # Integrate the Gaussian across its thickness. Both beams share X.
+            _, _, waist = sheet_geometry(0.0, 0.0, 0.0, excitation_nm, config)
+            height = (
+                config["camera_shape_yx"][0] * config["microscope"]["pixel_size_um"]
+            )
+            irradiance = waist * xp.sqrt(xp.pi / 2) / height
+            fluorescence = xp.asarray(scene.density) * irradiance.astype(xp.float32)
         else:
             sheet = light_sheet(
                 y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
@@ -422,7 +429,7 @@ def relay_scan(
     """Yield sample Y displacement in µm, optional O1 detector YX and O2 remote ZYX.
 
     Use the centered light sheet or pass a step to move the specimen through it.
-    Widefield illuminates the whole specimen once at zero displacement.
+    Widefield spreads the sheet's power uniformly over the field at zero displacement.
 
     The complex O1 pupil is relayed through the DM to O2. The resulting
     intensity OTF acts once on the 3D fluorescence spectrum. O2 retains the
@@ -508,8 +515,8 @@ def o3_scan(
     The three objectives act coherently on each point. The resulting intensity
     OTF acts once on the illuminated specimen. The sensor axes use the specimen
     pixel pitch calibrated from the relay and tube lens magnifications.
-    Omit the step for a single centered frame. For either illumination, a scan
-    moves the sample by minus the scan coordinate.
+    Both modes use equal incident power. A scan moves the sample by minus the
+    scan coordinate. Omit the step for a single centered frame.
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
