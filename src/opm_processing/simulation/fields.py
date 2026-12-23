@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from pyotf.otf import HanserPSF
 from pyotf.utils import cart2pol, easy_fft
-from pyotf.zernike import noll2degrees, zernike
+from pyotf.zernike import fringe2degrees, zernike
 
 from opm_processing.simulation.backend import gpu, to_host, xp
 from opm_processing.simulation.coordinates import ObliqueSRX
@@ -115,7 +115,7 @@ class O2Pupil:
 def _apply_dm(
     pupil: xp.ndarray, p: Mapping, emission_nm: float, coefficients: xp.ndarray | None
 ) -> xp.ndarray:
-    """Apply Noll-ordered wavefront phase in radians at the conjugate O1 pupil."""
+    """Apply WaveKit Zernike coefficients in µm RMS at the conjugate O1 pupil."""
     if coefficients is None:
         return pupil
     weights = xp.asarray(coefficients)
@@ -125,27 +125,29 @@ def _apply_dm(
     # The pupil radius and ray coordinates scale together in the relay to the DM.
     k = xp.fft.fftshift(xp.fft.fftfreq(pupil.shape[-1], p["fine_spacing_um"]))
     r, theta = cart2pol(k[:, None], k[None, :], xp=xp)
-    rho = r * (emission_nm / 1000) / p["numerical_aperture"]
-    modes = zernike(rho, theta, *noll2degrees(active + 1, xp=xp), xp=xp)
-    phase = (weights[active, None, None] * modes).sum(axis=0)
-    return pupil * xp.exp(1j * phase)
+    wavelength_um = emission_nm / 1000
+    rho = r * wavelength_um / p["numerical_aperture"]
+    # Array slot 0 is WaveKit mode 1, or Fringe mode 2 (piston omitted).
+    modes = zernike(rho, theta, *fringe2degrees(active + 2, xp=xp), norm=True, xp=xp)
+    wavefront_um = (weights[active, None, None] * modes).sum(axis=0)
+    return pupil * xp.exp(2j * xp.pi * wavefront_um / wavelength_um)
 
 
 def o2_pupil(
     config: Mapping,
     emission_nm: float,
     pupil_1: xp.ndarray,
-    dm_zernike_rad: xp.ndarray | None = None,
+    dm_zernike_um: xp.ndarray | None = None,
 ) -> O2Pupil:
     """Relay O1 through a conjugate phase mirror onto O2 at the O1 image pitch.
 
-    The DM coefficients start at Noll index 1 and specify wavefront phase
-    in radians. A flat mirror passes the complex O1 pupil unchanged.
+    Use WaveKit mode order and µm RMS of wavefront. For example, element 7
+    is mode 8 (third-order spherical). A flat mirror leaves the pupil unchanged.
     """
     p = config["microscope"]
     size = round(pupil_1.shape[-1] * p["remote_magnification"])
     return _relay_to_o2(
-        p, emission_nm, pupil_1, dm_zernike_rad, size=size, pitch=p["fine_spacing_um"]
+        p, emission_nm, pupil_1, dm_zernike_um, size=size, pitch=p["fine_spacing_um"]
     )
 
 
@@ -153,7 +155,7 @@ def _relay_to_o2(
     p: Mapping,
     emission_nm: float,
     pupil_1: xp.ndarray,
-    dm_zernike_rad: xp.ndarray | None,
+    dm_zernike_um: xp.ndarray | None,
     *,
     size: int,
     pitch: float,
@@ -170,7 +172,7 @@ def _relay_to_o2(
         condition="none",
         xp=xp,
     )
-    field = _apply_dm(pupil_1, p, emission_nm, dm_zernike_rad)
+    field = _apply_dm(pupil_1, p, emission_nm, dm_zernike_um)
     n = field.shape[-1]
     if o2.size != n:
         before = o2.size // 2 - n // 2
@@ -194,7 +196,7 @@ class RemotePupil(O2Pupil):
 
 
 def remote_pupil(
-    config: Mapping, emission_nm: float, dm_zernike_rad: xp.ndarray | None = None
+    config: Mapping, emission_nm: float, dm_zernike_um: xp.ndarray | None = None
 ) -> RemotePupil:
     """Relay O1's total amplitude response through the DM to the air objective.
 
@@ -208,7 +210,7 @@ def remote_pupil(
         p,
         emission_nm,
         o1.OTFa[:, 0],
-        dm_zernike_rad,
+        dm_zernike_um,
         size=o1.size,
         pitch=o1.res * magnification,
     )
@@ -362,14 +364,15 @@ def relay_scan(
     excitation_nm: float,
     emission_nm: float,
     scan_step_um: float,
-    dm_zernike_rad: xp.ndarray | None = None,
+    dm_zernike_um: xp.ndarray | None = None,
     include_o1: bool = False,
 ) -> Iterator[tuple[float, np.ndarray | None, np.ndarray]]:
     """Yield sample Y displacement in µm, optional O1 image and O2 remote image.
 
     Each step excites the specimen once in the fixed sheet. The O1 pupil
-    passes through the conjugate DM to O2. Set `include_o1` to also image
-    the pre-DM pupil. Both ZYX volumes stay in specimen coordinates.
+    passes through the conjugate DM to O2. Supply `dm_zernike_um` in WaveKit
+    order (µm RMS). Set `include_o1` to also image the pre-DM pupil.
+    Both ZYX volumes stay in specimen coordinates.
     """
     z, y, _ = scene.axes_zyx_um
     shape = scene.density.shape
@@ -379,7 +382,7 @@ def relay_scan(
     if include_o1:
         o1 = o1_model(config, emission_nm, object_shape=shape)
         otf_1 = cartesian_otf(o1, xp.fft.ifftshift(pupil, axes=(-2, -1)))
-    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_rad)
+    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
     del pupil
     otf_2 = cartesian_otf(remote.o2, remote.channels)
     del remote
