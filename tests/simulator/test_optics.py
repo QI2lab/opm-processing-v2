@@ -260,7 +260,20 @@ class TestDistributedPoints:
     def test_sum_projection(self, optical_volume, simulation_parameters):
         """Shearing along Y must preserve each X column's total photon rate."""
         angle = simulation_parameters["microscope"]["angle_deg"]
-        projection = sum_projection(optical_volume, angle)
+        # Y = r cos(theta) + s. Allow the full scan displacement on both sides.
+        rows = optical_volume[0].row_um
+        pitch = rows[1] - rows[0]
+        pad = int(xp.ceil(optical_volume[-1].scan_um / pitch))
+        extended_rows = rows[0] + xp.arange(-pad, len(rows) + pad) * pitch
+        padded = [
+            replace(
+                plane,
+                row_um=extended_rows,
+                photons_per_ms=xp.pad(plane.photons_per_ms, ((pad, pad), (0, 0))),
+            )
+            for plane in optical_volume
+        ]
+        projection = sum_projection(padded, angle)
         columns = xp.stack(
             [p.photons_per_ms.sum(axis=0, dtype=xp.float64) for p in optical_volume]
         )
