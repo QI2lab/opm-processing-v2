@@ -377,16 +377,20 @@ def relay_scan(
     *,
     excitation_nm: float,
     emission_nm: float,
-    scan_step_um: float,
+    scan_step_um: float | None = None,
+    widefield: bool = False,
     dm_zernike_um: xp.ndarray | None = None,
     include_o1: bool = False,
 ) -> Iterator[tuple[float, np.ndarray | None, np.ndarray]]:
-    """Yield sample Y displacement in µm, optional O1 image and O2 remote image.
+    """Yield sample Y displacement in µm, optional O1 detector YX and O2 remote ZYX.
 
-    Each step excites the specimen once in the fixed sheet. The O1 pupil
-    passes through the conjugate DM to O2. Use `dm_coefficients` to prepare
-    `dm_zernike_um` from named modes. Set `include_o1` to also image the pre-DM pupil.
-    Both ZYX volumes stay in specimen coordinates.
+    Use the centered light sheet or pass a step to move the specimen through it.
+    Widefield illuminates the whole specimen once at zero displacement.
+
+    The complex O1 pupil is relayed through the DM to O2. The resulting
+    intensity OTF acts once on the 3D fluorescence spectrum. O2 retains the
+    magnified volume at the original grid pitch. The optional O1 detector
+    records irradiance at Z1 = 0 from the same excited volume.
     """
     z, y, _ = scene.axes_zyx_um
     shape = scene.density.shape
@@ -396,22 +400,29 @@ def relay_scan(
     if include_o1:
         o1 = o1_model(config, emission_nm, object_shape=shape)
         otf_1 = cartesian_otf(o1, xp.fft.ifftshift(pupil, axes=(-2, -1)))
+        focal_shape = (1, *shape[1:])
     remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
     del pupil
     otf_2 = cartesian_otf(remote.o2, remote.channels)
     del remote
 
-    for sample_y in scan_axes(scene, config, scan_step_um).s:
-        sheet = light_sheet(
-            y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
-        )
-        spectrum = to_host(
-            _object_spectrum(xp.asarray(scene.density) * sheet[..., None], size)
-        )
-        del sheet
+    positions = (0.0,)
+    if not widefield and scan_step_um is not None:
+        positions = scan_axes(scene, config, scan_step_um).s
+    for sample_y in positions:
+        if widefield:
+            fluorescence = xp.asarray(scene.density, dtype=xp.float32)
+        else:
+            sheet = light_sheet(
+                y[None, :] + sample_y, z[:, None], 0.0, excitation_nm, config
+            )
+            fluorescence = xp.asarray(scene.density) * sheet[..., None]
+            del sheet
+        spectrum = to_host(_object_spectrum(fluorescence, size))
+        del fluorescence
         image_1 = None
         if include_o1:
-            image_1 = _image_from_spectrum(xp.array(spectrum), otf_1, shape)
+            image_1 = _image_from_spectrum(xp.array(spectrum), otf_1, focal_shape)[0]
         image_2 = _image_from_spectrum(xp.asarray(spectrum), otf_2, shape)
         del spectrum
         yield float(sample_y), image_1, image_2
