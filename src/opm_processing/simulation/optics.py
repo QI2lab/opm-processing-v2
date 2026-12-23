@@ -1,4 +1,4 @@
-"""Moving Gaussian light sheet and vectorial detection on a fine Cartesian grid."""
+"""Gaussian light-sheet excitation and oblique or Cartesian detection."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 Profile = Literal["uniform", "edge-taper", "edge-taper-dip"]
 Axes = tuple[xp.ndarray, xp.ndarray, xp.ndarray]
+Response = tuple[Axes, xp.ndarray]
 
 
 @dataclass(frozen=True)
@@ -253,21 +254,30 @@ def light_sheet(
 
 
 def point_photon_rates(
-    scene: LabScene, config: Mapping, scan_step_um: float, profile: Profile, nm: float
+    scene: LabScene,
+    config: Mapping,
+    scan_step_um: float,
+    profile: Profile,
+    nm: float,
+    *,
+    response: Response | None = None,
 ) -> Iterator[tuple[Axes, xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
-    Sum shifted PSFs directly at the oblique samples. Each point occupies
-    eight lab voxels, each with its own illumination as the sheet moves.
+    Sample the translated O3 response directly for each of the emitter's
+    Cartesian voxels, independently of the image convolution.
     """
+    from opm_processing.simulation.fields import relay_psf
+
+    if response is None:
+        response = relay_psf(config, nm)
+    (hs, hr, hx), psf = response
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
     scans, rows, columns = scan_axes(scene, config, scan_step_um)
-    sample_z = rows * xp.sin(theta)
-    sample_y = scans[:, None] + rows * xp.cos(theta)
-    (hz, hy, hx), psf = detection_psf(config, nm)
-    scale = config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
+    ds = hs[1] - hs[0]
+    scale = config["optics"]["source_rate_per_ms"] * pitch**3
 
     for center in scene.centers_xyz_um:
         z, y, x = (
@@ -278,22 +288,24 @@ def point_photon_rates(
         density = point_sources((z, y, x), (center,))
         lateral = illumination_profile(x, scene.roi_size_zx_um[1], profile, config)
 
-        # Include the full shifted PSF and interpolation to the adjacent zero cell.
+        # Include the full shifted response and interpolation to the adjacent zero cell.
+        s_min, s_max = y - z[::-1] / xp.tan(theta)
+        r_min, r_max = z / xp.sin(theta)
         k, i = xp.nonzero(
-            (sample_z >= z[0] + hz[0] - pitch)
-            & (sample_z <= z[1] + hz[-1] + pitch)
-            & (sample_y >= y[0] + hy[0] - pitch)
-            & (sample_y <= y[1] + hy[-1] + pitch)
+            (rows >= r_min + hr[0] - pitch)
+            & (rows <= r_max + hr[-1] + pitch)
+            & (scans[:, None] >= s_min + hs[0] - ds)
+            & (scans[:, None] <= s_max + hs[-1] + ds)
         )
         (j,) = xp.nonzero(
             (columns >= x[0] + hx[0] - pitch) & (columns <= x[1] + hx[-1] + pitch)
         )
         rate = xp.zeros((len(k), len(j)), dtype=xp.float64)
         for a, b, c in xp.ndindex(2, 2, 2):
-            sheet = light_sheet(y[b], z[a], scans[k], nm, config)
+            sheet = light_sheet(y[b] - scans[k], z[a], 0, nm, config)
             offsets = xp.broadcast_arrays(
-                (sample_z[i, None] - z[a] - hz[0]) / pitch,
-                (sample_y[k, i, None] - y[b] - hy[0]) / pitch,
+                (scans[k, None] - y[b] + z[a] / xp.tan(theta) - hs[0]) / ds,
+                (rows[i, None] - z[a] / xp.sin(theta) - hr[0]) / pitch,
                 (columns[j] - x[c] - hx[0]) / pitch,
             )
             blur = ndimage.map_coordinates(
@@ -369,24 +381,94 @@ def optical_scan(
     scan_step_um: float,
     source_rate_per_ms: float,
     roi_zx: tuple[int, int] = (0, 0),
+    response: Response | None = None,
 ) -> Iterator[OpticalPlane]:
-    """Yield fine-grid photon rates for the full scan of one ROI.
+    """Translate a Cartesian scene through the fixed sheet and image it through O3.
 
-    The source rate is detectable photons per millisecond per unit of scene
-    mass at peak excitation. The sheet moves before each convolution.
-    Sample at (x, s + r cos θ, r sin θ).
+    At recorded position s the specimen has moved by -s along Y. A source
+    (x, y, z) contributes the intensity H(s - y + z cot θ, r - z/sin θ, X - x).
+    At fixed Z both excitation and detection depend on s - y, so the sum
+    over each Cartesian YX layer is a convolution. Intensities add across Z.
     """
-    yield from _image_planes(
-        scene,
-        config,
-        scan_axes(scene, config, scan_step_um),
-        excitation_nm=excitation_nm,
-        emission_nm=emission_nm,
-        profile=profile,
-        source_rate_per_ms=source_rate_per_ms,
-        roi_zx=roi_zx,
-        scan_axis="y",
-    )
+    from opm_processing.simulation.fields import relay_psf
+
+    if response is None:
+        response = relay_psf(config, emission_nm)
+    (hs, hr, hx), _ = response
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    theta = xp.deg2rad(p["angle_deg"])
+    scans, rows, columns = scan_axes(scene, config, scan_step_um)
+    rates = xp.zeros((len(scans), len(rows), len(columns)), dtype=xp.float32)
+    support = (hr * xp.sin(theta), hs, hx)
+    for (z, y, x), density in _source_blocks(scene, roi_zx, support, config, profile):
+        left = int(columns.searchsorted(x[0] + hx[0] - pitch))
+        right = int(columns.searchsorted(x[-1] + hx[-1] + pitch, side="right"))
+        for k in xp.flatnonzero(density.any(axis=(1, 2))).tolist():
+            _image_layer(
+                rates[:, :, left:right],
+                (scans, rows, columns[left:right]),
+                density[k],
+                (z[k], y, x),
+                response,
+                config,
+                excitation_nm,
+            )
+    xp.maximum(rates, 0, out=rates)
+    rates *= source_rate_per_ms * pitch**3
+    for s, image in zip(scans, rates, strict=True):
+        yield OpticalPlane(s, rows, columns, image)
+
+
+def _image_layer(
+    rates: xp.ndarray,
+    grid: Axes,
+    layer: xp.ndarray,
+    source: Axes,
+    response: Response,
+    config: Mapping,
+    excitation_nm: float,
+) -> None:
+    """Add one illuminated Cartesian YX layer to the scan, in independent row strips."""
+    scans, rows, columns = grid
+    z, y, x = source
+    (hs, hr, hx), psf = response
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    theta = xp.deg2rad(p["angle_deg"])
+    # The valid convolution uses all differences s - y and X - x.
+    stride = float(scans[len(scans) // 2 + 1]) / pitch
+    count = int(xp.ceil((len(scans) - 1) * stride)) + len(y)
+    delta = scans[0] - y[-1] + pitch * xp.arange(count)
+    sheet = light_sheet(-delta, z, 0, excitation_nm, config)
+    hs_step = hs[1] - hs[0]
+    matrix = xp.diag(xp.asarray([pitch / float(hs_step), 1, 1]))
+    sampling = xp.diag(xp.asarray([stride, 1, 1]))
+    s0 = (delta[0] + z / xp.tan(theta) - hs[0]) / hs_step
+    r0 = (rows[0] - z / xp.sin(theta) - hr[0]) / pitch
+    x0 = (columns[0] - x[-1] - hx[0]) / pitch
+    # Rows are independent. Only the current strip needs a fine scan grid.
+    strip_height = 32
+    for start in range(0, len(rows), strip_height):
+        strip = rates[:, start : start + strip_height]
+        kernel = ndimage.affine_transform(
+            psf,
+            matrix,
+            offset=(s0, r0 + start, x0),
+            output_shape=(len(delta), strip.shape[1], len(columns) + len(x) - 1),
+            output=xp.float32,
+            order=1,
+            mode="grid-constant",
+        )
+        kernel *= sheet[:, None, None]
+        image = signal.oaconvolve(kernel, layer[:, None, :], mode="valid", axes=(0, 2))
+        strip += ndimage.affine_transform(
+            image,
+            sampling,
+            output_shape=strip.shape,
+            order=1,
+            mode="grid-constant",
+        )
 
 
 def cartesian_scan(
@@ -515,6 +597,7 @@ def render_scan(
     profile: Profile,
     scan_step_um: float,
     roi_zx: tuple[int, int] = (0, 0),
+    response: Response | None = None,
 ) -> tuple[OpticalPlane, ...]:
     """Render one ROI using the channel wavelength for excitation and emission."""
     return tuple(
@@ -527,5 +610,6 @@ def render_scan(
             scan_step_um=scan_step_um,
             source_rate_per_ms=config["optics"]["source_rate_per_ms"],
             roi_zx=roi_zx,
+            response=response,
         )
     )

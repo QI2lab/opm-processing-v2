@@ -126,7 +126,17 @@ def lab_scene(lab_scene_factory, scene_roi):
 
 
 @pytest.fixture(scope="package")
-def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
+def relay_response(simulation_parameters, optical_settings):
+    """Share the flat-mirror response across all positions of the same setting."""
+    from opm_processing.simulation.fields import relay_psf
+
+    return relay_psf(simulation_parameters, optical_settings[2])
+
+
+@pytest.fixture(scope="package")
+def optical_volume(
+    lab_scene, scene_roi, optical_settings, simulation_parameters, relay_response
+):
     """Reuse one full fine-grid ROI across both exposures."""
     from opm_processing.simulation.optics import render_scan
 
@@ -138,6 +148,7 @@ def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters
         profile=profile,
         scan_step_um=step,
         roi_zx=scene_roi[1],
+        response=relay_response,
     )
 
 

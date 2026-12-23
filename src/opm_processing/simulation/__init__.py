@@ -69,6 +69,7 @@ def simulate_acquisition(
     """
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
+    from opm_processing.simulation.fields import relay_psf
     from opm_processing.simulation.lab_scene import make_lab_scene
     from opm_processing.simulation.optics import render_scan, sum_projection
     from opm_processing.simulation.saving import save_simulation
@@ -77,6 +78,7 @@ def simulate_acquisition(
         config = load_config()
     scene = make_lab_scene(target, config)
     camera = Camera.from_config(config)
+    response = relay_psf(config, wavelength_nm)
 
     def capture_roi(roi: tuple[int, int]) -> xp.ndarray:
         planes = render_scan(
@@ -86,6 +88,7 @@ def simulate_acquisition(
             profile=profile,
             scan_step_um=scan_step_um,
             roi_zx=roi,
+            response=response,
         )
         if mode == "projection":
             planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)

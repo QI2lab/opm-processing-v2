@@ -6,6 +6,7 @@ import pytest
 from tests.fixtures.optics import CHANNELS_NM, PROFILES, SCAN_STEPS_UM
 
 from opm_processing.simulation.backend import ndimage, xp
+from opm_processing.simulation.fields import relay_psf
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
     _source_blocks,
@@ -149,8 +150,16 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     """Check oblique point placement, symmetry and the full 3D photon response."""
     step, profile, nm = optical_settings
     config = simulation_parameters
+    pitch = config["microscope"]["fine_spacing_um"]
+    # An emitter at the origin samples the relay at the recorded scan positions.
+    response = relay_psf(config, nm, scan_stride=round(step / pitch))
     scan = render_scan(
-        centered_point, config, wavelength_nm=nm, profile=profile, scan_step_um=step
+        centered_point,
+        config,
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+        response=response,
     )
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
@@ -163,23 +172,22 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     assert central.max() == peaks.max()
     xp.testing.assert_allclose(lines, lines[:, ::-1], atol=1e-5 * float(peaks.max()))
 
-    # At scan zero the central detector samples lie at (r sin θ, r cos θ, x).
-    _, psf = detection_psf(config, nm)
-    pitch = config["microscope"]["fine_spacing_um"]
-    theta = xp.deg2rad(config["microscope"]["angle_deg"])
+    # The relay already returns the tilted O3 focal image per fine cell.
+    _, psf = response
+    focal = psf[len(psf) // 2]
     r, x = xp.meshgrid(focus.row_um[rows], focus.x_um[cols], indexing="ij")
-    offsets = xp.stack((r * xp.sin(theta), r * xp.cos(theta), x))
-    origin = xp.asarray(psf.shape) // 2
-    response = ndimage.map_coordinates(
-        psf, origin[:, None, None] + offsets / pitch, order=1
+    origin = xp.asarray(focal.shape) // 2
+    peak = ndimage.map_coordinates(
+        focal, origin[:, None, None] + xp.stack((r, x)) / pitch, order=1
     )
     optics = config["optics"]
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
-    expected = optics["source_rate_per_ms"] * power * response * pitch**2
+    expected = optics["source_rate_per_ms"] * power * peak
     xp.testing.assert_allclose(central, expected, rtol=1e-3)
 
-    # Direct PSF samples at (x, s + r cos θ, r sin θ) for the single emitter.
-    (point,) = point_photon_rates(centered_point, config, step, profile, nm)
+    (point,) = point_photon_rates(
+        centered_point, config, step, profile, nm, response=response
+    )
     (planes, rows, columns), rates = point
     errors = []
     for i, plane in enumerate(scan):
@@ -222,18 +230,22 @@ def test_cartesian_point_image(
     assert xp.stack(errors).max() < 1e-3 * xp.stack(peaks).max()
 
 
-@pytest.fixture(scope="session")
-def emitter_reference(lab_scene_factory, simulation_parameters, optical_settings):
+@pytest.fixture(scope="package")
+def emitter_reference(
+    lab_scene_factory, simulation_parameters, optical_settings, relay_response
+):
     """Store the oblique projections and each isolated PSF peak before rendering."""
     scene = lab_scene_factory("points")
     x, y, z = scene.centers_xyz_um.T
     theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
-    positions = xp.column_stack((y - z / xp.tan(theta), z / xp.sin(theta), x))
+    # Project onto the sheet normal before dividing so crossings at zero stay zero.
+    scan = (y * xp.sin(theta) - z * xp.cos(theta)) / xp.sin(theta)
+    positions = xp.column_stack((scan, z / xp.sin(theta), x))
     step, profile, nm = optical_settings
     peaks = [
         (indices, rate.argmax())
         for indices, rate in point_photon_rates(
-            scene, simulation_parameters, step, profile, nm
+            scene, simulation_parameters, step, profile, nm, response=relay_response
         )
     ]
     return positions, peaks

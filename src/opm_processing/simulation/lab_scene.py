@@ -36,6 +36,23 @@ class LabScene:
         return tuple(product(range(len(self.roi_z_um)), range(len(self.roi_x_um))))
 
 
+def _point_layout(
+    layout: Mapping, width: float, height: float, theta: float, spacing: float
+) -> xp.ndarray:
+    """Stagger emitters across X and three regions one projected field apart."""
+    count = layout["point_count"]
+    i = xp.arange(count)
+    x = width * ((i + 0.5) / count - 0.5)
+    cosine = xp.cos(theta)
+    scan = (i % 3 - 1) * height * cosine
+    # Sample the portion of each tilted row inside the Cartesian camera field.
+    half = height / 2 - spacing
+    lower = xp.maximum(-half, (-half - scan) / cosine)
+    upper = xp.minimum(half, (half - scan) / cosine)
+    row = xp.random.default_rng(layout["point_seed"]).uniform(lower, upper, size=count)
+    return xp.column_stack((x, scan + row * cosine, row * xp.sin(theta)))
+
+
 def _sphere_layout(
     layout: Mapping, size_zx: tuple[float, float], diameter: float
 ) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
@@ -76,20 +93,17 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
             "The laboratory pitch must be finer than both camera and scan sampling"
         )
     rows, columns = config["camera_shape_yx"]
-    depth = rows * p["pixel_size_um"] * float(xp.sin(xp.deg2rad(p["angle_deg"])))
+    theta = xp.deg2rad(p["angle_deg"])
+    height = rows * p["pixel_size_um"]
+    depth = height * float(xp.sin(theta))
     width = columns * p["pixel_size_um"]
     roi_z = roi_x = xp.array([0.0])
     specimens = config["specimens"]
     specimen = specimens["sphere" if kind == "spheres" else kind]
     features = specimen["features"]
-    extent = specimen["half_extent_zyx_um"]
     if kind == "points":
-        half_y = specimen["half_extent_zyx_um"][1]
-        extent = (depth / 2, half_y, width / 2)
-        limit = xp.asarray(extent[::-1]) - spacing
-        centers = xp.random.default_rng(layout["point_seed"]).uniform(
-            -limit, limit, size=(layout["point_count"], 3)
-        )
+        centers = _point_layout(layout, width, height, theta, spacing)
+        extent = (depth / 2, xp.abs(centers[:, 1]).max() + spacing, width / 2)
         features = dict(features, centers_xyz_um=centers)
     elif kind == "spheres":
         roi_z, roi_x, centers = _sphere_layout(
@@ -101,6 +115,8 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
             roi_x[-1] + width / 2,
         )
         features = dict(features, centers_xyz_um=centers)
+    else:
+        extent = specimen["half_extent_zyx_um"]
 
     axes, density, features = specimen_density(kind, spacing, extent, features)
     if kind == "line-pairs":

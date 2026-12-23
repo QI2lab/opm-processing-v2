@@ -59,11 +59,6 @@
   },
   "specimens": {
     "points": {
-      "half_extent_zyx_um": [
-        3.2,
-        2.5,
-        2.5
-      ],
       "features": {}
     },
     "line-pairs": {

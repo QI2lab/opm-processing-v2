@@ -99,13 +99,14 @@ def _sample_tilted_field(
 
 
 def camera_intensity(
-    remote: RemotePupil, *, scans: slice = slice(None)
+    remote: RemotePupil, *, scans: slice = slice(None), full_field: bool = False
 ) -> tuple[Axes, xp.ndarray]:
     """Image the tilted remote field through O3 and its tube lens.
 
     Select scan planes by index on the specimen grid. Return scan position
     in specimen µm, row and X in camera µm, and relative intensity before
-    pixel integration. Only the final detector adds the channel intensities.
+    pixel integration. Set `full_field` to retain the entire O3 focal image
+    for photon calibration. Only the detector adds the channel intensities.
     """
     o2 = remote.o2
     scan_1, row_1, x_1 = remote.axes_1_um
@@ -114,6 +115,8 @@ def camera_intensity(
     # AMS-AGY v1 specifications, https://doi.org/10.5281/zenodo.14339989
     # Use the square O3 field for the coherent transform before cropping X.
     size = max(len(row_1), len(x_1))
+    if full_field:
+        row_1 = x_1 = (xp.arange(size) - size // 2) * o2.res / remote.magnification
     o3 = HanserPSF(
         wl=o2.wl,
         na=remote.o3_na,
@@ -140,3 +143,20 @@ def camera_intensity(
             intensity[i] += o3.PSFi[0][crop]
     magnification = remote.magnification * remote.o3_magnification
     return (scan_1[scans], row_1 * magnification, x_1 * magnification), intensity
+
+
+def relay_psf(
+    config: Mapping, emission_nm: float, *, scan_stride: int = 1
+) -> tuple[Axes, xp.ndarray]:
+    """Return the flat-mirror O3 response per fine cell in specimen coordinates.
+
+    Sample every `scan_stride` planes about focus. Normalize once over the
+    entire in-focus O3 image, before limiting the field to the camera.
+    """
+    remote = remote_pupil(config, emission_nm)
+    center = len(remote.axes_1_um[0]) // 2
+    scans = slice(center % scan_stride, None, scan_stride)
+    (s, r, x), intensity = camera_intensity(remote, scans=scans, full_field=True)
+    intensity /= intensity[len(s) // 2].sum()
+    magnification = remote.magnification * remote.o3_magnification
+    return (s, r / magnification, x / magnification), intensity
