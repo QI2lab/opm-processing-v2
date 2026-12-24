@@ -3,11 +3,11 @@
 import pytest
 
 from opm_processing.imageprocessing.camera import camera_correct
-from opm_processing.imageprocessing.opmpsf import camera_grid_center
 from opm_processing.imageprocessing.opmtools import deskew_coverage, orthogonal_deskew
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.optics import cartesian_scan
+from opm_processing.simulation.scan import camera_grid_center
 
 pytestmark = pytest.mark.unit
 

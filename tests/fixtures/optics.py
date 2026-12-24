@@ -282,8 +282,8 @@ def illumination_fields(simulation_parameters, camera_calibration):
 @pytest.fixture(scope="package")
 def cartesian_z_um(simulation_parameters, camera_calibration):
     """Sample the Cartesian reference at the centers of paired Z planes."""
-    from opm_processing.imageprocessing.opmpsf import camera_grid_center
     from opm_processing.simulation.backend import xp
+    from opm_processing.simulation.scan import camera_grid_center
 
     microscope = simulation_parameters["microscope"]
     pitch = microscope["pixel_size_um"]

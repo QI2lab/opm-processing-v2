@@ -23,9 +23,11 @@ source-documented functions.
 
 ## PSFs and RLGC
 
-::: opm_processing.imageprocessing.opmpsf.generate_opm_psf
+::: opm_processing.simulation.optics.point_response
 
-::: opm_processing.imageprocessing.opmpsf.generate_cartesian_psf
+::: opm_processing.simulation.optics.cartesian_point_response
+
+::: opm_processing.imageprocessing.opmpsf.prepare_rlgc_kernel
 
 ::: opm_processing.imageprocessing.rlgc.rlgc
 

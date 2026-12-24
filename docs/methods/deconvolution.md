@@ -33,9 +33,10 @@ response at the Gaussian sheet waist is sampled at the recorded camera pitch
 and tilt, with the scan spacing of the reconstruction.
 
 Projection kernels use the simulator's 0.4 µm sweep, shear and optical sum.
-After camera pixel integration, each kernel retains the smallest centered box
-containing the 0.1%-of-peak contour. Values inside the box are preserved and
-the cropped kernel is normalized to unit sum.
+The simulator places the point at pixel `(height // 2, width // 2)` on the
+recorded camera grid before pixel integration. RLGC uses the smallest odd
+box centered on that pixel containing the binned 0.1%-of-peak contour.
+The cropped kernel is normalized to unit sum.
 
 Without recorded emission calibration, processing uses the channel wavelength
 as a PSF approximation. Combined labels such as `561 + 637` represent one stored

@@ -10,7 +10,7 @@ from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from opm_processing.simulation.lab_scene import LabScene
 
@@ -27,6 +27,22 @@ class OpticalPlane:
     photons_per_ms: xp.ndarray
 
 
+def camera_grid_center(
+    shape: Sequence[int],
+    pixel_size_um: float,
+    scan_axis_step_um: float,
+    theta_deg: float,
+) -> CartesianZYX:
+    """Return the recorded grid's laboratory ZYX midpoint from its first pixel in µm."""
+    scan, rows, columns = shape
+    center = ObliqueSRX(
+        (scan - 1) * scan_axis_step_um / 2,
+        (rows - 1) * pixel_size_um / 2,
+        (columns - 1) * pixel_size_um / 2,
+    )
+    return center.to_cartesian(xp.deg2rad(theta_deg))
+
+
 def sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
     """Return fine row and column coordinates relative to the sensor center."""
     p = config["microscope"]
@@ -36,6 +52,33 @@ def sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
     )
     row_um, x_um = ((xp.arange(n) - (n - 1) / 2) * pitch for n in (rows, columns))
     return row_um, x_um
+
+
+def point_sensor_axes(
+    config: Mapping, *, projection: bool = False
+) -> tuple[xp.ndarray, xp.ndarray]:
+    """Place the PSF origin at detector pixel (height // 2, width // 2).
+
+    An even sensor needs half a bin of offset on that axis. The projection
+    compresses rows by cos(θ), so apply the row offset before that compression.
+    """
+    rows, columns = sensor_axes(config)
+    height, width = config["camera_shape_yx"]
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    if height % 2 == 0:
+        scale = xp.cos(xp.deg2rad(p["angle_deg"])) if projection else 1.0
+        rows -= pitch * len(rows) / (2 * height * scale)
+    if width % 2 == 0:
+        columns -= pitch * len(columns) / (2 * width)
+    return rows, columns
+
+
+def detector_coordinates(grid: ObliqueSRX, angle_deg: float) -> CartesianZYX:
+    """Project the scan and detector axes to Z(row), Y(scan, row) and X."""
+    return ObliqueSRX(grid.s[:, None], grid.r, grid.x).to_cartesian(
+        xp.deg2rad(angle_deg)
+    )
 
 
 def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueSRX:
@@ -67,9 +110,11 @@ def cartesian_psf_grid(p: Mapping, emission_nm: float) -> tuple[CartesianZYX, in
 
 
 def sample_cartesian(
-    field: xp.ndarray, origin: CartesianZYX, points: CartesianZYX, pitch: float
+    field: xp.ndarray, origin: CartesianZYX | None, points: CartesianZYX, pitch: float
 ) -> xp.ndarray:
-    """Interpolate at Cartesian points in µm, with origin at field[0, 0, 0]."""
+    """Interpolate in µm from field[0, 0, 0], or a centered PSF when origin is None."""
+    if origin is None:
+        origin = CartesianZYX(*(-(n // 2) * pitch for n in field.shape))
     coordinates = xp.broadcast_arrays(
         *((v - start) / pitch for v, start in zip(points, origin, strict=True))
     )

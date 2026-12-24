@@ -30,6 +30,7 @@ from opm_processing.simulation.scan import (
     OpticalPlane,
     apply_lateral_profile,
     cartesian_psf_grid,
+    detector_coordinates,
     excitation_zy,
     sample_cartesian,
     scan_axes,
@@ -432,13 +433,15 @@ def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
     remote.channels[...] *= transfer
 
 
+def response_axis(p: Mapping) -> xp.ndarray:
+    """Return one axis of the cubic O3 response in specimen µm."""
+    return centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
+
+
 def _o3_plane(volume: xp.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
     """Sample a point response in specimen coordinates on the tilted detector."""
-    pitch = p["fine_spacing_um"]
-    origin = CartesianZYX(*(-(n // 2) * pitch for n in volume.shape))
-    return sample_cartesian(
-        volume, origin, grid.to_cartesian(xp.deg2rad(p["angle_deg"])), pitch
-    )
+    points = grid.to_cartesian(xp.deg2rad(p["angle_deg"]))
+    return sample_cartesian(volume, None, points, p["fine_spacing_um"])
 
 
 def _o3_focal_grid(shape: tuple[int, int, int], p: Mapping) -> ObliqueSRX:
@@ -500,7 +503,7 @@ def _o3_transfer(
 
 def _scan_layout(
     scene: LabScene,
-    row: CartesianZYX,
+    detector: CartesianZYX,
     pitch: float,
     response_size: int,
     widefield: bool,
@@ -514,9 +517,9 @@ def _scan_layout(
     ny = (
         len(scene.axes_zyx_um.y)
         if widefield
-        else int(xp.ceil(xp.ptp(row.y) / pitch)) + 1
+        else int(xp.ceil(xp.ptp(detector.y[0]) / pitch)) + 1
     )
-    nx = len(row.x)
+    nx = len(detector.x)
     # Full response radius plus one cell for interpolation onto the detector.
     halo = response_size // 2 + 1
     full = tuple(
@@ -577,7 +580,7 @@ def convolve_fluorescence(
 
 def sample_detector(
     image: xp.ndarray,
-    origin: CartesianZYX,
+    origin: CartesianZYX | None,
     detector: CartesianZYX,
     step: int,
     section: slice,
@@ -620,11 +623,10 @@ def o3_scan(
             else scan_axes(scene, config, scan_step_um)
         )
     scans, rows, columns = grid
-    row = ObliqueSRX(0.0, rows, columns).to_cartesian(xp.deg2rad(p["angle_deg"]))
-    detector = CartesianZYX(row.z, scans[:, None] + row.y, columns)
+    detector = detector_coordinates(grid, p["angle_deg"])
     radius = p["opm_response_half_extent_um"]
-    size = len(centered_axis(radius, pitch))
-    shape, width, halo = _scan_layout(scene, row, pitch, size, widefield)
+    size = len(response_axis(p))
+    shape, width, halo = _scan_layout(scene, detector, pitch, size, widefield)
     otf, scale = _o3_transfer(config, emission_nm, dm_zernike_um, size, shape)
     # The first convolution sample is the sum of the source and PSF origins.
     psf_origin = -(size // 2) * pitch

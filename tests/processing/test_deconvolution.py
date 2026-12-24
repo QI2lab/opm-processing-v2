@@ -1,11 +1,12 @@
-"""Measure resolution on the same simulated point volume before and after RLGC."""
+"""Check RLGC kernel centering and resolution on simulated point sources."""
 
 from functools import cache
 
 import pytest
+from tests.fixtures.optics import CHANNELS_NM
 
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
-from opm_processing.imageprocessing.opmpsf import generate_opm_psf
+from opm_processing.imageprocessing.opmpsf import prepare_rlgc_kernel
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.metrics import (
     isolated_point_windows,
@@ -14,9 +15,37 @@ from opm_processing.simulation.metrics import (
     mtf_profiles,
     point_response_geometry,
 )
-from opm_processing.simulation.optics import illumination_profile
+from opm_processing.simulation.optics import (
+    cartesian_point_response,
+    illumination_profile,
+    point_response,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu]
+
+
+@pytest.mark.parametrize("nm", CHANNELS_NM)
+@pytest.mark.parametrize("projection", [False, True], ids=["volume", "projection"])
+@pytest.mark.parametrize("microscope", ["opm", "cartesian"])
+def test_rlgc_kernel_center(simulation_parameters, nm, projection, microscope):
+    """The camera's selected central pixel must be the center of an odd RLGC kernel."""
+    config = simulation_parameters
+    p = config["microscope"]
+    if microscope == "opm":
+        response = point_response(
+            config,
+            excitation_nm=nm,
+            emission_nm=nm,
+            scan_step_um=p["scan_step_um"],
+            projection=projection,
+        )
+    else:
+        response = cartesian_point_response(
+            config, nm, z_step_um=2 * p["pixel_size_um"], projection=projection
+        )
+    kernel = xp.asarray(prepare_rlgc_kernel(response))
+    assert all(n % 2 for n in kernel.shape)
+    assert xp.argmax(kernel) == kernel.size // 2
 
 
 @pytest.fixture(scope="module")
@@ -78,11 +107,13 @@ def test_point_mtf(
     )
 
     # RLGC blurs on the reconstruction grid and samples only the acquired planes.
-    psf = generate_opm_psf(
-        simulation_parameters,
-        excitation_nm=nm,
-        emission_nm=nm,
-        scan_step_um=reconstruction_step,
+    psf = prepare_rlgc_kernel(
+        point_response(
+            simulation_parameters,
+            excitation_nm=nm,
+            emission_nm=nm,
+            scan_step_um=reconstruction_step,
+        )
     )
     restored = rlgc(
         instrument,

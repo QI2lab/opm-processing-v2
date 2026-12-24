@@ -29,10 +29,7 @@ from opm_processing.dataio.processing_state import (
 )
 from opm_processing.fuse import register_and_fuse
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
-from opm_processing.imageprocessing.opmpsf import (
-    camera_grid_center,
-    generate_cartesian_psf,
-)
+from opm_processing.imageprocessing.opmpsf import prepare_rlgc_kernel
 from opm_processing.imageprocessing.opmtools import deskew_coverage
 from opm_processing.process import (
     flatfield_shape,
@@ -52,8 +49,9 @@ from opm_processing.simulation.metrics import (
     line_pair_dips,
     siemens_star_dips,
 )
-from opm_processing.simulation.optics import cartesian_scan
+from opm_processing.simulation.optics import cartesian_point_response, cartesian_scan
 from opm_processing.simulation.saving import camera_events, save_acquisition
+from opm_processing.simulation.scan import camera_grid_center
 
 pytestmark = pytest.mark.integration
 
@@ -305,10 +303,12 @@ def cartesian_reference(
     if deconvolve:
         from opm_processing.imageprocessing.rlgc import rlgc
 
-        psf = generate_cartesian_psf(
-            simulation_parameters,
-            wavelength_nm,
-            z_step_um=2 * acquisition.pixel_size_um,
+        psf = prepare_rlgc_kernel(
+            cartesian_point_response(
+                simulation_parameters,
+                wavelength_nm,
+                z_step_um=2 * acquisition.pixel_size_um,
+            )
         )
         noise = read_noise_from_metadata(acquisition)
         images = tuple(rlgc(image, psf, read_noise=noise) for image in images)
@@ -555,8 +555,13 @@ def test_process_projection(
     if deconvolve:
         from opm_processing.imageprocessing.rlgc import rlgc
 
-        psf = generate_cartesian_psf(
-            simulation_parameters, wavelength_nm, z_step_um=2 * pixel, projection=True
+        psf = prepare_rlgc_kernel(
+            cartesian_point_response(
+                simulation_parameters,
+                wavelength_nm,
+                z_step_um=2 * pixel,
+                projection=True,
+            )
         )
         noise = read_noise_from_metadata(acquisition)
     for position, (image, roi) in enumerate(zip(output.arrays, positions, strict=True)):

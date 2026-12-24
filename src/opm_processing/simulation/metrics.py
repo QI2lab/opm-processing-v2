@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING
 
 from opm_processing.simulation.backend import ndimage, signal, special, xp
 from opm_processing.simulation.coordinates import CartesianZYX
-from opm_processing.simulation.fields import o3_psf
-from opm_processing.simulation.lab_scene import centered_axis
-from opm_processing.simulation.scan import light_sheet
+from opm_processing.simulation.fields import o3_psf, response_axis
+from opm_processing.simulation.optics import illuminated_point
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
@@ -117,15 +116,14 @@ def point_response_geometry(
     p = config["microscope"]
     theta = xp.deg2rad(p["angle_deg"])
     pitch = p["fine_spacing_um"]
-    axis = centered_axis(p["opm_response_half_extent_um"], pitch)
+    axis = response_axis(p)
     psf, _ = o3_psf(config, wavelength_nm, (len(axis),) * 3)
     offsets = CartesianZYX(axis[:, None], axis, axis).to_oblique(theta)
     x, y, z = centers_xyz_um.T
     positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
     support = xp.zeros(3)
     for yi, zi, si in zip(y, z, positions[:, 0], strict=True):
-        sheet = light_sheet(yi, zi, si + offsets.s, wavelength_nm, config)
-        response = psf * sheet[..., None]
+        response = illuminated_point(psf, yi, zi, si + offsets.s, wavelength_nm, config)
         k, i, j = xp.nonzero(response >= 1e-3 * response.max())
         contour = xp.stack((offsets.s[k, i], offsets.r[k, 0], offsets.x[j]))
         support = xp.maximum(support, xp.abs(contour).max(axis=1))

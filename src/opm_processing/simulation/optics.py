@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING
 
 from opm_processing.simulation import fields
 from opm_processing.simulation.backend import ndimage, signal, xp
-from opm_processing.simulation.camera import integrate_cells
+from opm_processing.simulation.camera import Camera, bin_sensor_pixels, integrate_cells
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.scan import (
@@ -15,8 +16,10 @@ from opm_processing.simulation.scan import (
     Profile,
     apply_lateral_profile,
     cartesian_psf_grid,
+    detector_coordinates,
     illumination_profile,
     light_sheet,
+    point_sensor_axes,
     sample_cartesian,
     scan_axes,
     sensor_axes,
@@ -26,7 +29,7 @@ from opm_processing.simulation.scan import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping
 
     from opm_processing.simulation.lab_scene import LabScene
 
@@ -59,11 +62,95 @@ def detection_psf(
 def _response_axes(p: Mapping) -> ObliqueSRX:
     """Project the calibrated Cartesian OPM response onto the scan and row axes."""
     pitch = p["fine_spacing_um"]
-    x = centered_axis(p["opm_response_half_extent_um"], pitch)
+    x = fields.response_axis(p)
     corner = CartesianZYX(x[0], x[-1], 0.0).to_oblique(xp.deg2rad(p["angle_deg"]))
     return ObliqueSRX(
         centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
     )
+
+
+def illuminated_point(
+    detection: xp.ndarray,
+    y_um: float | xp.ndarray,
+    z_um: float | xp.ndarray,
+    scan_um: float | xp.ndarray,
+    excitation_nm: float,
+    config: Mapping,
+) -> xp.ndarray:
+    """Weight a point's detection response by the sheet intensity at its source."""
+    sheet = light_sheet(y_um, z_um, scan_um, excitation_nm, config)
+    return detection * sheet[..., None]
+
+
+def _bin_response(
+    planes: Iterable[xp.ndarray], count: int, config: Mapping
+) -> xp.ndarray:
+    """Integrate one plane at a time into a single camera-sized stack."""
+    camera = Camera.from_config(config)
+    response = xp.empty((count, *camera.shape_yx), dtype=xp.float64)
+    for output, plane in zip(response, planes, strict=True):
+        output[...] = bin_sensor_pixels(plane, camera)
+    return response
+
+
+def point_response(
+    config: Mapping,
+    *,
+    excitation_nm: float,
+    emission_nm: float,
+    scan_step_um: float,
+    projection: bool = False,
+) -> xp.ndarray:
+    """Bin the OPM response to a unit point at the Gaussian sheet waist.
+
+    Sample h(r sin θ, s + r cos θ, x) on the detector at each scan position s.
+    Projection shears and sums these illuminated planes before pixel integration.
+    """
+    p = config["microscope"]
+    s, _, x = _response_axes(p)
+    scans = centered_axis(s[-1], scan_step_um)
+    rows, columns = point_sensor_axes(config, projection=projection)
+    grid = ObliqueSRX(scans, rows, columns)
+    detector = detector_coordinates(grid, p["angle_deg"])
+    psf, total = fields.o3_psf(config, emission_nm, (len(x),) * 3)
+
+    def planes() -> Iterator[OpticalPlane]:
+        """Sample the sheet-weighted response before camera integration."""
+        for i, scan in enumerate(scans):
+            blur = fields.sample_detector(
+                psf, None, detector, i, slice(None), p["fine_spacing_um"]
+            )
+            image = illuminated_point(blur, 0.0, 0.0, scan, excitation_nm, config)
+            yield OpticalPlane(float(scan), rows, columns, image / total)
+
+    if projection:
+        image = sum_projection(planes(), p["angle_deg"])
+        return _bin_response([image.photons_per_ms], 1, config)
+    return _bin_response((img.photons_per_ms for img in planes()), len(scans), config)
+
+
+def cartesian_point_response(
+    config: Mapping, wavelength_nm: float, *, z_step_um: float, projection: bool = False
+) -> xp.ndarray:
+    """Bin the independent O1 point response with an XY sheet stepped along Z."""
+    config = dict(config, microscope=dict(config["microscope"], angle_deg=0.0))
+    axes, psf = detection_psf(config, wavelength_nm)
+    pitch = config["microscope"]["fine_spacing_um"]
+    y, x = point_sensor_axes(config)
+    z = centered_axis(axes.z[-1], z_step_um)
+
+    def planes() -> Iterator[xp.ndarray]:
+        """Integrate the O1 intensity over the fine sensor cell area."""
+        for depth in z:
+            points = CartesianZYX(depth, y[:, None], x)
+            blur = sample_cartesian(psf, None, points, pitch)
+            image = illuminated_point(blur, 0.0, -depth, 0.0, wavelength_nm, config)
+            yield image * pitch**2
+
+    if projection:
+        image = sum(planes(), start=xp.zeros((len(y), len(x)), dtype=xp.float64))
+        return _bin_response([image], 1, config)
+    return _bin_response(planes(), len(z), config)
 
 
 def point_photon_rates(
@@ -113,14 +200,14 @@ def point_photon_rates(
         )
         rate = xp.zeros((len(k), len(j)), dtype=xp.float64)
         for a, b, c in xp.ndindex(2, 2, 2):
-            sheet = light_sheet(y[b] - scans[k], z[a], 0, nm, config)
             offsets = ObliqueSRX(
                 scans[k, None] - y[b] - origin.s[a],
                 rows[i, None] - origin.r[a],
                 columns[j] - x[c],
             )
             blur = fields._o3_plane(psf, offsets, p)
-            rate += density[a, b, c] * lateral[c] * sheet[:, None] * blur
+            image = illuminated_point(blur, y[b], z[a], scans[k], nm, config)
+            rate += density[a, b, c] * lateral[c] * image
         yield (k[:, None], i[:, None], j), rate * scale
 
 
@@ -175,22 +262,23 @@ def cartesian_scan(
         yield CartesianPlane(depth, sensor_y, sensor_x, mean)
 
 
-def sum_projection(planes: Sequence[OpticalPlane], angle_deg: float) -> CartesianPlane:
+def sum_projection(planes: Iterable[OpticalPlane], angle_deg: float) -> CartesianPlane:
     """Shear a mirror sweep into a Z projection and restore the XY pixel scale.
 
     A row r at scan position s maps to detector row u = r + s/cos(theta).
     The lab coordinate Y = u cos(theta) is independent of the emitter depth.
     """
-    center = planes[len(planes) // 2]
-    height, width = center.photons_per_ms.shape
-    pitch = center.row_um[1] - center.row_um[0]
+    planes = iter(planes)
+    first = next(planes)
+    height, width = first.photons_per_ms.shape
+    pitch = first.row_um[1] - first.row_um[0]
     cosine = xp.cos(xp.deg2rad(angle_deg))
 
     # Keep the entire camera field through the intermediate optical stretch.
     rows = int(xp.ceil(height / cosine))
     summed = xp.zeros((rows, width), dtype=xp.float64)
     identity = xp.eye(2)
-    for plane in planes:
+    for plane in chain((first,), planes):
         shift = plane.scan_um / (pitch * cosine)
         summed += ndimage.affine_transform(
             plane.photons_per_ms.astype(xp.float64, copy=False),
@@ -204,7 +292,7 @@ def sum_projection(planes: Sequence[OpticalPlane], angle_deg: float) -> Cartesia
     # Integrate between the XY row edges so compression preserves photon counts.
     edges = (xp.arange(height + 1) - height / 2) / cosine + rows / 2
     rates = integrate_cells(summed, edges)
-    return CartesianPlane(None, center.row_um, center.x_um, rates)
+    return CartesianPlane(None, first.row_um, first.x_um, rates)
 
 
 def render_scan(

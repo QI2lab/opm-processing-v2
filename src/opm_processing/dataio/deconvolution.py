@@ -258,10 +258,13 @@ def load_deconvolution_psfs(
             np.load(path) if Path(path).suffix == ".npy" else np.asarray(imread(path))
             for path in tqdm(measured_paths, desc="PSFs", unit="PSF")
         ], None
-    from opm_processing.imageprocessing.opmpsf import generate_opm_psf
+    from opm_processing.imageprocessing.opmpsf import prepare_rlgc_kernel
     from opm_processing.simulation import PROJECTION_STEP_UM, load_config
+    from opm_processing.simulation.optics import point_response
 
     config = load_config()
+    sizes = acquisition.index_sizes
+    config["camera_shape_yx"] = [sizes["y"], sizes["x"]]
     p = config["microscope"]
     p.update(pixel_size_um=acquisition.pixel_size_um, angle_deg=acquisition.angle_deg)
     step = PROJECTION_STEP_UM if projection else reconstruction_step_um
@@ -273,12 +276,14 @@ def load_deconvolution_psfs(
         for channel, emission in zip(acquisition.channels, emissions, strict=True)
     ]
     kernels = [
-        generate_opm_psf(
-            config,
-            excitation_nm=excitation,
-            emission_nm=emission * 1000,
-            scan_step_um=step,
-            projection=projection,
+        prepare_rlgc_kernel(
+            point_response(
+                config,
+                excitation_nm=excitation,
+                emission_nm=emission * 1000,
+                scan_step_um=step,
+                projection=projection,
+            )
         )
         for excitation, emission in tqdm(
             zip(excitation_nm, emissions, strict=True),
@@ -289,6 +294,7 @@ def load_deconvolution_psfs(
     ]
     parameters = {
         "model": "pyotf-o3",
+        "camera_shape_yx": config["camera_shape_yx"],
         "excitation_wavelengths_nm": excitation_nm,
         "illumination_na": config["optics"]["illumination_na"],
         "scan_step_um": step,
