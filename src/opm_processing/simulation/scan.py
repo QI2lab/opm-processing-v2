@@ -43,6 +43,19 @@ def camera_grid_center(
     return center.to_cartesian(xp.deg2rad(theta_deg))
 
 
+def cartesian_reference_grid(
+    shape: Sequence[int], pixel_size_um: float, scan_step_um: float, theta_deg: float
+) -> tuple[xp.ndarray, float, int]:
+    """Return paired Z midpoints, the nearest camera Y center in µm and its first row."""
+    pitch = pixel_size_um
+    cz, cy, _ = camera_grid_center(shape, pitch, scan_step_um, theta_deg)
+    half_rows = (shape[1] - 1) / 2
+    y0 = round(cy / pitch - half_rows)
+    center_y = (y0 + half_rows) * pitch - cy
+    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+    return z_um, center_y, y0
+
+
 def sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
     """Return fine row and column coordinates relative to the sensor center."""
     p = config["microscope"]

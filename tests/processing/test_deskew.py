@@ -5,9 +5,7 @@ import pytest
 from opm_processing.imageprocessing.camera import camera_correct
 from opm_processing.imageprocessing.opmtools import deskew_coverage, orthogonal_deskew
 from opm_processing.simulation.backend import signal, to_host, xp
-from opm_processing.simulation.camera import capture_scan
-from opm_processing.simulation.optics import cartesian_scan
-from opm_processing.simulation.scan import camera_grid_center
+from opm_processing.simulation.scan import cartesian_reference_grid
 
 pytestmark = pytest.mark.unit
 
@@ -26,6 +24,7 @@ def test_deskew(
     lab_scene,
     camera_volume,
     camera_calibration,
+    cartesian_capture,
     optical_settings,
     exposure_ms,
     simulation_parameters,
@@ -37,21 +36,12 @@ def test_deskew(
     step, _, nm = optical_settings
     height, width = camera.shape_yx
 
-    # Center the Cartesian camera on the nearest rows of the physical output grid.
-    cz, cy, _ = camera_grid_center(camera_volume.shape, pitch, step, angle)
-    y0 = round(cy / pitch - (height - 1) / 2)
-    center_y = (y0 + (height - 1) / 2) * pitch - cy
-    # Default deskew averages adjacent Z planes, placing each sample at their midpoint.
-    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
-    planes = cartesian_scan(
-        lab_scene,
-        simulation_parameters,
-        wavelength_nm=nm,
-        z_um=z_um,
-        center_y_um=center_y,
+    z_um, center_y, y0 = cartesian_reference_grid(
+        camera_volume.shape, pitch, step, angle
     )
-    # Use a separate noise stream from the oblique camera fixture.
-    raw = capture_scan(tuple(planes), camera, exposure_ms=exposure_ms, seed=1)
+    raw = cartesian_capture(
+        lab_scene, exposure_ms, wavelength_nm=nm, z_um=z_um, center_y_um=center_y
+    )
     reference = camera_correct(
         to_host(raw), camera.offset_adu, camera.electrons_per_adu
     )

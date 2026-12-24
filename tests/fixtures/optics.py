@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
@@ -282,46 +281,52 @@ def illumination_fields(simulation_parameters, camera_calibration):
 @pytest.fixture(scope="package")
 def cartesian_z_um(simulation_parameters, camera_calibration):
     """Sample the Cartesian reference at the centers of paired Z planes."""
-    from opm_processing.simulation.backend import xp
-    from opm_processing.simulation.scan import camera_grid_center
+    from opm_processing.simulation.scan import cartesian_reference_grid
 
     microscope = simulation_parameters["microscope"]
-    pitch = microscope["pixel_size_um"]
-    cz, _, _ = camera_grid_center(
+    z_um, _, _ = cartesian_reference_grid(
         (1, *camera_calibration.shape_yx),
-        pitch,
+        microscope["pixel_size_um"],
         microscope["scan_step_um"],
         microscope["angle_deg"],
     )
-    return xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
+    return z_um
 
 
 @pytest.fixture(scope="package")
-def cartesian_projections(
-    lab_scene_factory, simulation_parameters, camera_calibration, cartesian_z_um
-):
-    """Digitize the blurred Cartesian Z sum at the projection exposures for each ROI."""
-    from opm_processing.simulation.backend import xp
+def cartesian_capture(simulation_parameters, camera_calibration):
+    """Use an independent noise stream for the reference microscope."""
     from opm_processing.simulation.camera import capture_scan
-    from opm_processing.simulation.optics import cartesian_scan
+    from opm_processing.simulation.optics import cartesian_projection, cartesian_scan
+
+    def capture(scene, exposure_ms, *, roi_zyx=(0, 0, 0), projection=False, **settings):
+        planes = cartesian_scan(
+            scene, simulation_parameters, roi_zyx=roi_zyx, **settings
+        )
+        if projection:
+            planes = (cartesian_projection(planes),)
+        return capture_scan(
+            planes, camera_calibration, exposure_ms=exposure_ms, roi_zyx=roi_zyx, seed=1
+        )
+
+    return capture
+
+
+@pytest.fixture(scope="package")
+def cartesian_projections(lab_scene_factory, cartesian_capture, cartesian_z_um):
+    """Digitize the blurred Cartesian Z sum at the projection exposures for each ROI."""
 
     @cache
     def render(target, profile, wavelength_nm, roi):
-        planes = tuple(
-            cartesian_scan(
+        return {
+            ms: cartesian_capture(
                 lab_scene_factory(target),
-                simulation_parameters,
+                ms,
                 wavelength_nm=wavelength_nm,
                 z_um=cartesian_z_um,
                 profile=profile,
                 roi_zyx=roi,
-            )
-        )
-        rates = xp.stack([plane.photons_per_ms for plane in planes])
-        summed = replace(planes[0], photons_per_ms=rates.sum(axis=0, dtype=xp.float64))
-        return {
-            ms: capture_scan(
-                (summed,), camera_calibration, exposure_ms=ms, roi_zyx=roi, seed=1
+                projection=True,
             )[0]
             for ms in PROJECTION_EXPOSURES_MS
         }

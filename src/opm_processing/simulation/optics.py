@@ -89,13 +89,13 @@ def illuminated_point(
 
 
 def _bin_response(
-    planes: Iterable[xp.ndarray], count: int, config: Mapping
+    planes: Iterable[OpticalPlane | CartesianPlane], count: int, config: Mapping
 ) -> xp.ndarray:
     """Integrate one plane at a time into a single camera-sized stack."""
     camera = Camera.from_config(config)
     response = xp.empty((count, *camera.shape_yx), dtype=xp.float64)
     for output, plane in zip(response, planes, strict=True):
-        output[...] = bin_sensor_pixels(plane, camera)
+        output[...] = bin_sensor_pixels(plane.photons_per_ms, camera)
     return response
 
 
@@ -131,8 +131,8 @@ def point_response(
 
     if projection:
         image = sum_projection(planes(), p["angle_deg"])
-        return _bin_response([image.photons_per_ms], 1, config)
-    return _bin_response((img.photons_per_ms for img in planes()), len(scans), config)
+        return _bin_response([image], 1, config)
+    return _bin_response(planes(), len(scans), config)
 
 
 def cartesian_point_response(
@@ -145,16 +145,16 @@ def cartesian_point_response(
     y, x = point_sensor_axes(config)
     z = centered_axis(axes.z[-1], z_step_um)
 
-    def planes() -> Iterator[xp.ndarray]:
+    def planes() -> Iterator[CartesianPlane]:
         """Integrate the O1 intensity over the fine sensor cell area."""
         for depth in z:
             points = CartesianZYX(depth, y[:, None], x)
             blur = sample_cartesian(psf, None, points, pitch)
             image = illuminated_point(blur, 0.0, -depth, 0.0, wavelength_nm, config)
-            yield image * pitch**2
+            yield CartesianPlane(float(depth), y, x, image * pitch**2)
 
     if projection:
-        image = sum(planes(), start=xp.zeros((len(y), len(x)), dtype=xp.float64))
+        image = cartesian_projection(planes())
         return _bin_response([image], 1, config)
     return _bin_response(planes(), len(z), config)
 
@@ -266,6 +266,17 @@ def cartesian_scan(
         xp.maximum(mean, 0, out=mean)
         mean *= config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
         yield CartesianPlane(depth, sensor_y, sensor_x, mean)
+
+
+def cartesian_projection(planes: Iterable[CartesianPlane]) -> CartesianPlane:
+    """Sum Cartesian photon rates along Z before camera integration."""
+    planes = iter(planes)
+    first = next(planes)
+    rates = sum(
+        (plane.photons_per_ms for plane in planes),
+        start=first.photons_per_ms.astype(xp.float64),
+    )
+    return CartesianPlane(None, first.y_um, first.x_um, rates)
 
 
 def sum_projection(planes: Iterable[OpticalPlane], angle_deg: float) -> CartesianPlane:

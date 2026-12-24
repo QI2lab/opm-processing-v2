@@ -41,7 +41,6 @@ from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     AcquisitionMode,
     ScanMode,
-    capture_scan,
     digitize,
 )
 from opm_processing.simulation.metrics import (
@@ -49,9 +48,9 @@ from opm_processing.simulation.metrics import (
     line_pair_dips,
     siemens_star_dips,
 )
-from opm_processing.simulation.optics import cartesian_point_response, cartesian_scan
+from opm_processing.simulation.optics import cartesian_point_response
 from opm_processing.simulation.saving import camera_events, save_acquisition
-from opm_processing.simulation.scan import camera_grid_center
+from opm_processing.simulation.scan import camera_grid_center, cartesian_reference_grid
 
 pytestmark = pytest.mark.integration
 
@@ -256,35 +255,28 @@ def cartesian_camera(
     processing_scan,
     lab_scene_factory,
     camera_calibration,
-    simulation_parameters,
+    cartesian_capture,
 ):
     """Digitize every position once at the physical bin centers of the 0.4 µm scan."""
     acquisition = load_acquisition_metadata(processing_scan(0.4, "mirror"))
-    pitch = acquisition.pixel_size_um
-    cz, cy, _ = camera_grid_center(
+    z_um, center_y, _ = cartesian_reference_grid(
         acquisition.shape[-3:],
-        pitch,
+        acquisition.pixel_size_um,
         acquisition.scan_axis_step_um,
         acquisition.angle_deg,
     )
-    half_rows = (camera_calibration.shape_yx[0] - 1) / 2
-    center_y = (round(cy / pitch - half_rows) + half_rows) * pitch - cy
-    z_um = xp.arange(pitch / 2, 2 * cz, 2 * pitch) - cz
     scene = lab_scene_factory(target)
     camera = camera_calibration
 
     def capture_position(roi):
-        planes = cartesian_scan(
+        raw = cartesian_capture(
             scene,
-            simulation_parameters,
+            exposure_ms,
             wavelength_nm=wavelength_nm,
             z_um=z_um,
             center_y_um=center_y,
             profile=profile,
             roi_zyx=roi,
-        )
-        raw = capture_scan(
-            tuple(planes), camera, exposure_ms=exposure_ms, roi_zyx=roi, seed=1
         )
         calibrated = camera_correct(
             to_host(raw), camera.offset_adu, camera.electrons_per_adu

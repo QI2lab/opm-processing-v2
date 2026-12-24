@@ -17,7 +17,6 @@ from opm_processing.simulation.metrics import (
 )
 from opm_processing.simulation.optics import (
     cartesian_point_response,
-    illumination_profile,
     point_response,
 )
 
@@ -83,6 +82,7 @@ def test_point_mtf(
     camera_volume,
     point_geometry,
     camera_calibration,
+    illumination_fields,
     optical_settings,
     scan_factor,
     simulation_parameters,
@@ -99,12 +99,7 @@ def test_point_mtf(
     calibrated = camera_correct(
         to_host(camera_volume), camera.offset_adu, camera.electrons_per_adu
     )
-    width = camera.shape_yx[1]
-    x = (xp.arange(width) - (width - 1) / 2) * pitch
-    field = illumination_profile(x, width * pitch, profile, simulation_parameters)
-    instrument = illumination_correct(
-        calibrated, to_host(xp.broadcast_to(field, camera.shape_yx))
-    )
+    instrument = illumination_correct(calibrated, to_host(illumination_fields[profile]))
 
     # RLGC blurs on the reconstruction grid and samples only the acquired planes.
     psf = prepare_rlgc_kernel(
