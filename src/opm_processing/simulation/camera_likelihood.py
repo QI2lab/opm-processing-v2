@@ -15,6 +15,8 @@ from scipy.stats import poisson
 from opm_processing.simulation.backend import ndtr, special, xp
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from numpy.typing import ArrayLike
 
     from opm_processing.simulation.camera import Camera
@@ -54,6 +56,62 @@ def read_noise_moments(
     return probability, adc_variance, mean, variance
 
 
+def _count_groups(
+    codes: xp.ndarray,
+    rates: xp.ndarray,
+    gain: xp.ndarray,
+    camera: Camera,
+    tail_probability: float,
+) -> Iterator[tuple[xp.ndarray, xp.ndarray]]:
+    """Group similar pixels and yield their indices and possible photon counts."""
+    # A bright recorded code can lie far beyond a dim model's Poisson quantile.
+    adc_upper = xp.maximum(
+        (codes.astype(xp.float64) + 0.5 - camera.offset_adu) * camera.electrons_per_adu,
+        0,
+    )
+    exponents = xp.frexp(xp.maximum(rates, adc_upper / gain))[1]
+    order = xp.lexsort(xp.stack((codes, exponents)))
+    boundaries = xp.flatnonzero(xp.diff(exponents[order])) + 1
+    for group in xp.split(order, boundaries.tolist()):
+        # The largest rate bounds the omitted Poisson tail for the entire group.
+        # CuPy has no Poisson inverse survival function.
+        stop = int(poisson.isf(tail_probability, float(xp.max(rates[group])))) + 1
+        upper_counts = (
+            adc_upper[group] - camera.read_noise_e * special.ndtri(tail_probability)
+        ) / gain[group]
+        stop = max(stop, int(xp.ceil(xp.max(upper_counts))))
+        yield group, xp.arange(stop + 1, dtype=xp.float64)
+
+
+def _log_readout(codes: xp.ndarray, charge: xp.ndarray, camera: Camera) -> xp.ndarray:
+    """Return log P(ADC code | charge) for each code and possible charge."""
+    adc = codes[:, None]
+    if camera.read_noise_e == 0:
+        return xp.where(adc == camera.adc_codes(charge), 0, -xp.inf)
+
+    centers = adc.astype(xp.float64) - camera.offset_adu
+    lower, upper = _adc_edges(adc, centers, camera.max_code)
+    lo = (lower * camera.electrons_per_adu - charge) / camera.read_noise_e
+    hi = (upper * camera.electrons_per_adu - charge) / camera.read_noise_e
+    # Reflect positive intervals to avoid subtracting CDFs near one.
+    log_hi = special.log_ndtr(xp.where(lo > 0, -lo, hi))
+    log_lo = special.log_ndtr(xp.where(lo > 0, -hi, lo))
+    with errstate(divide="ignore", invalid="ignore"):
+        return log_hi + xp.log(-xp.expm1(log_lo - log_hi))
+
+
+def _log_count_mixture(
+    rates: xp.ndarray,
+    counts: xp.ndarray,
+    log_factorial: xp.ndarray,
+    log_readout: xp.ndarray,
+) -> xp.ndarray:
+    """Marginalize each pixel's readout probability over Poisson photon counts."""
+    rate = rates[:, None]
+    log_poisson = special.xlogy(counts, rate) - rate - log_factorial
+    return special.logsumexp(log_poisson + log_readout, axis=1)
+
+
 def camera_log_likelihood(
     raw: ArrayLike,
     expectation: ArrayLike,
@@ -91,7 +149,6 @@ def camera_log_likelihood(
         xp.asarray(expectation, xp.float64),
         xp.asarray(1.0) if camera.detector_gain_x is None else camera.detector_gain_x,
     )
-    gain = gain.ravel()
     if (
         xp.any(codes != xp.rint(codes))
         or xp.any(codes < 0)
@@ -103,37 +160,15 @@ def camera_log_likelihood(
         raise ValueError(
             "Require recorded ADC codes, nonnegative rates and a valid tail probability"
         )
+    shape = codes.shape
+    codes, rates, gain = codes.ravel(), rates.ravel(), gain.ravel()
     result = xp.empty(codes.size, dtype=xp.float64)
-    # Group similar rate/code scales to reuse probabilities. Each group's
-    # Poisson upper limit uses its largest rate, so the SAME absolute tail bound
-    # holds for every pixel by Poisson stochastic ordering. Every sum still
-    # starts at zero, retaining rare low-code events even under a bright model.
-    # Include the recorded interval even under a dim prediction: a rare bright
-    # code can require n far beyond that prediction's Poisson upper quantile.
-    adc_upper = xp.maximum(
-        (codes.ravel().astype(xp.float64) + 0.5 - camera.offset_adu)
-        * camera.electrons_per_adu,
-        0,
-    )
-    exponents = xp.frexp(xp.maximum(rates.ravel(), adc_upper / gain))[1]
-    order = xp.lexsort(xp.stack((codes.ravel(), exponents)))
-    boundaries = xp.flatnonzero(xp.diff(exponents[order])) + 1
-    for group in xp.split(order, boundaries.tolist()):
-        # CuPy has no Poisson inverse survival function.
-        stop = (
-            int(poisson.isf(tail_probability, float(xp.max(rates.ravel()[group])))) + 1
-        )
-        # Convert the ADC edge and read-noise margin back to photon counts.
-        upper_counts = (
-            adc_upper[group] - camera.read_noise_e * special.ndtri(tail_probability)
-        ) / gain[group]
-        stop = max(stop, int(xp.ceil(xp.max(upper_counts))))
-        counts = xp.arange(stop + 1, dtype=xp.float64)
+    for group, counts in _count_groups(codes, rates, gain, camera, tail_probability):
         log_factorial = special.gammaln(counts + 1)
         batch = max(1, 262144 // counts.size)
         for start in range(0, group.size, batch):
             indices = group[start : start + batch]
-            adc = codes.ravel()[indices]
+            adc = codes[indices]
             if camera.detector_gain_x is None:
                 adc, inverse = xp.unique(adc, return_inverse=True)
                 charge = counts
@@ -141,23 +176,8 @@ def camera_log_likelihood(
                 # Equal ADC codes can have different responses across columns.
                 inverse = slice(None)
                 charge = counts * gain[indices, None]
-            adc = adc[:, None]
-            rate = rates.ravel()[indices, None]
-            if camera.read_noise_e == 0:
-                digitized = camera.adc_codes(charge)
-                log_interval = xp.where(adc == digitized, 0, -xp.inf)
-            else:
-                centers = adc.astype(xp.float64) - camera.offset_adu
-                lower, upper = _adc_edges(adc, centers, camera.max_code)
-                lo = (lower * camera.electrons_per_adu - charge) / camera.read_noise_e
-                hi = (upper * camera.electrons_per_adu - charge) / camera.read_noise_e
-                # Reflect positive intervals to avoid subtracting CDFs near one.
-                log_hi = special.log_ndtr(xp.where(lo > 0, -lo, hi))
-                log_lo = special.log_ndtr(xp.where(lo > 0, -hi, lo))
-                with errstate(divide="ignore", invalid="ignore"):
-                    log_interval = log_hi + xp.log(-xp.expm1(log_lo - log_hi))
-            log_poisson = special.xlogy(counts, rate) - rate - log_factorial
-            result[indices] = special.logsumexp(
-                log_poisson + log_interval[inverse], axis=1
+            log_readout = _log_readout(adc, charge, camera)
+            result[indices] = _log_count_mixture(
+                rates[indices], counts, log_factorial, log_readout[inverse]
             )
-    return result.reshape(codes.shape)
+    return result.reshape(shape)
