@@ -21,15 +21,14 @@ PROJECTION_STEP_UM = 0.4
 
 def clear_simulation_caches() -> None:
     """Release camera weights, FFT plans and unused memory between acquisitions."""
-    from opm_processing.simulation.backend import gpu, xp
+    from opm_processing.simulation.backend import gpu, release_buffers, xp
     from opm_processing.simulation.camera import pixel_weights
 
     pixel_weights.cache_clear()
     if gpu:
         xp.fft.config.get_plan_cache().clear()
         gc.collect()
-        xp.get_default_memory_pool().free_all_blocks()
-        xp.get_default_pinned_memory_pool().free_all_blocks()
+        release_buffers()
 
 
 def _validate_scan_step(mode: AcquisitionMode, scan_step_um: float) -> None:

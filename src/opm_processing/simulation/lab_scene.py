@@ -44,7 +44,7 @@ def _point_layout(
     count = layout["point_count"]
     i = xp.arange(count)
     x = width * ((i + 0.5) / count - 0.5)
-    cosine = xp.cos(theta)
+    cosine = ObliqueSRX(0.0, 1.0, 0.0).to_cartesian(theta).y
     scan = (i % 3 - 1) * height * cosine
     # Sample the portion of each tilted row inside the Cartesian camera field.
     half = height / 2 - spacing
@@ -97,7 +97,7 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     rows, columns = config["camera_shape_yx"]
     theta = xp.deg2rad(p["angle_deg"])
     height = rows * p["pixel_size_um"]
-    depth = height * float(xp.sin(theta))
+    depth = ObliqueSRX(0.0, height, 0.0).to_cartesian(theta).z
     width = columns * p["pixel_size_um"]
     roi_z = roi_x = xp.array([0.0])
     specimens = config["specimens"]

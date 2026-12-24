@@ -10,7 +10,7 @@ from tests.fixtures.optics import (
     projection_settings,
 )
 
-from opm_processing.simulation.backend import ndimage, xp
+from opm_processing.simulation.backend import xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.fields import (
     _o3_focal_grid,
@@ -22,6 +22,7 @@ from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
     _illuminated_roi,
     _response_axes,
+    _sample_cartesian,
     cartesian_scan,
     detection_psf,
     illumination_profile,
@@ -123,15 +124,16 @@ def point_psf(request, simulation_parameters):
     grid = ObliqueSRX(scans, rows, rows)
     origin = CartesianZYX(*(xp.zeros(1) for _ in range(3)))
     shape = _o3_shape(origin, grid, p)
-    return o3_psf(simulation_parameters, request.param, shape)
+    volume, total = o3_psf(simulation_parameters, request.param, shape)
+    focus = _o3_focal_grid(volume.shape, p)
+    return grid, volume, total, _o3_plane(volume, focus, p) / total
 
 
 def test_oblique_psf_is_centered(simulation_parameters, point_psf):
     """The relay peaks at the origin and its full in-focus O3 image sums to one."""
     p = simulation_parameters["microscope"]
-    volume, total = point_psf
-    scans, rows, _ = _response_axes(p)
-    axes = ObliqueSRX(scans, rows, rows)
+    axes, volume, total, focus = point_psf
+    scans, rows, _ = axes
     psf = (
         xp.stack(
             [_o3_plane(volume, ObliqueSRX(s, rows[:, None], rows), p) for s in scans]
@@ -143,17 +145,15 @@ def test_oblique_psf_is_centered(simulation_parameters, point_psf):
         assert len(axis) == 2 * index + 1
         assert axis[index] == 0
     assert xp.allclose(psf, psf[..., ::-1], rtol=1e-7, atol=1e-5 * psf.max())
-    focus = _o3_plane(volume, _o3_focal_grid(volume.shape, p), p)
-    xp.testing.assert_allclose((focus / total).sum(), 1, rtol=1e-6)
+    xp.testing.assert_allclose(focus.sum(), 1, rtol=1e-6)
 
 
 def test_psf_normalization_independent_of_width(simulation_parameters, point_psf):
     """Cropping the O3 image at focus collects less light at the same peak."""
     p = simulation_parameters["microscope"]
-    volume, total = point_psf
+    _, volume, total, large = point_psf
     focus = _o3_focal_grid(volume.shape, p)
     small = _o3_plane(volume, focus._replace(x=_response_axes(p).x), p) / total
-    large = _o3_plane(volume, focus, p) / total
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
 
@@ -235,20 +235,14 @@ def test_cartesian_point_image(
     pitch = config["microscope"]["fine_spacing_um"]
     optics = config["optics"]
     waist = (nm / 1000) / (xp.pi * optics["illumination_na"])
-    (hz, hy, hx), psf = detection_psf(config, nm)
+    axes, psf = detection_psf(config, nm)
     psf = psf.astype(xp.float64)
     scan = cartesian_scan(centered_point, config, wavelength_nm=nm, z_um=cartesian_z_um)
 
     peaks, errors = [], []
     for z, plane in zip(cartesian_z_um, scan, strict=True):
-        coordinates = xp.broadcast_arrays(
-            (z - hz[0]) / pitch,
-            (plane.y_um[:, None] - hy[0]) / pitch,
-            (plane.x_um - hx[0]) / pitch,
-        )
-        response = ndimage.map_coordinates(
-            psf, xp.stack(coordinates), order=1, mode="grid-constant", prefilter=False
-        )
+        points = CartesianZYX(z, plane.y_um[:, None], plane.x_um)
+        response = _sample_cartesian(psf, axes, points, pitch)
         sheet = xp.exp(-2 * (z / waist) ** 2)
         expected = optics["source_rate_per_ms"] * pitch**2 * sheet * response
         peaks.append(expected.max())
@@ -265,9 +259,7 @@ def emitter_reference(
     scene = lab_scene_factory("points")
     x, y, z = scene.centers_xyz_um.T
     theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
-    # Project onto the sheet normal before dividing so crossings at zero stay zero.
-    scan = (y * xp.sin(theta) - z * xp.cos(theta)) / xp.sin(theta)
-    positions = xp.column_stack((scan, z / xp.sin(theta), x))
+    positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
     step, profile, nm = optical_settings
     peaks = [
         (indices, rate.argmax())

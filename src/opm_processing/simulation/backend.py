@@ -1,25 +1,14 @@
 """Use the visible CUDA device for simulation, or NumPy and SciPy on CPU."""
 
-import os
-
-import numpy as np
-
-cp = None
-if os.getenv("CUDA_VISIBLE_DEVICES") != "-1":
-    try:
-        import cupy as cp
-    except ModuleNotFoundError as error:
-        if error.name != "cupy":
-            raise
-
-gpu = cp is not None and cp.is_available()
-xp = cp if gpu else np
+from pyotf.backend import gpu, to_host, xp
 
 if gpu:
     from cupyx.scipy import ndimage, signal, sparse, special
+    from cupyx.scipy.fft import irfftn
     from cupyx.scipy.interpolate import PPoly
 else:
     from scipy import ndimage, signal, sparse, special
+    from scipy.fft import irfftn
     from scipy.interpolate import PPoly
 
 ndtr = special.ndtr
@@ -27,8 +16,10 @@ ndtr = special.ndtr
 __all__ = [
     "PPoly",
     "gpu",
+    "irfftn",
     "ndimage",
     "ndtr",
+    "release_buffers",
     "signal",
     "sparse",
     "special",
@@ -37,6 +28,8 @@ __all__ = [
 ]
 
 
-def to_host(array: xp.ndarray) -> np.ndarray:
-    """Hand camera data to host-only processing or acquisition I/O."""
-    return cp.asnumpy(array) if gpu else array
+def release_buffers() -> None:
+    """Release unused device and pinned transfer buffers between operations."""
+    if gpu:
+        xp.get_default_memory_pool().free_all_blocks()
+        xp.get_default_pinned_memory_pool().free_all_blocks()

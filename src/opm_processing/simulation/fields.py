@@ -10,10 +10,16 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from pyotf.otf import HanserPSF
-from pyotf.utils import cart2pol
 from pyotf.zernike import fringe2degrees, zernike
 
-from opm_processing.simulation.backend import gpu, ndimage, to_host, xp
+from opm_processing.simulation.backend import (
+    gpu,
+    irfftn,
+    ndimage,
+    release_buffers,
+    to_host,
+    xp,
+)
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis
 from opm_processing.simulation.optics import (
@@ -36,18 +42,6 @@ if TYPE_CHECKING:
     from opm_processing.simulation.lab_scene import LabScene
     from opm_processing.simulation.optics import Profile
 
-if gpu:
-    from cupyx.scipy.fft import irfftn
-else:
-    from scipy.fft import irfftn
-
-
-def _release_buffers() -> None:
-    """Release unused device and pinned transfer buffers between operations."""
-    if gpu:
-        xp.get_default_memory_pool().free_all_blocks()
-        xp.get_default_pinned_memory_pool().free_all_blocks()
-
 
 @contextmanager
 def _uncached_fft() -> Iterator[None]:
@@ -59,11 +53,11 @@ def _uncached_fft() -> Iterator[None]:
     size = plans.get_size()
     plans.set_size(0)
     try:
-        _release_buffers()
+        release_buffers()
         yield
     finally:
         plans.set_size(size)
-        _release_buffers()
+        release_buffers()
 
 
 def _pupil_size(width: int, p: Mapping) -> int:
@@ -150,14 +144,19 @@ def _apply_dm(
     if not active.size:
         return pupil
     # The pupil radius and ray coordinates scale together in the relay to the DM.
-    k = xp.fft.fftshift(xp.fft.fftfreq(pupil.shape[-1], p["fine_spacing_um"]))
-    r, theta = cart2pol(k[:, None], k[None, :], xp=xp)
-    wavelength_um = emission_nm / 1000
-    rho = r * wavelength_um / p["numerical_aperture"]
+    o1 = _o1_objective(p, emission_nm, pupil.shape[-1])
+    o1._gen_kr()
+    rho = o1._kr * o1.wl / o1.na
     # Array slot 0 is WaveKit mode 1, or Fringe mode 2 (piston omitted).
-    modes = zernike(rho, theta, *fringe2degrees(active + 2, xp=xp), norm=True, xp=xp)
+    modes = zernike(rho, o1._phi, *fringe2degrees(active + 2, xp=xp), norm=True, xp=xp)
     wavefront_um = (weights[active, None, None] * modes).sum(axis=0)
-    return pupil * xp.exp(2j * xp.pi * wavefront_um / wavelength_um)
+    return pupil * xp.exp(2j * xp.pi * xp.fft.fftshift(wavefront_um) / o1.wl)
+
+
+def _center_pad(length: int, size: int) -> tuple[int, int]:
+    """Align the FFT origin at index n // 2 for even and odd sample counts."""
+    before = size // 2 - length // 2
+    return before, size - length - before
 
 
 def o2_pupil(
@@ -187,8 +186,7 @@ def o2_pupil(
     field = _apply_dm(pupil_1, p, emission_nm, dm_zernike_um)
     n = field.shape[-1]
     if o2.size != n:
-        before = o2.size // 2 - n // 2
-        pad = (before, o2.size - n - before)
+        pad = _center_pad(n, o2.size)
         field = xp.pad(field, ((0, 0), pad, pad))
     o2._gen_kr()
     channels = xp.fft.ifftshift(field, axes=(-2, -1))
@@ -196,15 +194,26 @@ def o2_pupil(
     return O2Pupil(o2, channels)
 
 
+def _propagate_channels(
+    objective: HanserPSF, channels: xp.ndarray, z_um: float | xp.ndarray
+) -> Iterator[HanserPSF]:
+    """Propagate one complex pupil at a time with O1's corrections already applied."""
+    model = copy(objective)
+    model.zrange = z_um
+    model.vec_corr = model.condition = "none"
+    for channel in channels:
+        with _uncached_fft():
+            model.apply_pupil(channel)
+            yield model
+
+
 def cartesian_field(remote: O2Pupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
     """Return complex (channel, Z2, Y2, X2) samples at the requested remote depths.
 
     The centered X2 and Y2 axes both have pitch `remote.o2.res` in µm.
     """
-    o2 = copy(remote.o2)
-    o2.zrange = z_2_um
-    with _uncached_fft():
-        return o2._pupil_to_psf(remote.channels[:, None] * o2._calc_defocus())
+    fields = _propagate_channels(remote.o2, remote.channels, z_2_um)
+    return xp.stack([field.PSFa[0] for field in fields])
 
 
 def cartesian_psf(
@@ -217,16 +226,9 @@ def cartesian_psf(
     O1 has already applied the vectorial and sine-condition factors. Propagate
     each component through the complete Z range and add its intensity.
     """
-    model = copy(objective)
-    model.zrange = z_um
-    model._gen_kr()
-    defocus = model._calc_defocus()
-    intensity = xp.zeros((len(z_um), model.size, model.size), dtype=xp.float64)
-    for channel in channels:
-        with _uncached_fft():
-            model.PSFa = model._pupil_to_psf((channel * defocus)[None])
-            intensity += model.PSFi
-            del model.PSFa, model.PSFi
+    intensity = xp.zeros((len(z_um), objective.size, objective.size), dtype=xp.float64)
+    for field in _propagate_channels(objective, channels, z_um):
+        intensity += field.PSFi
     return intensity
 
 
@@ -309,10 +311,7 @@ def cartesian_image(
 
 def _object_spectrum(fluorescence: np.ndarray | xp.ndarray, size: int) -> xp.ndarray:
     """Transform the entire excited volume on the centered O1 grid."""
-    pad = []
-    for length in fluorescence.shape:
-        before = size // 2 - length // 2
-        pad.append((before, size - length - before))
+    pad = [_center_pad(length, size) for length in fluorescence.shape]
     source = xp.fft.ifftshift(xp.pad(xp.asarray(fluorescence), pad))
     del fluorescence
     with _uncached_fft():
@@ -329,7 +328,7 @@ def _image_from_spectrum(
     n = otf.shape[0]
     if n != size:
         spectrum = _remote_spectrum(spectrum, n)
-        _release_buffers()
+        release_buffers()
     spectrum *= xp.asarray(otf)
     with _uncached_fft():
         image = irfftn(spectrum, s=(n, n, n), overwrite_x=True)
@@ -534,7 +533,7 @@ def o3_psf(
     del remote
     psf = _psf_volume(objective, channels, shape_2, batch=3)
     del channels, objective
-    _release_buffers()
+    release_buffers()
 
     focus = _o3_plane(psf, _o3_focal_grid(shape_2, p), p)
     return psf, focus.sum(dtype=xp.float64)
@@ -554,10 +553,9 @@ def _o3_images(
     """Use each X frequency batch for the entire scan before moving to the next."""
     kz, ky, kx = bins
     nz, ny, nx = shape_2
-    pad = []
-    for n, length in zip(shape_1, density.shape, strict=True):
-        before = n // 2 - length // 2
-        pad.append((before, n - length - before))
+    pad = [
+        _center_pad(length, n) for length, n in zip(density.shape, shape_1, strict=True)
+    ]
 
     # The sheet only varies in YZ, so the density's X transform is shared.
     with _uncached_fft():
