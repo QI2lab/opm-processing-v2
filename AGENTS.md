@@ -24,6 +24,11 @@ to report, not permission to rewrite the algorithm.
 - Keep ROI registration limited to the required overlaps and context. Preserve
   working GPU uploads and GPU downsampling. Memory fixes must consider both the
   peak within an operation and release between operations.
+- Run Python only from scripts, modules, or test files on disk, including for
+  backend checks and diagnostics. Never run inline Python through `-c`, standard
+  input, or an interactive prompt.
+- Do not set, override, or unset GPU environment variables, including those for
+  CUDA device selection, CuPy memory limits, and FFT caching.
 - On this workstation, use the GPU for all GPU-capable simulation, processing,
   tests, diagnostics, and benchmarks. Before starting the workload, verify the
   active backend in the run environment. For the simulator, confirm that
