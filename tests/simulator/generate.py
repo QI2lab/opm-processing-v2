@@ -13,6 +13,8 @@ from tests.fixtures.optics import (
     PROFILES,
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
+    acquisition_name,
+    position_image,
 )
 from yaozarrs import open_group
 
@@ -59,9 +61,7 @@ def test_generate_acquisition(
     mode,
 ):
     """Save one full simulation and reopen the recorded camera data for each position."""
-    path = (
-        output_directory / f"{target}_{profile}_{nm}nm_{step}um_{ms}ms_{mode}.ome.zarr"
-    )
+    path = output_directory / acquisition_name(target, (step, profile, nm), ms, mode)
     if not path.exists():
         store = simulate_acquisition(
             tmp_path / path.name,
@@ -77,10 +77,8 @@ def test_generate_acquisition(
 
     root = open_group(path)
     assert root.attrs["opm_v2"]["configuration"]["acq_config"]["opm_mode"] == mode
-    images = (root,)
-    if target == "spheres":
-        images = tuple(root[name] for name in root["OME"].ome_metadata().series)
-    for image in images:
+    for position in range(root.attrs["opm_v2"]["index_sizes"]["p"]):
+        image = position_image(root, target, position)
         data = image["0"].to_tensorstore()
         assert data.dtype.numpy_dtype == xp.uint16
         assert data.shape[-2:] == simulation_parameters["camera_shape_yx"]

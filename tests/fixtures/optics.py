@@ -8,6 +8,7 @@ from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
+from typing import get_args
 
 import numpy as np
 import pytest
@@ -17,10 +18,12 @@ from opm_processing.simulation import (
     load_config,
     simulate_acquisitions,
 )
+from opm_processing.simulation.lab_scene import Target
+from opm_processing.simulation.optics import Profile
 
-GEOMETRIES = ("points", "sphere", "spheres", "siemens-star", "line-pairs")
+GEOMETRIES = get_args(Target)
 CHANNELS_NM = (488, 637)
-PROFILES = ("uniform", "edge-taper", "edge-taper-dip")
+PROFILES = get_args(Profile)
 SCAN_STEPS_UM = (0.4, 0.8, 1.2)
 EXPOSURES_MS = (0.5, 10.0)
 PROJECTION_EXPOSURES_MS = (0.5,)
@@ -40,6 +43,25 @@ def freeze_metadata(value):
 
 
 PARAMETERS = freeze_metadata(load_config())
+point_roi = pytest.mark.parametrize(
+    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+)
+
+
+def acquisition_name(target, settings, exposure_ms, mode, *, gain=False):
+    """Name a simulator store consistently for generation and reuse."""
+    step, profile, nm = settings
+    suffix = "_column-gain" if gain else ""
+    return f"{target}_{profile}_{nm}nm_{step}um{suffix}_{exposure_ms}ms_{mode}.ome.zarr"
+
+
+def position_image(root, target, position):
+    """Open just the requested position in the recorded OME series order."""
+    if target != "spheres":
+        return root
+    series = root["OME"].ome_metadata().series
+    assert len(series) == root.attrs["opm_v2"]["index_sizes"]["p"]
+    return root[series[position]]
 
 
 @pytest.fixture(scope="session")
@@ -68,7 +90,11 @@ def _selected_outputs(items):
         elif "mode" in params:
             # The two-timepoint series reads both exposures of each point scan.
             for nm in CHANNELS_NM:
-                key = "points", (0.4, "uniform", nm), False
+                key = (
+                    "points",
+                    (PARAMETERS["microscope"]["scan_step_um"], "uniform", nm),
+                    False,
+                )
                 requested[key].update((params["mode"], ms) for ms in EXPOSURES_MS)
             continue
         else:
@@ -92,23 +118,24 @@ def saved_acquisitions(
 
     def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
         step, profile, nm = settings
-        prefix = f"{target}_{profile}_{nm}nm_{step}um"
         gain = detector_gain_x is not None
         key = target, settings, gain
         if existing and not gain:
-            return Path(existing) / f"{prefix}_{exposure_ms}ms_{mode}.ome.zarr"
+            return Path(existing) / acquisition_name(
+                target, settings, exposure_ms, mode
+            )
         if (key, mode, exposure_ms) in saved:
             return saved[key, mode, exposure_ms]
         config = simulation_parameters
         if gain:
-            prefix += "_column-gain"
             microscope = config["microscope"]
             camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
             config = dict(config, microscope=dict(microscope, camera=camera))
         variants = requested.pop(key, set())
         variants.add((mode, exposure_ms))
         paths = {
-            (kind, ms): directory / f"{prefix}_{ms}ms_{kind}.ome.zarr"
+            (kind, ms): directory
+            / acquisition_name(target, settings, ms, kind, gain=gain)
             for kind, ms in variants
         }
         simulate_acquisitions(

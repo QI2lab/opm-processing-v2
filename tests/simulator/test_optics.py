@@ -7,6 +7,7 @@ from tests.fixtures.optics import (
     CHANNELS_NM,
     PROFILES,
     SCAN_STEPS_UM,
+    point_roi,
     projection_settings,
 )
 
@@ -270,9 +271,7 @@ def emitter_reference(
     return positions, peaks
 
 
-@pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
-)
+@point_roi
 class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
 

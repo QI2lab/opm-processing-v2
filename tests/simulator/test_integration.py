@@ -10,6 +10,8 @@ from tests.fixtures.optics import (
     EXPOSURES_MS,
     PROFILES,
     PROJECTION_EXPOSURES_MS,
+    point_roi,
+    position_image,
     projection_settings,
 )
 from yaozarrs import open_group
@@ -65,9 +67,19 @@ def test_capture_order_and_seed(
         xp.testing.assert_array_equal(frame, expected)
 
 
-@pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
-)
+@pytest.fixture
+def projection_frame(
+    optical_volume, simulation_parameters, camera_calibration, exposure_ms, scene_roi
+):
+    """Expose the sheared optical sum once at the selected ROI."""
+    angle = simulation_parameters["microscope"]["angle_deg"]
+    summed = sum_projection(optical_volume, angle)
+    return capture_scan(
+        (summed,), camera_calibration, exposure_ms=exposure_ms, roi_zx=scene_roi[1]
+    )[0]
+
+
+@point_roi
 @pytest.mark.parametrize(
     "optical_settings",
     [pytest.param((PROJECTION_STEP_UM, "uniform", 488), id=f"{PROJECTION_STEP_UM}um")],
@@ -75,18 +87,11 @@ def test_capture_order_and_seed(
 )
 @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_projection_correlation(
-    optical_volume,
-    simulation_parameters,
-    camera_calibration,
-    cartesian_point_projections,
-    exposure_ms,
+    projection_frame, cartesian_point_projections, exposure_ms
 ):
     """Compare the full camera image to the independent Cartesian Z sum."""
-    angle = simulation_parameters["microscope"]["angle_deg"]
-    summed = sum_projection(optical_volume, angle)
-    observed = capture_scan((summed,), camera_calibration, exposure_ms=exposure_ms)[0]
     reference = cartesian_point_projections[exposure_ms]
-    pearson = xp.corrcoef(observed.ravel(), reference.ravel())
+    pearson = xp.corrcoef(projection_frame.ravel(), reference.ravel())
     assert xp.round(pearson[0, 1], 2) >= 0.80
 
 
@@ -113,18 +118,16 @@ def test_saved_acquisition(
     assert config["profile"] == profile
     assert config["acq_config"]["opm_mode"] == mode
 
-    position = z * len(lab_scene.roi_x_um) + x
-    image = root
+    position = lab_scene.positions.index(scene_roi[1])
     if target == "spheres":
         layout = simulation_parameters["lab_scenes"]
         depth, lateral = layout["overlap_zx"]
         overlaps = config["acq_config"]["Positions"]
         assert overlaps["z_axis_overlap"] == depth
         assert overlaps["tile_axis_overlap"] == lateral
-        series = root["OME"].ome_metadata().series
-        assert len(series) == len(lab_scene.positions) == opm["index_sizes"]["p"]
-        image = root[series[position]]
+        assert len(lab_scene.positions) == opm["index_sizes"]["p"]
 
+    image = position_image(root, target, position)
     metadata = image.ome_metadata()
     assert metadata.omero.channels[0].label == f"{nm}nm"
     assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
@@ -148,9 +151,7 @@ def test_saved_acquisition(
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
-@pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
-)
+@point_roi
 @pytest.mark.parametrize(
     "optical_settings",
     [pytest.param((0.4, "uniform", nm), id=f"{nm}nm") for nm in CHANNELS_NM],
@@ -246,9 +247,7 @@ def test_saved_projection(
     lab_scene,
     scene_roi,
     optical_settings,
-    optical_volume,
-    camera_calibration,
-    simulation_parameters,
+    projection_frame,
     exposure_ms,
 ):
     """Match every stored projection to one exposure of the full optical sum."""
@@ -260,10 +259,8 @@ def test_saved_projection(
     assert opm["configuration"]["profile"] == optical_settings[1]
     assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
     assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
-    position = z * len(lab_scene.roi_x_um) + x
-    image = root
-    if target == "spheres":
-        image = root[root["OME"].ome_metadata().series[position]]
+    position = lab_scene.positions.index(scene_roi[1])
+    image = position_image(root, target, position)
     (record,) = image.attrs["ome_writers"]["frame_metadata"]
     assert record["event_index"] == {"t": 0, "p": position, "c": 0}
     stage = record["event_metadata"]["Stage"]
@@ -271,18 +268,9 @@ def test_saved_projection(
     assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
     assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
 
-    summed = sum_projection(
-        optical_volume, simulation_parameters["microscope"]["angle_deg"]
-    )
-    expected = capture_scan(
-        (summed,),
-        camera_calibration,
-        exposure_ms=exposure_ms,
-        roi_zx=scene_roi[1],
-    )[0]
     stored = image["0"].to_tensorstore().read().result()
     assert stored.dtype == xp.uint16
-    xp.testing.assert_array_equal(xp.asarray(stored), expected[None, None])
+    xp.testing.assert_array_equal(xp.asarray(stored), projection_frame[None, None])
 
 
 @pytest.mark.parametrize("profile", PROFILES)
