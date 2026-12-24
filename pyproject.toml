@@ -77,7 +77,6 @@ gpu = [
     "cupy-cuda12x[ctk]>=14.1.1",
 ]
 
-# Install opm-v2 separately without the microscope-control stack.
 simulation = [
     "psfmodels",
     "pyotf @ git+https://github.com/QI2lab/pyotf.git@3dad4552930e7034c5a526066694d9989d21ad38",
@@ -115,8 +114,12 @@ docs = [
 ]
 # Keep the GPU extra selected during ordinary sync/run on CUDA workstations.
 gpu = ["opm-processing-v2[gpu]; sys_platform == 'win32' or sys_platform == 'linux'"]
-dev = [
+test = [
     "opm-processing-v2[simulation]",
+    "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165",
+]
+dev = [
+    { include-group = "test" },
     "ipython",
     "numba",
     "pdbpp",  # https://github.com/pdbpp/pdbpp

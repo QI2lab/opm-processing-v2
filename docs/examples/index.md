@@ -5,8 +5,7 @@
 Install the simulator and the opm-v2 writer from a checkout.
 
 ```bash
-uv sync --extra simulation
-uv pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
+uv sync --group test
 ```
 
 Run the following with `uv run --no-sync python` to write one complete 3D scan.

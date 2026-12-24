@@ -106,11 +106,10 @@ ROI/TIFF export. Preserve metadata and journals; assert current paths, pixels,
 physical units and completion. Keep filesystem and execution assertions local to
 the workflow that exercises them instead of installing global observers.
 
-Install the real producer without microscope-control dependencies:
+The development group includes the simulator and the pinned opm-v2 producer.
 
 ```bash
 uv sync --group dev
-uv pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
 ```
 
 Update producer and writer pins together. Hosted CI runs the CPU selection in

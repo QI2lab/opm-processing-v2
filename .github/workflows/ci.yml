@@ -45,9 +45,8 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          python -m pip install -U pip
-          python -m pip install --group dev ".[simulation]"
-          python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
+          python -m pip install uv
+          uv pip install --python python --group dev ".[simulation]"
 
       - name: Run simulator and processing tests
         env:

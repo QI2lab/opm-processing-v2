@@ -46,16 +46,15 @@ jobs:
       - name: Install CPU dependencies
         if: "!contains(inputs.profile, 'gpu')"
         run: |
-          python -m pip install -U pip
-          python -m pip install --group dev --editable ".[simulation]"
-          python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
+          python -m pip install uv
+          uv pip install --python python --group dev --editable ".[simulation]"
 
       # GPU profiles use the runner's CuPy environment.
       - name: Install checkout in qualified GPU environment
         if: contains(inputs.profile, 'gpu')
         run: |
-          python -m pip install --editable ".[simulation]"
-          python -m pip install --no-deps "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165"
+          python -m pip install uv
+          uv pip install --python python --group test --editable ".[simulation]"
 
       - name: Require GPU simulation for GPU profiles
         if: contains(inputs.profile, 'gpu')
