@@ -102,17 +102,22 @@ For binned rate R, exposure t, relative column gain gₓ, Gaussian read noise ε
 offset b and conversion k in electrons per ADU, the camera draws
 `N ~ Poisson(tR)` and records `clip(round(b + (gₓN + ε) / k))`.
 
-- [ ] Consolidate static calibration checks from [`digitize()`](src/opm_processing/simulation/camera.py#L144)
-  and [`camera_log_likelihood()`](src/opm_processing/simulation/camera_likelihood.py#L95)
-  in `Camera.__post_init__()`. Keep input-specific checks at their call sites.
-- [ ] Review [`pixel_weights()`](src/opm_processing/simulation/camera.py#L68).
-  It creates a dense identity before sparse conversion. The 4,408-column float64
-  identity alone occupies 148 MiB. Preserve fractional photon integration.
-- [ ] Review whether [`bin_photon_rate()`](src/opm_processing/simulation/camera.py#L88)
-  adds enough value over `bin_sensor_pixels()` to keep both interfaces.
-- [ ] [Batch acquisition](src/opm_processing/simulation/__init__.py#L136)
-  repeats sensor binning for multiple exposures of the same optical planes.
-  Keep shot noise and read noise specific to each exposure.
+- [x] [`Camera.__post_init__()`](src/opm_processing/simulation/camera.py#L33)
+  validates gain, read noise and ADC depth once. Digitization and likelihood
+  retain their input checks.
+- [x] [`pixel_weights()`](src/opm_processing/simulation/camera.py#L73) integrates
+  between fine-cell and sensor edges to build sparse weights directly.
+- [x] [`bin_sensor_pixels()`](src/opm_processing/simulation/camera.py#L84)
+  is the single binning interface for photon-rate arrays.
+- [x] [Batch acquisition](src/opm_processing/simulation/__init__.py#L136) uses
+  [`capture_exposures()`](src/opm_processing/simulation/camera.py#L123) to bin
+  each image once and draw shot and read noise separately for each exposure.
+
+All 13 GPU camera units and eight 488 nm, 0.4 µm line-pair integration cases
+passed. Weights matched `a5960a0` exactly at five axis sizes. Peak CuPy
+allocation for 4,408 → 1,900 weights fell from 593 MiB to 302 KiB.
+Three planes at two exposures used three binning calls. Seeded frames
+matched exactly with and without column gain.
 
 ## 6. File writing
 

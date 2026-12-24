@@ -124,7 +124,7 @@ def simulate_acquisitions(
     integrates the fine optical sweep before its separate camera exposure.
     """
     from opm_processing.simulation.backend import to_host
-    from opm_processing.simulation.camera import Camera, capture_scan
+    from opm_processing.simulation.camera import Camera, capture_exposures
     from opm_processing.simulation.optics import render_scan, scan_axes, sum_projection
     from opm_processing.simulation.saving import simulation_writer
 
@@ -142,12 +142,15 @@ def simulate_acquisitions(
             grid=grid,
             roi_zyx=roi,
         )
-        for (project, exposure_ms), writers in streams.items():
+        for project, writers_by_ms in streams.items():
             images = (sum_projection(planes, angle),) if project else planes
-            frames = capture_scan(images, camera, exposure_ms=exposure_ms, roi_zyx=roi)
-            for frame in to_host(frames):
-                for write in writers:
-                    write(frame)
+            frames = capture_exposures(
+                images, camera, writers_by_ms.keys(), roi_zyx=roi
+            )
+            for ms, frame in frames:
+                raw = to_host(frame)
+                for write in writers_by_ms[ms]:
+                    write(raw)
 
     angle = config["microscope"]["angle_deg"]
     streams = {}
@@ -165,8 +168,7 @@ def simulate_acquisitions(
                 exposure_ms=ms,
                 mode=mode,
             )
-            streams.setdefault((mode == "projection", ms), []).append(
-                stack.enter_context(writer)
-            )
+            writers_by_ms = streams.setdefault(mode == "projection", {})
+            writers_by_ms.setdefault(ms, []).append(stack.enter_context(writer))
         for roi in scene.positions:
             capture_roi(roi)

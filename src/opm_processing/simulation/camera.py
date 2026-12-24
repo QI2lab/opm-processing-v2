@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, Self
 from opm_processing.simulation.backend import PPoly, sparse, xp
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
     from opm_processing.simulation.optics import CartesianPlane, OpticalPlane
 
@@ -31,7 +31,11 @@ class Camera:
     detector_gain_x: xp.ndarray | None = None
 
     def __post_init__(self) -> None:
-        """Load one positive relative gain per recorded column on the active backend."""
+        """Validate the camera calibration and load optional column gains once."""
+        if self.electrons_per_adu <= 0 or self.read_noise_e < 0:
+            raise ValueError("Require positive camera gain and nonnegative read noise")
+        if not 1 <= self.bit_depth <= 16:
+            raise ValueError("Camera bit depth must be between 1 and 16")
         if self.detector_gain_x is None:
             return
         gain = xp.asarray(self.detector_gain_x, dtype=xp.float64)
@@ -67,9 +71,14 @@ def integrate_cells(rate: xp.ndarray, edges: xp.ndarray) -> xp.ndarray:
 
 @lru_cache(maxsize=2)
 def pixel_weights(length: int, size: int) -> sparse.csr_matrix:
-    """Apply the same integral to unit cells once per sensor axis."""
-    edges = xp.linspace(0, length, size + 1)
-    return sparse.csr_matrix(integrate_cells(xp.eye(length), edges))
+    """Integrate unit-rate fine cells over sensor pixels along one axis."""
+    pixels = xp.linspace(0, length, size + 1)
+    # Each interval lies in exactly one fine cell and one sensor pixel.
+    edges = xp.union1d(xp.arange(length + 1), pixels)
+    weights = integrate_cells(xp.ones(length), edges)
+    cells = edges[:-1].astype(xp.int32)
+    starts = xp.searchsorted(edges, pixels)
+    return sparse.csr_matrix((weights, cells, starts), shape=(size, length))
 
 
 def bin_sensor_pixels(values: xp.ndarray, camera: Camera) -> xp.ndarray:
@@ -85,19 +94,45 @@ def bin_sensor_pixels(values: xp.ndarray, camera: Camera) -> xp.ndarray:
     return values
 
 
-def bin_photon_rate(plane: SensorPlane, camera: Camera) -> xp.ndarray:
-    """Sum the optical photon rates over the sensor pixel footprints."""
-    return bin_sensor_pixels(plane.photons_per_ms, camera)
+def _expose(
+    rates: xp.ndarray, camera: Camera, exposure_ms: float, rng: xp.random.Generator
+) -> xp.ndarray:
+    """Integrate binned photon rates for one exposure and digitize the charge."""
+    if not xp.isfinite(exposure_ms) or exposure_ms <= 0:
+        raise ValueError("Camera exposure must be finite and positive")
+    return digitize(rates * exposure_ms, camera, seed=rng)
 
 
 def capture(
     plane: SensorPlane, camera: Camera, *, exposure_ms: float, rng: xp.random.Generator
 ) -> xp.ndarray:
-    """Sum rates over each pixel, integrate for the shutter interval and digitize."""
-    if not xp.isfinite(exposure_ms) or exposure_ms <= 0:
-        raise ValueError("Camera exposure must be finite and positive")
-    expected_electrons = bin_photon_rate(plane, camera) * exposure_ms
-    return digitize(expected_electrons, camera, seed=rng)
+    """Bin one optical plane and expose the camera."""
+    rates = bin_sensor_pixels(plane.photons_per_ms, camera)
+    return _expose(rates, camera, exposure_ms, rng)
+
+
+def _scan_rng(
+    exposure_ms: float, roi_zyx: tuple[int, int, int], seed: int | None = None
+) -> xp.random.Generator:
+    """Keep the noise stream for each exposure and ROI independent of batch order."""
+    if seed is None:
+        seed = round(exposure_ms * 1000)
+    return xp.random.default_rng((seed, *roi_zyx))
+
+
+def capture_exposures(
+    planes: Iterable[SensorPlane],
+    camera: Camera,
+    exposures_ms: Iterable[float],
+    *,
+    roi_zyx: tuple[int, int, int],
+) -> Iterator[tuple[float, xp.ndarray]]:
+    """Bin each plane once and yield a fresh camera frame per exposure."""
+    streams = {ms: _scan_rng(ms, roi_zyx) for ms in exposures_ms}
+    for plane in planes:
+        rates = bin_sensor_pixels(plane.photons_per_ms, camera)
+        for ms, rng in streams.items():
+            yield ms, _expose(rates, camera, ms, rng)
 
 
 def capture_scan(
@@ -109,9 +144,7 @@ def capture_scan(
     seed: int | None = None,
 ) -> xp.ndarray:
     """Digitize a complete scan with a reproducible noise stream per ROI."""
-    if seed is None:
-        seed = round(exposure_ms * 1000)
-    rng = xp.random.default_rng((seed, *roi_zyx))
+    rng = _scan_rng(exposure_ms, roi_zyx, seed)
     return xp.stack(
         [capture(plane, camera, exposure_ms=exposure_ms, rng=rng) for plane in planes]
     )
@@ -141,14 +174,8 @@ def digitize(
         Unsigned integer ADC pixels. The camera offset remains in the image;
         read noise may produce values below it. No signed image is exported.
     """
-    if (
-        not xp.isfinite(expected_electrons).all()
-        or xp.any(expected_electrons < 0)
-        or camera.electrons_per_adu <= 0
-        or camera.read_noise_e < 0
-        or not 1 <= camera.bit_depth <= 16
-    ):
-        raise ValueError("Require nonnegative means/noise and positive camera gain")
+    if not xp.isfinite(expected_electrons).all() or xp.any(expected_electrons < 0):
+        raise ValueError("Expected photon counts must be finite and nonnegative")
     rng = xp.random.default_rng(seed)
     detected = rng.poisson(expected_electrons)
     if camera.detector_gain_x is not None:

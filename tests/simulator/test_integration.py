@@ -20,7 +20,6 @@ from opm_processing.simulation import PROJECTION_STEP_UM
 from opm_processing.simulation.backend import signal, xp
 from opm_processing.simulation.camera import (
     ScanMode,
-    bin_photon_rate,
     bin_sensor_pixels,
     capture,
     capture_scan,
@@ -33,18 +32,18 @@ pytestmark = pytest.mark.integration
 
 def test_sensor_sampling(optical_volume, camera_calibration):
     """Conserve photon rate on every plane, including fractional sensor bins."""
-    for plane in optical_volume:
-        sensor = bin_photon_rate(plane, camera_calibration)
+    center = len(optical_volume) // 2
+    for index, plane in enumerate(optical_volume):
         fine = plane.photons_per_ms
+        sensor = bin_sensor_pixels(fine, camera_calibration)
         xp.testing.assert_allclose(sensor.sum(), fine.sum(dtype=xp.float64), rtol=1e-8)
+        if index == center:
+            center_sensor = sensor
 
     # Splitting each constant-rate cell into two half-height cells preserves it.
-    center = optical_volume[len(optical_volume) // 2]
-    split = xp.repeat(center.photons_per_ms, 2, axis=0) / 2
+    split = xp.repeat(optical_volume[center].photons_per_ms, 2, axis=0) / 2
     xp.testing.assert_allclose(
-        bin_sensor_pixels(split, camera_calibration),
-        bin_photon_rate(center, camera_calibration),
-        rtol=1e-8,
+        bin_sensor_pixels(split, camera_calibration), center_sensor, rtol=1e-8
     )
 
 

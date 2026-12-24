@@ -98,12 +98,10 @@ def camera_log_likelihood(
         or xp.any(codes > camera.max_code)
         or not xp.isfinite(rates).all()
         or xp.any(rates < 0)
-        or camera.read_noise_e < 0
-        or camera.electrons_per_adu <= 0
         or not 0 < tail_probability < 1
     ):
         raise ValueError(
-            "Require recorded ADC codes, nonnegative rates and valid camera parameters"
+            "Require recorded ADC codes, nonnegative rates and a valid tail probability"
         )
     result = xp.empty(codes.size, dtype=xp.float64)
     # Group similar rate/code scales to reuse probabilities. Each group's
