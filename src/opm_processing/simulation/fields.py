@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
@@ -238,6 +239,7 @@ def cartesian_psf(
     intensity = xp.zeros((len(z_um), objective.size, objective.size), dtype=xp.float64)
     for field in _propagate_channels(objective, channels, z_um):
         intensity += field.PSFi
+        del field.PSFa, field.PSFi
     return intensity
 
 
@@ -626,7 +628,10 @@ def o3_scan(
     otf, scale = _o3_transfer(config, emission_nm, dm_zernike_um, size, shape)
     # The first convolution sample is the sum of the source and PSF origins.
     psf_origin = -(size // 2) * pitch
-    rates = xp.zeros((len(scans), len(rows), len(columns)), dtype=xp.float32)
+    # Independent planes let calibration release each float32 input as it goes.
+    rates = deque(
+        xp.zeros((len(rows), len(columns)), dtype=xp.float32) for _ in range(len(scans))
+    )
     irradiance = None
     for target, limits in _detector_sections(columns, width, halo, pitch):
         axes, density = apply_lateral_profile(
@@ -647,11 +652,17 @@ def o3_scan(
                 image = convolve_fluorescence(
                     density[:, ys], irradiance[i, :, ys], otf, shape
                 )
-            rates[i, :, target] = sample_detector(
+            rates[i][:, target] = sample_detector(
                 image, origin, detector, i, target, pitch
             )
             if not widefield:
                 image = None
         del density, image
-    for position, rate in zip(scans, rates, strict=True):
-        yield OpticalPlane(float(position), rows, columns, xp.maximum(rate, 0) * scale)
+    del otf, irradiance, detector
+    release_buffers()
+    for position in scans:
+        rate = rates.popleft()
+        xp.maximum(rate, 0, out=rate)
+        rate = rate * scale  # Preserve the precision of the photon calibration.
+        release_buffers()
+        yield OpticalPlane(float(position), rows, columns, rate)

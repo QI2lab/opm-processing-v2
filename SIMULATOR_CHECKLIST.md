@@ -57,20 +57,20 @@ the full response overlap and the separate Cartesian reference and O1/O2 diagnos
 | Detector intensity response after O3 | $h = \sum_c \lvert E_{3,c}\rvert^2$, then $H = \mathcal{F}(h)$ on the padded grid |
 | Image formation | $G_s = \mathcal{F}^{-1}[\mathcal{F}(F_s) H]$, sampled at the detector coordinates |
 
-- [x] [`o3_scan()`](src/opm_processing/simulation/fields.py#L591) builds one
-  transfer per scan and calls [`convolve_fluorescence()`](src/opm_processing/simulation/fields.py#L559)
-  and [`sample_detector()`](src/opm_processing/simulation/fields.py#L576).
+- [x] [`o3_scan()`](src/opm_processing/simulation/fields.py#L593) builds one
+  transfer per scan and calls [`convolve_fluorescence()`](src/opm_processing/simulation/fields.py#L561)
+  and [`sample_detector()`](src/opm_processing/simulation/fields.py#L578).
 - [x] `optics.py` imports `fields.py` in one direction. Both use
   [`scan.py`](src/opm_processing/simulation/scan.py) for sampling and illumination.
-- [x] [`_glass_index()`](src/opm_processing/simulation/fields.py#L381) and
-  [`_row_frequency()`](src/opm_processing/simulation/fields.py#L408) sit with O3.
+- [x] [`_glass_index()`](src/opm_processing/simulation/fields.py#L383) and
+  [`_row_frequency()`](src/opm_processing/simulation/fields.py#L410) sit with O3.
 - [x] [`apply_lateral_profile()`](src/opm_processing/simulation/scan.py#L99)
   applies L(x) to the ROI. [`excitation_zy()`](src/opm_processing/simulation/scan.py#L167)
   supplies the sheet or widefield irradiance.
-- [x] The driver computes [detector rows](src/opm_processing/simulation/fields.py#L621)
+- [x] The driver computes [detector rows](src/opm_processing/simulation/fields.py#L623)
   once for all positions and sections. Interpolation uses the image origin and pitch.
 - [x] The renderer and [point reference](src/opm_processing/simulation/optics.py#L87)
-  share [`opm_photon_scale()`](src/opm_processing/simulation/fields.py#L478).
+  share [`opm_photon_scale()`](src/opm_processing/simulation/fields.py#L480).
   The reference still samples each emitter directly without a specimen FFT.
 
 All 13 selected GPU optics tests passed. Against `452d430`, the line-pair
@@ -81,13 +81,20 @@ point references matched exactly at 488 and 637 nm.
 
 ## 4. GPU memory
 
-- [ ] [`o3_scan()`](src/opm_processing/simulation/fields.py#L629) retains the
-  original rates while [`render_scan()`](src/opm_processing/simulation/optics.py#L228)
-  collects calibrated planes. Keep one calibrated volume and release completed
-  intermediates promptly.
+- [x] [`o3_scan()`](src/opm_processing/simulation/fields.py#L661) releases the OTF
+  and irradiance before calibration. It releases each float32 plane as
+  [`render_scan()`](src/opm_processing/simulation/optics.py#L228) collects the
+  float64 output. [pyOTF fields](src/opm_processing/simulation/fields.py#L242)
+  are released after each component contributes to the intensity.
 
-For a mosaic ROI, `145 × 594 × 4408` float32 samples occupy 1.41 GiB.
-Two equivalent arrays occupy 2.83 GiB before the OTF and FFT workspaces.
+For a `145 × 594 × 4408` mosaic ROI, the calculated raw and calibrated sizes
+are 1.41 and 2.83 GiB. Only one plane overlaps during conversion.
+
+All 13 selected GPU optics tests passed. Light-sheet and widefield rates
+matched `bfb62a5` exactly with and without Ryomen. For three full-detector
+line-pair planes at 488 nm, live CuPy memory at the last yield fell from
+523 to 60 MiB. Peak live memory stayed at 1,685 MiB during optical setup.
+Four consecutive scans returned to baseline after releasing each result.
 
 ## 5. Camera
 
