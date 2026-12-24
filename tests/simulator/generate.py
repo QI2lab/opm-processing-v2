@@ -13,10 +13,11 @@ from tests.fixtures.optics import (
     PROFILES,
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
+    SCENE_POSITIONS,
     acquisition_name,
+    open_simulation,
     position_image,
 )
-from yaozarrs import open_group
 
 from opm_processing.simulation import (
     PROJECTION_STEP_UM,
@@ -38,7 +39,7 @@ def output_directory():
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "target", sorted(GEOMETRIES, key=lambda name: name == "spheres")
+    "target", sorted(GEOMETRIES, key=lambda name: len(SCENE_POSITIONS[name]))
 )
 @pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("nm", CHANNELS_NM)
@@ -61,7 +62,8 @@ def test_generate_acquisition(
     mode,
 ):
     """Save one full simulation and reopen the recorded camera data for each position."""
-    path = output_directory / acquisition_name(target, (step, profile, nm), ms, mode)
+    settings = (step, profile, nm)
+    path = output_directory / acquisition_name(target, settings, ms, mode)
     if not path.exists():
         store = simulate_acquisition(
             tmp_path / path.name,
@@ -75,10 +77,9 @@ def test_generate_acquisition(
         )
         store.rename(path)
 
-    root = open_group(path)
-    assert root.attrs["opm_v2"]["configuration"]["acq_config"]["opm_mode"] == mode
+    root = open_simulation(path, target, settings, ms, mode, simulation_parameters)
     for position in range(root.attrs["opm_v2"]["index_sizes"]["p"]):
-        image = position_image(root, target, position)
+        image = position_image(root, position)
         data = image["0"].to_tensorstore()
         assert data.dtype.numpy_dtype == xp.uint16
         assert data.shape[-2:] == simulation_parameters["camera_shape_yx"]

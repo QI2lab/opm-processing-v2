@@ -182,7 +182,8 @@ def test_saved_acquisition(
     assert config["acq_config"]["opm_mode"] == mode
 
     position = lab_scene.positions.index(scene_roi[1])
-    if target == "spheres":
+    assert len(lab_scene.positions) == opm["index_sizes"]["p"]
+    if len(lab_scene.positions) > 1:
         layout = simulation_parameters["lab_scenes"]
         depth, scan_overlap, lateral = layout["overlap_zyx"]
         overlaps = config["acq_config"]["Positions"]
@@ -194,9 +195,8 @@ def test_saved_acquisition(
                 == lab_scene.roi_size_zyx_um[1] * scan_overlap
             )
         assert overlaps["tile_axis_overlap"] == lateral
-        assert len(lab_scene.positions) == opm["index_sizes"]["p"]
 
-    image = position_image(root, target, position)
+    image = position_image(root, position)
     metadata = image.ome_metadata()
     assert metadata.omero.channels[0].label == f"{nm}nm"
     assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
@@ -315,12 +315,13 @@ def test_saved_projection(
     path, _, expected = recorded_scan("projection")
     root = open_group(path)
     opm = root.attrs["opm_v2"]
+    assert opm["configuration"]["target"] == target
     assert opm["configuration"]["scan_step_um"] == PROJECTION_STEP_UM
     assert opm["configuration"]["profile"] == optical_settings[1]
     assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
     assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
     position = lab_scene.positions.index(scene_roi[1])
-    image = position_image(root, target, position)
+    image = position_image(root, position)
     (record,) = image.attrs["ome_writers"]["frame_metadata"]
     assert record["event_index"] == {"t": 0, "p": position, "c": 0}
     stage = record["event_metadata"]["Stage"]

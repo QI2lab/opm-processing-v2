@@ -117,10 +117,18 @@ def _scene_axes(half_extent_zyx_um: Sequence[float], spacing_um: float) -> Carte
     return CartesianZYX(*(centered_axis(h, spacing_um) for h in half_extent_zyx_um))
 
 
+def scene_layout(kind: Target, config: Mapping) -> Mapping:
+    """Read the specimen's ROI layout without allocating its fluorescence density."""
+    layout = config["lab_scenes"]
+    if kind == "spheres":
+        return layout
+    return dict(layout, roi_count_zyx=(1, 1, 1))
+
+
 def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     """Build unblurred ZYX fluorescence, XYZ landmarks and ROI positions in µm."""
     p = config["microscope"]
-    layout = config["lab_scenes"]
+    layout = scene_layout(kind, config)
     spacing = p["fine_spacing_um"]
     if not 0 < spacing < min(p["pixel_size_um"], p["scan_step_um"]):
         raise ValueError(

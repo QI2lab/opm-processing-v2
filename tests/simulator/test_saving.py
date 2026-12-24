@@ -4,6 +4,7 @@ from itertools import repeat
 from typing import get_args
 
 import pytest
+from opm_v2.utils.metadata_serialization import json_metadata
 from tests.fixtures.optics import (
     PROJECTION_EXPOSURES_MS,
     position_image,
@@ -47,7 +48,7 @@ def test_mosaic_stage_coordinates(
     )
     root = open_group(path)
     for position, (z, y, x) in enumerate(scene.positions):
-        image = position_image(root, scene.kind, position)
+        image = position_image(root, position)
         records = image.attrs["ome_writers"]["frame_metadata"]
         for scan, record in zip(scans, records, strict=True):
             stage = record["event_metadata"]["Stage"]
@@ -101,6 +102,7 @@ def test_save_simulation(
         "acq_config": {"opm_mode": mode},
         "target": scene.kind,
         "profile": profile,
+        "simulation": json_metadata(simulation_parameters),
     }
     image = root.ome_metadata()
     scale = image.multiscales[0].datasets[0].scale_transform.scale

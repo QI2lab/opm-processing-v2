@@ -210,7 +210,16 @@ def simulation_writer(
             acquisition["Positions"]["scan_axis_overlap_um"] = (
                 scene.roi_size_zyx_um[1] * scan
             )
-    metadata = {"acq_config": acquisition, "target": scene.kind, "profile": profile}
+    if camera.detector_gain_x is not None:
+        # opm-v2 serializes mappings and host arrays, but not CuPy arrays.
+        calibration = dict(p["camera"], detector_gain_x=camera.detector_gain_x.tolist())
+        config = dict(config, microscope=dict(p, camera=calibration))
+    metadata = {
+        "acq_config": acquisition,
+        "target": scene.kind,
+        "profile": profile,
+        "simulation": config,
+    }
     if mode == "projection":
         # The simulated sweep has a step, but the recorded image has no Z axis.
         metadata["scan_step_um"] = scan_step_um

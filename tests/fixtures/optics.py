@@ -17,7 +17,8 @@ from opm_processing.simulation import (
     load_config,
     simulate_acquisitions,
 )
-from opm_processing.simulation.lab_scene import Target
+from opm_processing.simulation.backend import xp
+from opm_processing.simulation.lab_scene import Target, scene_layout
 from opm_processing.simulation.optics import Profile
 
 GEOMETRIES = get_args(Target)
@@ -42,6 +43,10 @@ def freeze_metadata(value):
 
 
 PARAMETERS = freeze_metadata(load_config())
+SCENE_POSITIONS = {
+    name: tuple(xp.ndindex(scene_layout(name, PARAMETERS)["roi_count_zyx"]))
+    for name in GEOMETRIES
+}
 point_roi = pytest.mark.parametrize(
     "scene_roi", [("points", (0, 0, 0))], indirect=True, ids=["points"]
 )
@@ -54,13 +59,46 @@ def acquisition_name(target, settings, exposure_ms, mode, *, gain=False):
     return f"{target}_{profile}_{nm}nm_{step}um{suffix}_{exposure_ms}ms_{mode}.ome.zarr"
 
 
-def position_image(root, target, position):
+def position_image(root, position):
     """Open just the requested position in the recorded OME series order."""
-    if target != "spheres":
+    count = root.attrs["opm_v2"]["index_sizes"]["p"]
+    if count == 1:
         return root
     series = root["OME"].ome_metadata().series
-    assert len(series) == root.attrs["opm_v2"]["index_sizes"]["p"]
+    assert len(series) == count
     return root[series[position]]
+
+
+def open_simulation(path, target, settings, exposure_ms, mode, config):
+    """Open a saved simulation only if its settings match the requested acquisition."""
+    from opm_v2.utils.metadata_serialization import json_metadata
+    from yaozarrs import open_group
+
+    root = open_group(path)
+    opm = root.attrs["opm_v2"]
+    recorded = opm["configuration"]
+    if recorded.get("simulation") != json_metadata(config):
+        raise ValueError(f"Missing or different simulator configuration in {path}")
+    image = position_image(root, 0)
+    event = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
+    stored_mode = recorded["acq_config"]["opm_mode"]
+    step = (
+        recorded["scan_step_um"]
+        if stored_mode == "projection"
+        else image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale[2]
+    )
+    scan_step, profile, nm = settings
+    if (
+        recorded["target"] != target
+        or opm["index_sizes"]["p"] != len(SCENE_POSITIONS[target])
+        or recorded["profile"] != profile
+        or stored_mode != mode
+        or step != scan_step
+        or event["DAQ"]["current_channel"] != f"{nm}nm"
+        or event["Camera"]["exposure_ms"] != exposure_ms
+    ):
+        raise ValueError(f"Acquisition settings differ in {path}")
+    return root
 
 
 @pytest.fixture(scope="session")
@@ -119,13 +157,16 @@ def saved_acquisitions(
         step, profile, nm = settings
         gain = detector_gain_x is not None
         key = target, settings, gain
-        if existing and not gain:
-            return Path(existing) / acquisition_name(
-                target, settings, exposure_ms, mode
-            )
         if (key, mode, exposure_ms) in saved:
             return saved[key, mode, exposure_ms]
         config = simulation_parameters
+        if existing and not gain:
+            path = Path(existing) / acquisition_name(
+                target, settings, exposure_ms, mode
+            )
+            open_simulation(path, target, settings, exposure_ms, mode, config)
+            saved[key, mode, exposure_ms] = path
+            return path
         if gain:
             microscope = config["microscope"]
             camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
@@ -177,11 +218,7 @@ def lab_scene_factory(simulation_parameters):
     params=[
         pytest.param((name, (z, y, x)), id=f"{name}-z{z}-y{y}-x{x}")
         for name in GEOMETRIES
-        for z, y, x in np.ndindex(
-            PARAMETERS["lab_scenes"]["roi_count_zyx"]
-            if name == "spheres"
-            else (1, 1, 1)
-        )
+        for z, y, x in SCENE_POSITIONS[name]
     ],
 )
 def scene_roi(request):
@@ -262,7 +299,6 @@ def camera_calibration(simulation_parameters):
 @pytest.fixture(scope="package")
 def illumination_fields(simulation_parameters, camera_calibration):
     """Sample each simulator profile at the detector pixel centers."""
-    from opm_processing.simulation.backend import xp
     from opm_processing.simulation.optics import illumination_profile
 
     shape = camera_calibration.shape_yx
@@ -337,7 +373,5 @@ def cartesian_projections(lab_scene_factory, cartesian_capture, cartesian_z_um):
 @pytest.fixture(scope="package")
 def cartesian_point_projections(cartesian_projections):
     """Keep the simulator's fixed 488 nm point reference across scan steps."""
-    from opm_processing.simulation.backend import xp
-
     images = cartesian_projections("points", "uniform", 488, (0, 0, 0))
     return {ms: image.astype(xp.float64) for ms, image in images.items()}
