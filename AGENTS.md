@@ -29,6 +29,8 @@ to report, not permission to rewrite the algorithm.
   input, or an interactive prompt.
 - Do not set, override, or unset GPU environment variables, including those for
   CUDA device selection, CuPy memory limits, and FFT caching.
+- Never impose a GPU memory limit or run code that sets one, including for
+  tests, diagnostics, or benchmarks. Let CuPy and CUDA manage available memory.
 - On this workstation, use the GPU for all GPU-capable simulation, processing,
   tests, diagnostics, and benchmarks. Before starting the workload, verify the
   active backend in the run environment. For the simulator, confirm that
