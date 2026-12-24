@@ -13,12 +13,12 @@ from opm_processing.simulation.lab_scene import centered_axis, point_sources
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    import numpy as np
     from pyotf.otf import HanserPSF
 
     from opm_processing.simulation.lab_scene import LabScene
 
 Profile = Literal["uniform", "edge-taper", "edge-taper-dip"]
-Response = tuple[ObliqueSRX, xp.ndarray]
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ def _vectorial_psf(p: Mapping, emission_nm: float, nxy: int, nz: int) -> xp.ndar
 
 
 def _psf_grid(p: Mapping, emission_nm: float) -> tuple[CartesianZYX, int]:
-    """Use the same lab axes and wide focal plane for both detection models."""
+    """Return the Cartesian reference axes and the wide normalization field."""
     pitch = p["fine_spacing_um"]
     axes = CartesianZYX(*(centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"]))
     # MicroSim uses a focal plane extending to 64 Airy radii for collected light.
@@ -94,79 +94,14 @@ def _sample_cartesian(
     )
 
 
-def _oblique_axes(axes: CartesianZYX, p: Mapping) -> ObliqueSRX:
-    """Return the scan, tilted row and X coordinates of the PSF grid."""
-    theta = xp.deg2rad(p["angle_deg"])
-    z, y, x = axes
-    corner = CartesianZYX(z[0], y[-1], x).to_oblique(theta)
+def _response_axes(p: Mapping) -> ObliqueSRX:
+    """Keep the fourfold oblique support used for ROI margins and isolated points."""
     pitch = p["fine_spacing_um"]
-    return ObliqueSRX(
-        centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
-    )
-
-
-def oblique_psf(config: Mapping, emission_nm: float) -> Response:
-    """Sample the detection PSF in scan, tilted row and X at the laboratory pitch."""
-    axes, psf = detection_psf(config, emission_nm)
-    p = config["microscope"]
-    oblique = _oblique_axes(axes, p)
-    s, r, x = oblique
-    samples = ObliqueSRX(s[:, None, None], r[None, :, None], x[None, None, :])
-    points = samples.to_cartesian(xp.deg2rad(p["angle_deg"]))
-    return oblique, _sample_cartesian(psf, axes, points, p["fine_spacing_um"])
-
-
-def pupil_psf(config: Mapping, emission_nm: float) -> Response:
-    """Generate the ideal oblique detection PSF directly from a clear pupil.
-
-    Parameters
-    ----------
-    config : mapping
-        Simulator settings for the objective, tilt and fine grid.
-    emission_nm : float
-        Emission wavelength in nanometers.
-
-    Returns
-    -------
-    axes, psf : tuple
-        Scan, tilted row and X coordinates in µm and intensity in inverse µm².
-    """
-    axes, model = _pupil_grid(config, emission_nm, vec_corr="total", condition="sine")
-    f_row = _row_frequency(model, config["microscope"]["angle_deg"])
-    pupil = model._gen_pupil()
-    return axes, _propagate_pupils(axes, model, f_row, pupil[None])
-
-
-def _pupil_grid(
-    config: Mapping, emission_nm: float, *, vec_corr: str, condition: str
-) -> tuple[ObliqueSRX, HanserPSF]:
-    """Build the O1 pupil and the sampling grid for the point response."""
-    from pyotf.otf import HanserPSF
-
-    p = config["microscope"]
-    pitch = p["fine_spacing_um"]
-    axes, width = _psf_grid(p, emission_nm)
-    # Quadruple each sampled span while keeping the original pitch and center.
-    radii = (4 * (len(axis) // 2) for axis in _oblique_axes(axes, p))
-    s, r, x = (xp.arange(-n, n + 1) * pitch for n in radii)
-    # Cover the PSF's full Cartesian Y extent in pyOTF's periodic field.
-    # These are response offsets, independent of acquisition travel or spacing.
-    theta = xp.deg2rad(p["angle_deg"])
-    shift = int(xp.ceil(r[-1] * xp.abs(xp.cos(theta)) / pitch))
-    width = max(width, len(x), len(s) + 2 * shift)
-    model = HanserPSF(
-        wl=emission_nm / 1000,
-        na=p["numerical_aperture"],
-        ni=dict(p["psf_parameters"])["ni"],
-        res=pitch,
-        size=width,
-        zrange=[0.0],
-        vec_corr=vec_corr,
-        condition=condition,
-        xp=xp,
-    )
-    model._gen_kr()
-    return ObliqueSRX(s, r, x), model
+    z, y, x = (centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
+    corner = CartesianZYX(z[0], y[-1], x).to_oblique(xp.deg2rad(p["angle_deg"]))
+    axes = centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
+    radii = (4 * (len(axis) // 2) for axis in axes)
+    return ObliqueSRX(*(xp.arange(-n, n + 1) * pitch for n in radii))
 
 
 def _row_frequency(model: HanserPSF, angle_deg: float) -> xp.ndarray:
@@ -185,27 +120,6 @@ def _glass_index(wavelength_um: float) -> float:
         + 0.195814230 * w2 / (w2 - 0.0412718628)
         + 1.19487834 * w2 / (w2 - 110.458122)
     ) ** 0.5
-
-
-def _propagate_pupils(
-    axes: ObliqueSRX, model: HanserPSF, f_row: xp.ndarray, pupils: xp.ndarray
-) -> xp.ndarray:
-    """Add component intensities and normalize once over the wide focal plane."""
-    scan, rows, x = axes
-    width = model.size
-    # The row phase includes defocus. The two transform axes are scan Y and X.
-    crop = tuple(slice((width - n) // 2, (width + n) // 2) for n in (len(scan), len(x)))
-    psf = xp.empty((len(scan), len(rows), len(x)), dtype=xp.float64)
-    for i, row in enumerate(rows):
-        phase = xp.exp(2j * xp.pi * row * f_row)
-        plane = xp.zeros((width, width), dtype=xp.float64)
-        for pupil in pupils:
-            model.apply_pupil(pupil * phase)
-            plane += model.PSFi[0]
-        if i == len(rows) // 2:
-            focal_integral = plane.sum() * model.res**2
-        psf[:, i, :] = plane[crop]
-    return (psf / focal_integral).astype(xp.float32)
 
 
 def illumination_profile(
@@ -271,24 +185,23 @@ def point_photon_rates(
     profile: Profile,
     nm: float,
     *,
-    response: Response | None = None,
+    response: tuple[np.ndarray, xp.ndarray],
 ) -> Iterator[tuple[tuple[xp.ndarray, xp.ndarray, xp.ndarray], xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
     Sample the fixed O3 response relative to each of the emitter's
     Cartesian voxels, independently of the image convolution.
     """
-    from opm_processing.simulation.fields import relay_psf
+    from opm_processing.simulation.fields import _o3_plane
 
-    if response is None:
-        response = relay_psf(config, nm)
-    (hs, hr, hx), psf = response
+    psf, total = response
     p = config["microscope"]
+    hs, hr, hx = _response_axes(p)
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
     scans, rows, columns = scan_axes(scene, config, scan_step_um)
     ds = hs[1] - hs[0]
-    scale = config["optics"]["source_rate_per_ms"] * pitch**3
+    scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
 
     for center in scene.centers_xyz_um:
         z, y, x = (
@@ -315,30 +228,24 @@ def point_photon_rates(
         rate = xp.zeros((len(k), len(j)), dtype=xp.float64)
         for a, b, c in xp.ndindex(2, 2, 2):
             sheet = light_sheet(y[b] - scans[k], z[a], 0, nm, config)
-            offsets = xp.broadcast_arrays(
-                (scans[k, None] - y[b] - origin.s[a] - hs[0]) / ds,
-                (rows[i, None] - origin.r[a] - hr[0]) / pitch,
-                (columns[j] - x[c] - hx[0]) / pitch,
+            offsets = ObliqueSRX(
+                scans[k, None] - y[b] - origin.s[a],
+                rows[i, None] - origin.r[a],
+                columns[j] - x[c],
             )
-            blur = ndimage.map_coordinates(
-                psf, xp.stack(offsets), order=1, mode="grid-constant", prefilter=False
-            )
+            blur = _o3_plane(psf, offsets, p)
             rate += density[a, b, c] * lateral[c] * sheet[:, None] * blur
         yield (k[:, None], i[:, None], j), rate * scale
 
 
-def _source_blocks(
+def _illuminated_roi(
     scene: LabScene,
     roi_zx: tuple[int, int],
     psf_radius_zx_um: tuple[float, float],
     config: Mapping,
     profile: Profile,
-) -> Iterator[tuple[CartesianZYX, xp.ndarray]]:
-    """Keep only fluorescent regions that can contribute to this ROI.
-
-    Split at dark X columns before convolution. Full PSF tails from neighboring
-    regions add on the same plane before camera sampling.
-    """
+) -> tuple[CartesianZYX, xp.ndarray]:
+    """Apply lateral illumination to one Cartesian volume, including the PSF margins."""
     z, y, x = scene.axes_zyx_um
     z = z - scene.roi_z_um[roi_zx[0]]
     x = x - scene.roi_x_um[roi_zx[1]]
@@ -350,13 +257,8 @@ def _source_blocks(
     zs = slice(z.searchsorted(-z_max), z.searchsorted(z_max, side="right"))
     xs = slice(x.searchsorted(-x_max), x.searchsorted(x_max, side="right"))
     volume = scene.density[zs, :, xs]
-    labels, _ = ndimage.label(volume.any(axis=(0, 1)))
-    for (columns,) in ndimage.find_objects(labels):
-        block = volume[:, :, columns]
-        zi, yi, _ = ndimage.find_objects(block > 0, max_label=1)[0]
-        axes = CartesianZYX(z[zs][zi], y[yi], x[xs][columns])
-        lateral = illumination_profile(axes.x, width, profile, config)
-        yield axes, block[zi, yi] * lateral
+    axes = CartesianZYX(z[zs], y, x[xs])
+    return axes, volume * illumination_profile(axes.x, width, profile, config)
 
 
 def _sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
@@ -384,115 +286,6 @@ def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueS
     return ObliqueSRX(centered_axis(half_scan, scan_step_um), row_um, x_um)
 
 
-def optical_scan(
-    scene: LabScene,
-    config: Mapping,
-    *,
-    excitation_nm: float,
-    emission_nm: float,
-    profile: Profile,
-    scan_step_um: float,
-    source_rate_per_ms: float,
-    roi_zx: tuple[int, int] = (0, 0),
-    response: Response | None = None,
-) -> Iterator[OpticalPlane]:
-    """Translate a Cartesian scene through the fixed sheet and image it through O3.
-
-    At scan position s the specimen has moved by -s along Y. A source with
-    oblique coordinates (s0, r0, x0) contributes H(s - s0, r - r0, x - x0).
-    At fixed Z both excitation and detection depend on s - y, so the sum
-    over each Cartesian YX layer is a convolution. Intensities add across Z.
-    """
-    from opm_processing.simulation.fields import relay_psf
-
-    if response is None:
-        response = relay_psf(config, emission_nm)
-    (_, hr, hx), _ = response
-    p = config["microscope"]
-    pitch = p["fine_spacing_um"]
-    theta = xp.deg2rad(p["angle_deg"])
-    scans, rows, columns = scan_axes(scene, config, scan_step_um)
-    rates = xp.zeros((len(scans), len(rows), len(columns)), dtype=xp.float32)
-    radius = ObliqueSRX(0.0, hr[-1], hx[-1]).to_cartesian(theta)
-    blocks = _source_blocks(scene, roi_zx, (radius.z, radius.x), config, profile)
-    for (z, y, x), density in blocks:
-        left = int(columns.searchsorted(x[0] + hx[0] - pitch))
-        right = int(columns.searchsorted(x[-1] + hx[-1] + pitch, side="right"))
-        layers = xp.flatnonzero(density.any(axis=(1, 2)))
-        # Include every row reached by the PSF and its interpolation cells.
-        origins = CartesianZYX(z, 0.0, 0.0).to_oblique(theta)
-        first = rows.searchsorted(origins.r[layers] + hr[0] - pitch)
-        last = rows.searchsorted(origins.r[layers] + hr[-1] + pitch, side="right")
-        for k, start, stop in xp.stack((layers, first, last), axis=1).tolist():
-            if start == stop:
-                continue
-            _image_layer(
-                rates[:, start:stop, left:right],
-                ObliqueSRX(scans, rows[start:stop], columns[left:right]),
-                density[k],
-                CartesianZYX(z[k], y, x),
-                ObliqueSRX(origins.s[k], origins.r[k], 0.0),
-                response,
-                config,
-                excitation_nm,
-            )
-    xp.maximum(rates, 0, out=rates)
-    rates *= source_rate_per_ms * pitch**3
-    for s, image in zip(scans, rates, strict=True):
-        yield OpticalPlane(s, rows, columns, image)
-
-
-def _image_layer(
-    rates: xp.ndarray,
-    grid: ObliqueSRX,
-    layer: xp.ndarray,
-    source: CartesianZYX,
-    origin: ObliqueSRX,
-    response: Response,
-    config: Mapping,
-    excitation_nm: float,
-) -> None:
-    """Add one illuminated Cartesian YX layer to the scan, in independent row strips."""
-    scans, rows, columns = grid
-    z, y, x = source
-    (hs, hr, hx), psf = response
-    p = config["microscope"]
-    pitch = p["fine_spacing_um"]
-    # The valid convolution uses all differences s - y and X - x.
-    stride = float(scans[len(scans) // 2 + 1]) / pitch
-    count = int(xp.ceil((len(scans) - 1) * stride)) + len(y)
-    delta = scans[0] - y[-1] + pitch * xp.arange(count)
-    sheet = light_sheet(-delta, z, 0, excitation_nm, config)
-    hs_step = hs[1] - hs[0]
-    matrix = xp.diag(xp.asarray([pitch / float(hs_step), 1, 1]))
-    sampling = xp.diag(xp.asarray([stride, 1, 1]))
-    s0 = (delta[0] - origin.s - hs[0]) / hs_step
-    r0 = (rows[0] - origin.r - hr[0]) / pitch
-    x0 = (columns[0] - x[-1] - hx[0]) / pitch
-    # Rows are independent. Only the current strip needs a fine scan grid.
-    strip_height = 32
-    for start in range(0, len(rows), strip_height):
-        strip = rates[:, start : start + strip_height]
-        kernel = ndimage.affine_transform(
-            psf,
-            matrix,
-            offset=(s0, r0 + start, x0),
-            output_shape=(len(delta), strip.shape[1], len(columns) + len(x) - 1),
-            output=xp.float32,
-            order=1,
-            mode="grid-constant",
-        )
-        kernel *= sheet[:, None, None]
-        image = signal.oaconvolve(kernel, layer[:, None, :], mode="valid", axes=(0, 2))
-        strip += ndimage.affine_transform(
-            image,
-            sampling,
-            output_shape=strip.shape,
-            order=1,
-            mode="grid-constant",
-        )
-
-
 def cartesian_scan(
     scene: LabScene,
     config: Mapping,
@@ -514,21 +307,24 @@ def cartesian_scan(
     pitch = config["microscope"]["fine_spacing_um"]
     psf_axes, psf = detection_psf(config, wavelength_nm)
     radius = psf_axes.z[-1], psf_axes.x[-1]
-    blocks = list(_source_blocks(scene, roi_zx, radius, config, profile))
+    axes, density = _illuminated_roi(scene, roi_zx, radius, config, profile)
+    region = ndimage.find_objects(density > 0, max_label=1)[0]
+    z, y, x = (a[i] for a, i in zip(axes, region, strict=True))
+    density = density[region]
     dz, dy = psf_axes.z[-1] + pitch, psf_axes.y[-1] + pitch
+    cols = (sensor_x >= x[0] - dy) & (sensor_x <= x[-1] + dy)
     for depth in z_um:
         mean = xp.zeros((len(sensor_y), len(sensor_x)), dtype=xp.float32)
-        for (z, y, x), density in blocks:
-            z = z - depth
-            active = (
-                (z[0] <= dz)
-                & (z[-1] >= -dz)
-                & (sensor_y >= y[0] - dy)
-                & (sensor_y <= y[-1] + dy)
+        active = (
+            (z[0] - depth <= dz)
+            & (z[-1] - depth >= -dz)
+            & (sensor_y >= y[0] - dy)
+            & (sensor_y <= y[-1] + dy)
+        )
+        if active.any():
+            sheet = light_sheet(
+                y[None, :], z[:, None] - depth, 0.0, wavelength_nm, config
             )
-            if not active.any():
-                continue
-            sheet = light_sheet(y[None, :], z[:, None], 0.0, wavelength_nm, config)
             field = signal.oaconvolve(density * sheet[..., None], psf, mode="full")
             axes = CartesianZYX(
                 *(
@@ -536,10 +332,8 @@ def cartesian_scan(
                     for a, h, size in zip((z, y, x), psf_axes, field.shape, strict=True)
                 )
             )
-            # grid-constant interpolates to zero just outside the PSF support.
-            cols = (sensor_x >= axes.x[0] - pitch) & (sensor_x <= axes.x[-1] + pitch)
-            points = CartesianZYX(0.0, sensor_y[active, None], sensor_x[cols])
-            mean[xp.ix_(active, cols)] += _sample_cartesian(field, axes, points, pitch)
+            points = CartesianZYX(depth, sensor_y[active, None], sensor_x[cols])
+            mean[xp.ix_(active, cols)] = _sample_cartesian(field, axes, points, pitch)
         # Cartesian convolution volume times the fine sensor sample area.
         xp.maximum(mean, 0, out=mean)
         mean *= config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
@@ -587,19 +381,18 @@ def render_scan(
     profile: Profile,
     scan_step_um: float,
     roi_zx: tuple[int, int] = (0, 0),
-    response: Response | None = None,
 ) -> tuple[OpticalPlane, ...]:
-    """Render one ROI using the channel wavelength for excitation and emission."""
+    """Render one ROI through O3 using the same wavelength for excitation and emission."""
+    from opm_processing.simulation.fields import o3_scan
+
     return tuple(
-        optical_scan(
+        o3_scan(
             scene,
             config,
             excitation_nm=wavelength_nm,
             emission_nm=wavelength_nm,
             profile=profile,
             scan_step_um=scan_step_um,
-            source_rate_per_ms=config["optics"]["source_rate_per_ms"],
             roi_zx=roi_zx,
-            response=response,
         )
     )

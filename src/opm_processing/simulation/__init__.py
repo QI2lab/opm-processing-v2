@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import LabScene, Target
-    from opm_processing.simulation.optics import Profile, Response
+    from opm_processing.simulation.optics import Profile
 
 PROJECTION_STEP_UM = 0.4
 
@@ -119,7 +119,6 @@ def simulate_acquisitions(
     wavelength_nm: int,
     profile: Profile,
     scan_step_um: float,
-    response: Response | None = None,
 ) -> None:
     """Render each ROI once for the requested (mode, exposure in ms) paths.
 
@@ -128,15 +127,12 @@ def simulate_acquisitions(
     """
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
-    from opm_processing.simulation.fields import relay_psf
     from opm_processing.simulation.optics import render_scan, sum_projection
     from opm_processing.simulation.saving import simulation_writer
 
     for mode, _ in outputs:
         _validate_scan_step(mode, scan_step_um)
     camera = Camera.from_config(config)
-    if response is None:
-        response = relay_psf(config, wavelength_nm)
 
     def capture_roi(roi: tuple[int, int]) -> None:
         planes = render_scan(
@@ -146,7 +142,6 @@ def simulate_acquisitions(
             profile=profile,
             scan_step_um=scan_step_um,
             roi_zx=roi,
-            response=response,
         )
         for (project, exposure_ms), writers in streams.items():
             images = (sum_projection(planes, angle),) if project else planes

@@ -11,16 +11,24 @@ from tests.fixtures.optics import (
 )
 
 from opm_processing.simulation.backend import ndimage, xp
-from opm_processing.simulation.fields import camera_intensity, relay_psf, remote_pupil
+from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
+from opm_processing.simulation.fields import (
+    _o3_focal_grid,
+    _o3_plane,
+    _o3_shape,
+    o3_psf,
+)
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
-    _source_blocks,
+    _illuminated_roi,
+    _response_axes,
     cartesian_scan,
     detection_psf,
     illumination_profile,
     light_sheet,
     point_photon_rates,
     render_scan,
+    scan_axes,
     sheet_geometry,
     sum_projection,
 )
@@ -70,11 +78,11 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     )
     z, y, x = scene.axes_zyx_um
     illuminated = xp.zeros_like(scene.density)
-    for (bz, by, bx), block in _source_blocks(
+    (bz, by, bx), volume = _illuminated_roi(
         scene, (0, 0), radius_zx, simulation_parameters, profile
-    ):
-        indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
-        illuminated[indices] = block
+    )
+    indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
+    illuminated[indices] = volume
 
     field = illumination_profile(
         x, scene.roi_size_zx_um[1], profile, simulation_parameters
@@ -107,26 +115,45 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
     xp.testing.assert_allclose(fixed, expected)
 
 
-@pytest.mark.parametrize("nm", CHANNELS_NM)
-def test_oblique_psf_is_centered(simulation_parameters, nm):
+@pytest.fixture(scope="module", params=CHANNELS_NM)
+def point_psf(request, simulation_parameters):
+    """Use the full oblique point support at both channel wavelengths."""
+    p = simulation_parameters["microscope"]
+    scans, rows, _ = _response_axes(p)
+    grid = ObliqueSRX(scans, rows, rows)
+    origin = CartesianZYX(*(xp.zeros(1) for _ in range(3)))
+    shape = _o3_shape(origin, grid, p)
+    return o3_psf(simulation_parameters, request.param, shape)
+
+
+def test_oblique_psf_is_centered(simulation_parameters, point_psf):
     """The relay peaks at the origin and its full in-focus O3 image sums to one."""
-    axes, psf = relay_psf(simulation_parameters, nm)
+    p = simulation_parameters["microscope"]
+    volume, total = point_psf
+    scans, rows, _ = _response_axes(p)
+    axes = ObliqueSRX(scans, rows, rows)
+    psf = (
+        xp.stack(
+            [_o3_plane(volume, ObliqueSRX(s, rows[:, None], rows), p) for s in scans]
+        )
+        / total
+    )
     peak = xp.unravel_index(xp.argmax(psf), psf.shape)
     for axis, index in zip(axes, peak, strict=True):
         assert len(axis) == 2 * index + 1
         assert axis[index] == 0
     assert xp.allclose(psf, psf[..., ::-1], rtol=1e-7, atol=1e-5 * psf.max())
-    xp.testing.assert_allclose(psf[peak[0]].sum(), 1, rtol=1e-6)
+    focus = _o3_plane(volume, _o3_focal_grid(volume.shape, p), p)
+    xp.testing.assert_allclose((focus / total).sum(), 1, rtol=1e-6)
 
 
-@pytest.mark.parametrize("nm", CHANNELS_NM)
-def test_psf_normalization_independent_of_width(simulation_parameters, nm):
+def test_psf_normalization_independent_of_width(simulation_parameters, point_psf):
     """Cropping the O3 image at focus collects less light at the same peak."""
-    remote = remote_pupil(simulation_parameters, nm)
-    center = len(remote.axes_1_um[0]) // 2
-    focus = slice(center, center + 1)
-    _, small = camera_intensity(remote, scans=focus)
-    _, large = camera_intensity(remote, scans=focus, full_field=True)
+    p = simulation_parameters["microscope"]
+    volume, total = point_psf
+    focus = _o3_focal_grid(volume.shape, p)
+    small = _o3_plane(volume, focus._replace(x=_response_axes(p).x), p) / total
+    large = _o3_plane(volume, focus, p) / total
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
 
@@ -143,20 +170,29 @@ def centered_point(lab_scene_factory):
     )
 
 
-def test_centered_point_image(centered_point, simulation_parameters, optical_settings):
+@pytest.fixture(scope="package")
+def point_scan_psf(lab_scene_factory, simulation_parameters, optical_settings):
+    """Use the same pupil sampling as the scan for the direct emitter reference."""
+    scene = lab_scene_factory("points")
+    step, _, nm = optical_settings
+    grid = scan_axes(scene, simulation_parameters, step)
+    shape = _o3_shape(scene.axes_zyx_um, grid, simulation_parameters["microscope"])
+    return o3_psf(simulation_parameters, nm, shape)
+
+
+def test_centered_point_image(
+    centered_point, simulation_parameters, optical_settings, point_scan_psf
+):
     """Check oblique point placement, symmetry and the full 3D photon response."""
     step, profile, nm = optical_settings
     config = simulation_parameters
-    pitch = config["microscope"]["fine_spacing_um"]
-    # An emitter at the origin samples the relay at the recorded scan positions.
-    response = relay_psf(config, nm, scan_stride=round(step / pitch))
+    p = config["microscope"]
     scan = render_scan(
         centered_point,
         config,
         wavelength_nm=nm,
         profile=profile,
         scan_step_um=step,
-        response=response,
     )
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
@@ -169,31 +205,25 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     assert central.max() == peaks.max()
     xp.testing.assert_allclose(lines, lines[:, ::-1], atol=1e-5 * float(peaks.max()))
 
-    # The relay already returns the tilted O3 focal image per fine cell.
-    _, psf = response
-    focal = psf[len(psf) // 2]
-    r, x = xp.meshgrid(focus.row_um[rows], focus.x_um[cols], indexing="ij")
-    origin = xp.asarray(focal.shape) // 2
-    peak = ndimage.map_coordinates(
-        focal, origin[:, None, None] + xp.stack((r, x)) / pitch, order=1
-    )
+    # Sample the point response directly, independently of the specimen FFT.
+    psf, total = point_scan_psf
+    grid = ObliqueSRX(0.0, focus.row_um[rows, None], focus.x_um[cols])
+    peak = _o3_plane(psf, grid, p) / total
     optics = config["optics"]
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
     expected = optics["source_rate_per_ms"] * power * peak
     xp.testing.assert_allclose(central, expected, rtol=1e-3)
 
-    (point,) = point_photon_rates(
-        centered_point, config, step, profile, nm, response=response
-    )
-    (planes, rows, columns), rates = point
     errors = []
-    for i, plane in enumerate(scan):
-        on_plane = planes[:, 0] == i
-        reference = xp.zeros_like(plane.photons_per_ms, dtype=rates.dtype)
-        reference[rows[on_plane], columns] = rates[on_plane]
+    for plane in scan:
+        grid = ObliqueSRX(plane.scan_um, plane.row_um[:, None], plane.x_um)
+        sheet = light_sheet(0.0, 0.0, plane.scan_um, nm, config)
+        reference = _o3_plane(psf, grid, p) * (
+            sheet * power * optics["source_rate_per_ms"] / total
+        )
         errors.append(xp.abs(plane.photons_per_ms - reference).max())
 
-    assert xp.stack(errors).max() < 1e-3 * rates.max()
+    assert xp.stack(errors).max() < 1e-3 * expected.max()
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
@@ -229,7 +259,7 @@ def test_cartesian_point_image(
 
 @pytest.fixture(scope="package")
 def emitter_reference(
-    lab_scene_factory, simulation_parameters, optical_settings, relay_response
+    lab_scene_factory, simulation_parameters, optical_settings, point_scan_psf
 ):
     """Store the oblique projections and each isolated PSF peak before rendering."""
     scene = lab_scene_factory("points")
@@ -242,7 +272,7 @@ def emitter_reference(
     peaks = [
         (indices, rate.argmax())
         for indices, rate in point_photon_rates(
-            scene, simulation_parameters, step, profile, nm, response=relay_response
+            scene, simulation_parameters, step, profile, nm, response=point_scan_psf
         )
     ]
     return positions, peaks
@@ -291,7 +321,7 @@ class TestDistributedPoints:
     ):
         """The sheet crosses each point at s = y − z cot θ."""
         step, _, nm = optical_settings
-        scans = xp.stack([plane.scan_um for plane in optical_volume])
+        scans = xp.asarray([plane.scan_um for plane in optical_volume])
         rows, x = optical_volume[0].row_um, optical_volume[0].x_um
         pitch = simulation_parameters["microscope"]["fine_spacing_um"]
         for axis, spacing in ((scans, step), (rows, pitch), (x, pitch)):

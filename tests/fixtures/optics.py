@@ -90,9 +90,7 @@ def saved_acquisitions(
     requested = _selected_outputs(request.session.items)
     saved = {}
 
-    def acquire(
-        target, settings, exposure_ms, mode, *, response=None, detector_gain_x=None
-    ):
+    def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
         step, profile, nm = settings
         prefix = f"{target}_{profile}_{nm}nm_{step}um"
         gain = detector_gain_x is not None
@@ -120,7 +118,6 @@ def saved_acquisitions(
             wavelength_nm=nm,
             profile=profile,
             scan_step_um=step,
-            response=response,
         )
         for (kind, ms), path in paths.items():
             saved[key, kind, ms] = path
@@ -193,17 +190,7 @@ def lab_scene(lab_scene_factory, scene_roi):
 
 
 @pytest.fixture(scope="package")
-def relay_response(simulation_parameters, optical_settings):
-    """Share the flat-mirror response across all positions of the same setting."""
-    from opm_processing.simulation.fields import relay_psf
-
-    return relay_psf(simulation_parameters, optical_settings[2])
-
-
-@pytest.fixture(scope="package")
-def optical_volume(
-    lab_scene, scene_roi, optical_settings, simulation_parameters, relay_response
-):
+def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
     """Reuse one full fine-grid ROI across both exposures."""
     from opm_processing.simulation.optics import render_scan
 
@@ -215,7 +202,6 @@ def optical_volume(
         profile=profile,
         scan_step_um=step,
         roi_zx=scene_roi[1],
-        response=relay_response,
     )
 
 

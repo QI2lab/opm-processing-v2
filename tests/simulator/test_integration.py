@@ -96,7 +96,6 @@ def test_projection_correlation(
 @pytest.mark.parametrize("mode", get_args(ScanMode))
 def test_saved_acquisition(
     saved_acquisitions,
-    relay_response,
     lab_scene,
     scene_roi,
     optical_settings,
@@ -109,9 +108,7 @@ def test_saved_acquisition(
     """Reopen each ROI and match its recorded planes to the in-memory camera scan."""
     target, (z, x) = scene_roi
     step, profile, nm = optical_settings
-    path = saved_acquisitions(
-        target, optical_settings, exposure_ms, mode, response=relay_response
-    )
+    path = saved_acquisitions(target, optical_settings, exposure_ms, mode)
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     config = opm["configuration"]
@@ -164,7 +161,6 @@ def test_saved_acquisition(
 )
 def test_saved_column_gain(
     saved_acquisitions,
-    relay_response,
     camera_calibration,
     camera_gain_profile,
     optical_settings,
@@ -178,7 +174,6 @@ def test_saved_column_gain(
         optical_settings,
         exposure_ms,
         mode,
-        response=relay_response,
         detector_gain_x=camera_gain_profile,
     )
     camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
@@ -245,7 +240,6 @@ def test_saved_channel_time_series(
 @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_saved_projection(
     saved_acquisitions,
-    relay_response,
     lab_scene,
     scene_roi,
     optical_settings,
@@ -256,9 +250,7 @@ def test_saved_projection(
 ):
     """Match every stored projection to one exposure of the full optical sum."""
     target, (z, x) = scene_roi
-    path = saved_acquisitions(
-        target, optical_settings, exposure_ms, "projection", response=relay_response
-    )
+    path = saved_acquisitions(target, optical_settings, exposure_ms, "projection")
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     assert opm["configuration"]["scan_step_um"] == PROJECTION_STEP_UM

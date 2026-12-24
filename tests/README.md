@@ -13,7 +13,7 @@
 | Grid and field | 50 nm pitch, 1900 × 256 sensor at 116 nm per specimen pixel |
 | Excitation and emission | 488 and 637 nm, acquired separately |
 | Gaussian sheet | 30°, NA 0.3 |
-| Detection | Vectorial PSF, NA 1.35 |
+| OPM detection | pyOTF vectorial O1 (NA 1.35) → DM → O2 (NA 0.95) → 30° O3 (NA 1.0) |
 | Immersion and sample index | 1.4 |
 | X profiles | Uniform, cosine² taper to 25% at edges, same taper with a 50% central Gaussian dip (FWHM 20% of field width) |
 | Mirror and stage scan steps | 0.4, 0.8 and 1.2 µm |
