@@ -9,12 +9,16 @@ from importlib.resources import files
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
-    from opm_processing.simulation.camera import AcquisitionMode
+    import numpy as np
+
+    from opm_processing.simulation.camera import AcquisitionMode, Camera, SensorPlane
     from opm_processing.simulation.lab_scene import LabScene, Target
     from opm_processing.simulation.optics import Profile
+
+    WritersByExposure = dict[float, list[Callable[[np.ndarray], None]]]
 
 PROJECTION_STEP_UM = 0.4
 
@@ -109,6 +113,22 @@ def simulate_acquisition(
     return path
 
 
+def _write_exposures(
+    planes: Iterable[SensorPlane],
+    camera: Camera,
+    writers: WritersByExposure,
+    roi_zyx: tuple[int, int, int],
+) -> None:
+    """Capture each exposure once and send its frames to all matching writers."""
+    from opm_processing.simulation.backend import to_host
+    from opm_processing.simulation.camera import capture_exposures
+
+    for ms, frame in capture_exposures(planes, camera, writers.keys(), roi_zyx=roi_zyx):
+        raw = to_host(frame)
+        for write in writers[ms]:
+            write(raw)
+
+
 def simulate_acquisitions(
     outputs: Mapping[tuple[AcquisitionMode, float], Path],
     scene: LabScene,
@@ -123,8 +143,7 @@ def simulate_acquisitions(
     Mirror and stage scans share camera frames at a given exposure. Projection
     integrates the fine optical sweep before its separate camera exposure.
     """
-    from opm_processing.simulation.backend import to_host
-    from opm_processing.simulation.camera import Camera, capture_exposures
+    from opm_processing.simulation.camera import Camera
     from opm_processing.simulation.optics import render_scan, scan_axes, sum_projection
     from opm_processing.simulation.saving import simulation_writer
 
@@ -132,28 +151,10 @@ def simulate_acquisitions(
         _validate_scan_step(mode, scan_step_um)
     camera = Camera.from_config(config)
     grid = scan_axes(scene, config, scan_step_um)
-
-    def capture_roi(roi: tuple[int, int, int]) -> None:
-        planes = render_scan(
-            scene,
-            config,
-            wavelength_nm=wavelength_nm,
-            profile=profile,
-            grid=grid,
-            roi_zyx=roi,
-        )
-        for project, writers_by_ms in streams.items():
-            images = (sum_projection(planes, angle),) if project else planes
-            frames = capture_exposures(
-                images, camera, writers_by_ms.keys(), roi_zyx=roi
-            )
-            for ms, frame in frames:
-                raw = to_host(frame)
-                for write in writers_by_ms[ms]:
-                    write(raw)
-
     angle = config["microscope"]["angle_deg"]
-    streams = {}
+
+    volume_writers: WritersByExposure = {}
+    projection_writers: WritersByExposure = {}
     with ExitStack() as stack:
         for (mode, ms), path in outputs.items():
             writer = simulation_writer(
@@ -168,7 +169,22 @@ def simulate_acquisitions(
                 exposure_ms=ms,
                 mode=mode,
             )
-            writers_by_ms = streams.setdefault(mode == "projection", {})
-            writers_by_ms.setdefault(ms, []).append(stack.enter_context(writer))
+            writers = projection_writers if mode == "projection" else volume_writers
+            writers.setdefault(ms, []).append(stack.enter_context(writer))
+
         for roi in scene.positions:
-            capture_roi(roi)
+            planes = render_scan(
+                scene,
+                config,
+                wavelength_nm=wavelength_nm,
+                profile=profile,
+                grid=grid,
+                roi_zyx=roi,
+            )
+            if volume_writers:
+                _write_exposures(planes, camera, volume_writers, roi)
+            if projection_writers:
+                _write_exposures(
+                    (sum_projection(planes, angle),), camera, projection_writers, roi
+                )
+            del planes
