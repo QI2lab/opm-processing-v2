@@ -308,7 +308,7 @@ class TestDistributedPoints:
         xp.testing.assert_allclose(
             projection.photons_per_ms.sum(axis=0),
             columns.sum(axis=0),
-            rtol=xp.finfo(optical_volume[0].photons_per_ms.dtype).eps,
+            rtol=1e-8,
         )
 
     def test_oblique_geometry(

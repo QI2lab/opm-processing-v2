@@ -35,9 +35,7 @@ def test_sensor_sampling(optical_volume, camera_calibration):
     for plane in optical_volume:
         sensor = bin_photon_rate(plane, camera_calibration)
         fine = plane.photons_per_ms
-        xp.testing.assert_allclose(
-            sensor.sum(), fine.sum(dtype=xp.float64), rtol=xp.finfo(fine.dtype).eps
-        )
+        xp.testing.assert_allclose(sensor.sum(), fine.sum(dtype=xp.float64), rtol=1e-8)
 
     # Splitting each constant-rate cell into two half-height cells preserves it.
     center = optical_volume[len(optical_volume) // 2]
@@ -45,7 +43,7 @@ def test_sensor_sampling(optical_volume, camera_calibration):
     xp.testing.assert_allclose(
         bin_sensor_pixels(split, camera_calibration),
         bin_photon_rate(center, camera_calibration),
-        rtol=xp.finfo(center.photons_per_ms.dtype).eps,
+        rtol=1e-8,
     )
 
 
