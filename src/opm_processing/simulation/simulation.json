@@ -122,8 +122,9 @@
   "lab_scenes": {
     "point_count": 32,
     "point_seed": 51,
-    "roi_count_zx": [4, 4],
-    "overlap_zx": [0.2, 0.15]
+    "sphere_seed": 51,
+    "roi_count_zyx": [2, 2, 4],
+    "overlap_zyx": [0.1, 0.1, 0.1]
   },
   "optics": {
     "source_rate_per_ms": 10000,

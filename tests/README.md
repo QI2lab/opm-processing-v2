@@ -4,7 +4,7 @@
 | --- | --- |
 | Points | 32 distributed emitters |
 | Sphere | 10 µm diameter, 12 meridians, 1 µm tube diameter |
-| Sphere mosaic | 49 spheres across 4 × 4 ROIs, 15% lateral and 20% depth overlap |
+| Sphere mosaic | 63 spheres across 4 X × 2 scan Y × 2 Z ROIs, 10% overlap on each axis |
 | Siemens star | 100 cycles, 350 nm thick |
 | Line pairs | 0.15, 0.23, 0.35, 0.53, 0.8 and 1.2 µm spacing |
 

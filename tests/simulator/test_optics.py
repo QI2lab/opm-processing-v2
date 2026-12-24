@@ -81,13 +81,13 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     z, y, x = scene.axes_zyx_um
     illuminated = xp.zeros_like(scene.density)
     (bz, by, bx), volume = _illuminated_roi(
-        scene, (0, 0), radius_zx, simulation_parameters, profile
+        scene, (0, 0, 0), radius_zx, simulation_parameters, profile
     )
     indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
     illuminated[indices] = volume
 
     field = illumination_profile(
-        x, scene.roi_size_zx_um[1], profile, simulation_parameters
+        x, scene.roi_size_zyx_um[2], profile, simulation_parameters
     )
     xp.testing.assert_array_equal(illuminated, scene.density * field)
 

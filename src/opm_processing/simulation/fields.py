@@ -614,7 +614,7 @@ def o3_scan(
     emission_nm: float,
     scan_step_um: float | None = None,
     profile: Profile = "uniform",
-    roi_zx: tuple[int, int] = (0, 0),
+    roi_zyx: tuple[int, int, int] = (0, 0, 0),
     widefield: bool = False,
     dm_zernike_um: xp.ndarray | None = None,
 ) -> Iterator[OpticalPlane]:
@@ -638,7 +638,7 @@ def o3_scan(
     _, hr, hx = _response_axes(p)
     radius = ObliqueSRX(0.0, hr[-1], hx[-1]).to_cartesian(theta)
     axes, density = _illuminated_roi(
-        scene, roi_zx, (radius.z, radius.x), config, profile
+        scene, roi_zyx, (radius.z, radius.x), config, profile
     )
     shape_1 = _o3_shape(axes, ObliqueSRX(scans, rows, columns), p)
     psf, total = o3_psf(config, emission_nm, shape_1, dm_zernike_um)

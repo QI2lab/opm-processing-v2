@@ -298,10 +298,10 @@ def cartesian_camera(
             z_um=z_um,
             center_y_um=center_y,
             profile=profile,
-            roi_zx=roi,
+            roi_zyx=roi,
         )
         raw = capture_scan(
-            tuple(planes), camera, exposure_ms=exposure_ms, roi_zx=roi, seed=1
+            tuple(planes), camera, exposure_ms=exposure_ms, roi_zyx=roi, seed=1
         )
         calibrated = camera_correct(
             to_host(raw), camera.offset_adu, camera.electrons_per_adu
@@ -528,10 +528,11 @@ def test_fuse_spheres(
     # Locate each tile from the simulated stage grid, independent of registration.
     scene = lab_scene_factory(target)
     assert len(scene.positions) == len(references) == acquisition.tile_count == 16
-    for position, (z, x) in enumerate(scene.positions):
+    for position, (z, y, x) in enumerate(scene.positions):
         z0 = round(float(scene.roi_z_um[z] - scene.roi_z_um[0]) / (2 * pitch))
+        y_start = y0 + round(float(scene.roi_y_um[y] - scene.roi_y_um[0]) / pitch)
         x0 = round(float(scene.roi_x_um[x] - scene.roi_x_um[0]) / pitch)
-        region = volume[z0 : z0 + depth, y0 : y0 + height, x0 : x0 + width]
+        region = volume[z0 : z0 + depth, y_start : y_start + height, x0 : x0 + width]
         assert_sphere_agreement(
             region.astype(xp.float32),
             xp.asarray(references[position]),

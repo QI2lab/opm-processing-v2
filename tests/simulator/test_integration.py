@@ -57,7 +57,7 @@ def test_capture_order_and_seed(
         optical_volume,
         camera_calibration,
         exposure_ms=exposure_ms,
-        roi_zx=roi,
+        roi_zyx=roi,
         seed=0,
     )
     assert not xp.array_equal(repeat, camera_volume)
@@ -75,7 +75,7 @@ def projection_frame(
     angle = simulation_parameters["microscope"]["angle_deg"]
     summed = sum_projection(optical_volume, angle)
     return capture_scan(
-        (summed,), camera_calibration, exposure_ms=exposure_ms, roi_zx=scene_roi[1]
+        (summed,), camera_calibration, exposure_ms=exposure_ms, roi_zyx=scene_roi[1]
     )[0]
 
 
@@ -108,7 +108,7 @@ def test_saved_acquisition(
     mode,
 ):
     """Reopen each ROI and match its recorded planes to the in-memory camera scan."""
-    target, (z, x) = scene_roi
+    target, (z, y, x) = scene_roi
     step, profile, nm = optical_settings
     path = saved_acquisitions(target, optical_settings, exposure_ms, mode)
     root = open_group(path)
@@ -121,9 +121,15 @@ def test_saved_acquisition(
     position = lab_scene.positions.index(scene_roi[1])
     if target == "spheres":
         layout = simulation_parameters["lab_scenes"]
-        depth, lateral = layout["overlap_zx"]
+        depth, scan_overlap, lateral = layout["overlap_zyx"]
         overlaps = config["acq_config"]["Positions"]
         assert overlaps["z_axis_overlap"] == depth
+        assert overlaps["scan_axis_overlap"] == scan_overlap
+        if mode == "stage":
+            assert (
+                overlaps["scan_axis_overlap_um"]
+                == lab_scene.roi_size_zyx_um[1] * scan_overlap
+            )
         assert overlaps["tile_axis_overlap"] == lateral
         assert len(lab_scene.positions) == opm["index_sizes"]["p"]
 
@@ -133,13 +139,16 @@ def test_saved_acquisition(
     assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
     records = image.attrs["ome_writers"]["frame_metadata"]
     scans = xp.asarray([plane.scan_um for plane in optical_volume]).round(3).tolist()
+    scan_center = float(lab_scene.roi_y_um[y])
     y_pos = float(lab_scene.roi_x_um[x].round(3))
     z_pos = -float(lab_scene.roi_z_um[z].round(3))
     for i, (scan, record) in enumerate(zip(scans, records, strict=True)):
         assert record["event_index"] == {"t": 0, "p": position, "z": i, "c": 0}
         assert record["exposure_time"] == exposure_ms / 1000
         stage = record["event_metadata"]["Stage"]
-        assert stage["x_pos"] == (-scan if mode == "stage" else 0)
+        assert stage["x_pos"] == round(
+            -scan_center - (scan if mode == "stage" else 0), 3
+        )
         assert stage["y_pos"] == y_pos
         assert stage["z_pos"] == z_pos
 
@@ -251,7 +260,7 @@ def test_saved_projection(
     exposure_ms,
 ):
     """Match every stored projection to one exposure of the full optical sum."""
-    target, (z, x) = scene_roi
+    target, (z, y, x) = scene_roi
     path = saved_acquisitions(target, optical_settings, exposure_ms, "projection")
     root = open_group(path)
     opm = root.attrs["opm_v2"]
@@ -264,7 +273,7 @@ def test_saved_projection(
     (record,) = image.attrs["ome_writers"]["frame_metadata"]
     assert record["event_index"] == {"t": 0, "p": position, "c": 0}
     stage = record["event_metadata"]["Stage"]
-    assert stage["x_pos"] == 0
+    assert stage["x_pos"] == -float(lab_scene.roi_y_um[y].round(3))
     assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
     assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
 

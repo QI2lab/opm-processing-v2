@@ -1,6 +1,6 @@
-"""Tile selection, registration and blending for the 4 × 4 sphere mosaic."""
+"""Tile selection, registration and blending for the 4 × 2 × 2 sphere mosaic."""
 
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,34 +25,33 @@ from opm_processing.simulation.camera import capture_scan
 from opm_processing.simulation.lab_scene import _sphere_layout
 from opm_processing.simulation.optics import render_scan
 
-# Acquisition order advances by one along X and by four along Z.
+# Acquisition order advances X, then scan Y, then depth Z.
 X_PAIRS = [(i, i + 1) for i in range(16) if i % 4 != 3]
-Z_PAIRS = [(i, i + 4) for i in range(12)]
+Y_PAIRS = [(i, i + 4) for i in range(16) if i % 8 < 4]
+Z_PAIRS = [(i, i + 8) for i in range(8)]
 
 
 @pytest.mark.unit
 def test_sphere_mosaic_overlaps(simulation_parameters):
-    """All 42 overlaps include both diagonals at each junction. Only 24 share faces."""
+    """All 72 overlaps span at most one column. Only 28 share faces."""
     pitch = simulation_parameters["microscope"]["pixel_size_um"]
     spacing = (2 * pitch, pitch, pitch)
-    shape = (64, 588, 1900)  # Deskewed ZYX at the 0.4 µm scan step.
-    z, x, _ = _sphere_layout(
+    shape = (64, *simulation_parameters["camera_shape_yx"])
+    z, y, x, _ = _sphere_layout(
         simulation_parameters["lab_scenes"],
-        (shape[0] * spacing[0], shape[2] * spacing[2]),
-        simulation_parameters["specimens"]["sphere"]["features"]["diameter_um"],
+        tuple(n * step for n, step in zip(shape, spacing, strict=True)),
+        simulation_parameters["specimens"]["sphere"]["features"],
     )
-    grid = xp.meshgrid(z, xp.zeros(1), x, indexing="ij")
+    grid = xp.meshgrid(z, y, x, indexing="ij")
     positions = to_host(xp.stack(grid, axis=-1).reshape(-1, 3))
 
     overlaps = _select_registration_pairs(positions, shape, spacing)
     nearest = _select_nearest_registration_pairs(positions, shape, spacing, overlaps)
 
-    diagonals = []
-    for i in (0, 1, 2, 4, 5, 6, 8, 9, 10):  # Upper left of each 2 × 2 block.
-        diagonals.extend(((i, i + 5), (i + 1, i + 4)))
-
-    assert sorted(overlaps) == sorted(X_PAIRS + Z_PAIRS + diagonals)
-    assert sorted(nearest) == sorted(X_PAIRS + Z_PAIRS)
+    assert sorted(overlaps) == [
+        (i, j) for i, j in combinations(range(16), 2) if abs(i % 4 - j % 4) <= 1
+    ]
+    assert sorted(nearest) == sorted(X_PAIRS + Y_PAIRS + Z_PAIRS)
 
 
 @pytest.mark.unit
@@ -60,7 +59,7 @@ def test_global_tile_shifts():
     """Recover both placement errors while keeping all 14 correct tiles fixed."""
     errors = xp.zeros((16, 3), dtype=xp.float64)
     errors[1, 2] = 5  # X pixels
-    errors[4, 0] = 1  # Z plane
+    errors[8, 0] = 1  # Z plane
     # The correction of j relative to i cancels their difference in placement error.
     links = [
         {
@@ -70,12 +69,12 @@ def test_global_tile_shifts():
             "w": 1.0,
             "sampling": sampling,
         }
-        for pairs, sampling in ((X_PAIRS, (3, 5, 5)), (Z_PAIRS, (1, 5, 5)))
+        for pairs, sampling in ((X_PAIRS + Y_PAIRS, (3, 5, 5)), (Z_PAIRS, (1, 5, 5)))
         for i, j in pairs
     ]
     shifts = tilefusion.TileFusion._solve_global(links, n_tiles=16, fixed_indices=[0])
 
-    # Scale float64 roundoff by the 24 link equations, one anchor and largest shift.
+    # Scale float64 roundoff by the link equations, one anchor and largest shift.
     atol = (len(links) + 1) * xp.finfo(xp.float64).eps * float(errors.max())
     xp.testing.assert_allclose(xp.asarray(shifts), -errors, rtol=0, atol=atol)
 
@@ -89,7 +88,7 @@ def deskewed_sphere_tiles(lab_scene_factory, simulation_parameters, camera_calib
     angle, pitch = microscope["angle_deg"], microscope["pixel_size_um"]
     context = ts.Context()
     tiles = {}
-    for index in (0, 1, 4):
+    for index in (0, 1, 8):
         roi = scene.positions[index]
         planes = render_scan(
             scene,
@@ -97,9 +96,9 @@ def deskewed_sphere_tiles(lab_scene_factory, simulation_parameters, camera_calib
             wavelength_nm=488,
             profile="uniform",
             scan_step_um=0.4,
-            roi_zx=roi,
+            roi_zyx=roi,
         )
-        raw = capture_scan(planes, camera, exposure_ms=10.0, roi_zx=roi)
+        raw = capture_scan(planes, camera, exposure_ms=10.0, roi_zyx=roi)
         corrected = camera_correct(
             to_host(raw), camera.offset_adu, camera.electrons_per_adu
         )
@@ -119,7 +118,7 @@ def deskewed_sphere_tiles(lab_scene_factory, simulation_parameters, camera_calib
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "neighbor, error_zyx",
-    [pytest.param(1, (0, 0, 5), id="x"), pytest.param(4, (1, 0, 0), id="z")],
+    [pytest.param(1, (0, 0, 5), id="x"), pytest.param(8, (1, 0, 0), id="z")],
 )
 def test_sphere_pair_registration(
     deskewed_sphere_tiles, lab_scene_factory, simulation_parameters, neighbor, error_zyx
@@ -130,24 +129,30 @@ def test_sphere_pair_registration(
     microscope = simulation_parameters["microscope"]
     pitch = microscope["pixel_size_um"]
     spacing = (2 * pitch, pitch, pitch)
-    z, x = scene.positions[neighbor]
+    z, y, x = scene.positions[neighbor]
     # Stage Z points opposite image Z. Only the reported neighbor position changes.
     stages = (
-        (-float(scene.roi_z_um[0]), 0.0, float(scene.roi_x_um[0])),
+        (
+            -float(scene.roi_z_um[0]),
+            -float(scene.roi_y_um[0]),
+            float(scene.roi_x_um[0]),
+        ),
         (
             -float(scene.roi_z_um[z]) - error_zyx[0] * spacing[0],
-            0.0,
+            -float(scene.roi_y_um[y]),
             float(scene.roi_x_um[x]) + error_zyx[2] * spacing[2],
         ),
     )
-    depth, width = scene.roi_size_zx_um
-    overlap_z, overlap_x = simulation_parameters["lab_scenes"]["overlap_zx"]
+    overlap = simulation_parameters["lab_scenes"]["overlap_zyx"]
     acquisition = SimpleNamespace(
         mode="mirror",
         is_2d=False,
         stage_positions_zxy=stages,
         stage_axis_flips_xyz=(False, False, False),
-        registration_overlap_zyx_um=(depth * overlap_z, None, width * overlap_x),
+        registration_overlap_zyx_um=tuple(
+            size * fraction
+            for size, fraction in zip(scene.roi_size_zyx_um, overlap, strict=True)
+        ),
         index_sizes=dict(zip("zyx", raw_shape, strict=True)),
         pixel_size_um=pitch,
         angle_deg=microscope["angle_deg"],

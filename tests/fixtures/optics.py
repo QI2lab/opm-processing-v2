@@ -44,7 +44,7 @@ def freeze_metadata(value):
 
 PARAMETERS = freeze_metadata(load_config())
 point_roi = pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+    "scene_roi", [("points", (0, 0, 0))], indirect=True, ids=["points"]
 )
 
 
@@ -171,10 +171,12 @@ def lab_scene_factory(simulation_parameters):
 @pytest.fixture(
     scope="package",
     params=[
-        pytest.param((name, (z, x)), id=f"{name}-z{z}-x{x}")
+        pytest.param((name, (z, y, x)), id=f"{name}-z{z}-y{y}-x{x}")
         for name in GEOMETRIES
-        for z, x in np.ndindex(
-            PARAMETERS["lab_scenes"]["roi_count_zx"] if name == "spheres" else (1, 1)
+        for z, y, x in np.ndindex(
+            PARAMETERS["lab_scenes"]["roi_count_zyx"]
+            if name == "spheres"
+            else (1, 1, 1)
         )
     ],
 )
@@ -228,7 +230,7 @@ def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters
         wavelength_nm=nm,
         profile=profile,
         scan_step_um=step,
-        roi_zx=scene_roi[1],
+        roi_zyx=scene_roi[1],
     )
 
 
@@ -241,7 +243,7 @@ def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
         optical_volume,
         camera_calibration,
         exposure_ms=exposure_ms,
-        roi_zx=scene_roi[1],
+        roi_zyx=scene_roi[1],
     )
 
 
@@ -307,14 +309,14 @@ def cartesian_projections(
                 wavelength_nm=wavelength_nm,
                 z_um=cartesian_z_um,
                 profile=profile,
-                roi_zx=roi,
+                roi_zyx=roi,
             )
         )
         rates = xp.stack([plane.photons_per_ms for plane in planes])
         summed = replace(planes[0], photons_per_ms=rates.sum(axis=0, dtype=xp.float64))
         return {
             ms: capture_scan(
-                (summed,), camera_calibration, exposure_ms=ms, roi_zx=roi, seed=1
+                (summed,), camera_calibration, exposure_ms=ms, roi_zyx=roi, seed=1
             )[0]
             for ms in PROJECTION_EXPOSURES_MS
         }
@@ -327,5 +329,5 @@ def cartesian_point_projections(cartesian_projections):
     """Keep the simulator's fixed 488 nm point reference across scan steps."""
     from opm_processing.simulation.backend import xp
 
-    images = cartesian_projections("points", "uniform", 488, (0, 0))
+    images = cartesian_projections("points", "uniform", 488, (0, 0, 0))
     return {ms: image.astype(xp.float64) for ms, image in images.items()}

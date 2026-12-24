@@ -14,7 +14,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize(
     "scene_roi",
-    [("points", (0, 0)), ("sphere", (0, 0))],
+    [("points", (0, 0, 0)), ("sphere", (0, 0, 0))],
     indirect=True,
     ids=["points", "sphere"],
 )

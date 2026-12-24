@@ -156,8 +156,12 @@ def simulation_writer(
     p = config["microscope"]
     # Stage XYZ corresponds to specimen (-Y, X, -Z).
     positions = [
-        (-start, float(scene.roi_x_um[x]), -float(scene.roi_z_um[z]))
-        for z, x in scene.positions
+        (
+            -float(scene.roi_y_um[y]) - start,
+            float(scene.roi_x_um[x]),
+            -float(scene.roi_z_um[z]),
+        )
+        for z, y, x in scene.positions
     ]
     events = camera_events(
         positions,
@@ -171,11 +175,16 @@ def simulation_writer(
     )
     acquisition = {"opm_mode": mode}
     if len(scene.positions) > 1:
-        depth, lateral = config["lab_scenes"]["overlap_zx"]
+        depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
         acquisition["Positions"] = {
             "z_axis_overlap": depth,
+            "scan_axis_overlap": scan,
             "tile_axis_overlap": lateral,
         }
+        if mode == "stage":
+            acquisition["Positions"]["scan_axis_overlap_um"] = (
+                scene.roi_size_zyx_um[1] * scan
+            )
     metadata = {"acq_config": acquisition, "target": scene.kind, "profile": profile}
     if mode == "projection":
         # The simulated sweep has a step, but the recorded image has no Z axis.

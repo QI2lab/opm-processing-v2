@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu]
 
 
 @pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0))], indirect=True, ids=["points"]
+    "scene_roi", [("points", (0, 0, 0))], indirect=True, ids=["points"]
 )
 @pytest.mark.parametrize(
     "optical_settings, scan_factor",

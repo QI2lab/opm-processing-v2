@@ -211,7 +211,7 @@ def point_photon_rates(
         )
         # Keep this emitter's mass separate even when two points share a voxel.
         density = point_sources((z, y, x), (center,))
-        lateral = illumination_profile(x, scene.roi_size_zx_um[1], profile, config)
+        lateral = illumination_profile(x, scene.roi_size_zyx_um[2], profile, config)
 
         # Include the full shifted response and interpolation to the adjacent zero cell.
         origin = CartesianZYX(z, 0.0, 0.0).to_oblique(theta)
@@ -241,16 +241,18 @@ def point_photon_rates(
 
 def _illuminated_roi(
     scene: LabScene,
-    roi_zx: tuple[int, int],
+    roi_zyx: tuple[int, int, int],
     psf_radius_zx_um: tuple[float, float],
     config: Mapping,
     profile: Profile,
 ) -> tuple[CartesianZYX, xp.ndarray]:
     """Apply lateral illumination to one Cartesian volume, including the PSF margins."""
     z, y, x = scene.axes_zyx_um
-    z = z - scene.roi_z_um[roi_zx[0]]
-    x = x - scene.roi_x_um[roi_zx[1]]
-    depth, width = scene.roi_size_zx_um
+    z_idx, y_idx, x_idx = roi_zyx
+    z = z - scene.roi_z_um[z_idx]
+    y = y - scene.roi_y_um[y_idx]
+    x = x - scene.roi_x_um[x_idx]
+    depth, _, width = scene.roi_size_zyx_um
     pitch = config["microscope"]["fine_spacing_um"]
     dz, dx = psf_radius_zx_um
     z_max = depth / 2 + dz + pitch
@@ -274,13 +276,14 @@ def _sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
 
 
 def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueSRX:
-    """Return the full scan, tilted row and X coordinates in micrometers."""
+    """Return one ROI's scan, tilted row and X coordinates in micrometers."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     row_um, x_um = _sensor_axes(config)
     psf_y = centered_axis(p["psf_half_extent_zyx_um"][1], pitch)
     half_scan = (
-        scene.axes_zyx_um[1][-1]
+        scene.axes_zyx_um.y[-1]
+        - scene.roi_y_um[-1]
         + psf_y[-1]
         + row_um[-1] * xp.cos(xp.deg2rad(p["angle_deg"]))
     )
@@ -295,7 +298,7 @@ def cartesian_scan(
     z_um: xp.ndarray,
     center_y_um: float = 0.0,
     profile: Profile = "uniform",
-    roi_zx: tuple[int, int] = (0, 0),
+    roi_zyx: tuple[int, int, int] = (0, 0, 0),
 ) -> Iterator[CartesianPlane]:
     """Move an XY light sheet and the detection focus along the selected ROI's Z axis.
 
@@ -308,7 +311,7 @@ def cartesian_scan(
     pitch = config["microscope"]["fine_spacing_um"]
     psf_axes, psf = detection_psf(config, wavelength_nm)
     radius = psf_axes.z[-1], psf_axes.x[-1]
-    axes, density = _illuminated_roi(scene, roi_zx, radius, config, profile)
+    axes, density = _illuminated_roi(scene, roi_zyx, radius, config, profile)
     region = ndimage.find_objects(density > 0, max_label=1)[0]
     z, y, x = (a[i] for a, i in zip(axes, region, strict=True))
     density = density[region]
@@ -380,7 +383,7 @@ def render_scan(
     wavelength_nm: int,
     profile: Profile,
     scan_step_um: float,
-    roi_zx: tuple[int, int] = (0, 0),
+    roi_zyx: tuple[int, int, int] = (0, 0, 0),
 ) -> tuple[OpticalPlane, ...]:
     """Render one ROI through O3 using the same wavelength for excitation and emission."""
     from opm_processing.simulation.fields import o3_scan
@@ -393,6 +396,6 @@ def render_scan(
             emission_nm=wavelength_nm,
             profile=profile,
             scan_step_um=scan_step_um,
-            roi_zx=roi_zx,
+            roi_zyx=roi_zyx,
         )
     )

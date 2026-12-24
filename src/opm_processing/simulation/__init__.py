@@ -133,18 +133,18 @@ def simulate_acquisitions(
         _validate_scan_step(mode, scan_step_um)
     camera = Camera.from_config(config)
 
-    def capture_roi(roi: tuple[int, int]) -> None:
+    def capture_roi(roi: tuple[int, int, int]) -> None:
         planes = render_scan(
             scene,
             config,
             wavelength_nm=wavelength_nm,
             profile=profile,
             scan_step_um=scan_step_um,
-            roi_zx=roi,
+            roi_zyx=roi,
         )
         for (project, exposure_ms), writers in streams.items():
             images = (sum_projection(planes, angle),) if project else planes
-            frames = capture_scan(images, camera, exposure_ms=exposure_ms, roi_zx=roi)
+            frames = capture_scan(images, camera, exposure_ms=exposure_ms, roi_zyx=roi)
             for frame in to_host(frames):
                 for write in writers:
                     write(frame)

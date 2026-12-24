@@ -105,13 +105,13 @@ def capture_scan(
     camera: Camera,
     *,
     exposure_ms: float,
-    roi_zx: tuple[int, int] = (0, 0),
+    roi_zyx: tuple[int, int, int] = (0, 0, 0),
     seed: int | None = None,
 ) -> xp.ndarray:
     """Digitize a complete scan with a reproducible noise stream per ROI."""
     if seed is None:
         seed = round(exposure_ms * 1000)
-    rng = xp.random.default_rng((seed, *roi_zx))
+    rng = xp.random.default_rng((seed, *roi_zyx))
     return xp.stack(
         [capture(plane, camera, exposure_ms=exposure_ms, rng=rng) for plane in planes]
     )

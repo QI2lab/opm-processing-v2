@@ -65,13 +65,13 @@ def test_meridian_sphere(lab_scene_factory, simulation_parameters):
 
 
 def test_spheres_cover_rois_and_overlaps(lab_scene_factory, simulation_parameters):
-    """Check physical spheres in all ROI interiors, shared strips and intersections."""
+    """Check the meridians in every interior, shared face, edge and corner."""
     scene = lab_scene_factory("spheres")
     p = simulation_parameters["microscope"]
     rows, columns = simulation_parameters["camera_shape_yx"]
     layout = simulation_parameters["lab_scenes"]
-    nz, nx = layout["roi_count_zx"]
-    overlap_z, overlap_x = layout["overlap_zx"]
+    nz, ny, nx = layout["roi_count_zyx"]
+    overlap_z, overlap_y, overlap_x = layout["overlap_zyx"]
     sphere = simulation_parameters["specimens"]["sphere"]["features"]
     outer = (sphere["diameter_um"] + sphere["tube_diameter_um"]) / 2
 
@@ -79,34 +79,44 @@ def test_spheres_cover_rois_and_overlaps(lab_scene_factory, simulation_parameter
     lens_ratio = p["o3_focal_length_mm"] / p["o3_tube_lens_mm"]
     index_ratio = p["o2_refractive_index"] / dict(p["psf_parameters"])["ni"]
     pitch = round(1000 * p["sensor_pixel_um"] * lens_ratio * index_ratio) / 1000
-    depth, width = scene.roi_size_zx_um
+    depth, height, width = scene.roi_size_zyx_um
     assert depth == pytest.approx(
         rows * pitch * float(xp.sin(xp.deg2rad(p["angle_deg"])))
     )
+    assert height == pytest.approx(rows * pitch)
     assert width == pytest.approx(columns * pitch)
-    assert (len(scene.roi_z_um), len(scene.roi_x_um)) == (nz, nx)
-    xp.testing.assert_allclose(xp.diff(scene.roi_x_um), width * (1 - overlap_x))
-    xp.testing.assert_allclose(xp.diff(scene.roi_z_um), depth * (1 - overlap_z))
+    z, y, x = scene.roi_z_um, scene.roi_y_um, scene.roi_x_um
+    assert (len(z), len(y), len(x)) == (nz, ny, nx)
+    xp.testing.assert_allclose(xp.diff(x), width * (1 - overlap_x))
+    xp.testing.assert_allclose(xp.diff(y), height * (1 - overlap_y))
+    xp.testing.assert_allclose(xp.diff(z), depth * (1 - overlap_z))
     centers = scene.centers_xyz_um
-    assert len(centers) == (2 * nz - 1) * (2 * nx - 1)
+    assert len(centers) == (2 * nz - 1) * (2 * ny - 1) * (2 * nx - 1)
+    assert len(xp.unique(centers[:, :2], axis=0)) == len(centers)
     i, j = xp.triu_indices(len(centers), k=1)
     assert xp.linalg.norm(centers[i] - centers[j], axis=1).min() > 2 * outer
-    for x, y, z in centers:
-        assert _density_at(scene, x + sphere["diameter_um"] / 2, y, z) == 1
+    radius = sphere["diameter_um"] / 2
+    for cx, cy, cz in centers:
+        assert _density_at(scene, cx + radius, cy, cz) == 1
+        assert _density_at(scene, cx - radius, cy, cz) == 1
 
     # Sorted ROI edges alternate between exclusive and shared regions.
-    z, x = scene.roi_z_um, scene.roi_x_um
     z_edges = xp.sort(xp.r_[z - depth / 2, z + depth / 2])
+    y_edges = xp.sort(xp.r_[y - height / 2, y + height / 2])
     x_edges = xp.sort(xp.r_[x - width / 2, x + width / 2])
-    counts, _, _ = xp.histogram2d(centers[:, 2], centers[:, 0], (z_edges, x_edges))
+    counts, _ = xp.histogramdd(centers, (x_edges, y_edges, z_edges))
     xp.testing.assert_array_equal(counts, 1)
 
+    # Each internal X boundary passes between opposite fluorescent meridians.
+    for edge in x_edges[1:-1]:
+        assert xp.any(abs(centers[:, 0] - edge) < radius)
+
     # An interior sphere must fit in full, including the tube radius.
-    for cz in z:
-        for cx in x:
-            fits_z = abs(centers[:, 2] - cz) + outer <= depth / 2
-            fits_x = abs(centers[:, 0] - cx) + outer <= width / 2
-            assert xp.any(fits_z & fits_x)
+    for z_idx, y_idx, x_idx in scene.positions:
+        fits_z = abs(centers[:, 2] - z[z_idx]) + outer <= depth / 2
+        fits_y = abs(centers[:, 1] - y[y_idx]) + outer <= height / 2
+        fits_x = abs(centers[:, 0] - x[x_idx]) + outer <= width / 2
+        assert xp.any(fits_z & fits_y & fits_x)
 
 
 def test_siemens_target_matches_matlab_angular_pattern(

@@ -187,7 +187,7 @@ def saved_acquisition(
         },
     }
     if sizes["p"] > 1:
-        depth, lateral = simulation_parameters["lab_scenes"]["overlap_zx"]
+        depth, _, lateral = simulation_parameters["lab_scenes"]["overlap_zyx"]
         config["Positions"] = {"z_axis_overlap": depth, "tile_axis_overlap": lateral}
     return save_acquisition(
         acquisition_path,
@@ -253,7 +253,7 @@ def test_acquisition_metadata(
     end = -2 * step if mode == "stage" else 0
     assert metadata.scan_end_positions_xyz == tuple((end, y, z) for y, z in positions)
     assert (metadata.z_axis_overlap, metadata.tile_axis_overlap) == (
-        simulation_parameters["lab_scenes"]["overlap_zx"]
+        simulation_parameters["lab_scenes"]["overlap_zyx"][::2]
         if sizes["p"] > 1
         else (None, None)
     )

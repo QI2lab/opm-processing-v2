@@ -27,14 +27,16 @@ class LabScene:
     density: xp.ndarray
     centers_xyz_um: xp.ndarray
     roi_z_um: xp.ndarray
+    roi_y_um: xp.ndarray
     roi_x_um: xp.ndarray
-    roi_size_zx_um: tuple[float, float]
+    roi_size_zyx_um: tuple[float, float, float]
     kind: Target
 
     @property
-    def positions(self) -> tuple[tuple[int, int], ...]:
-        """Return ROI indices in acquisition order, scanning X within each depth."""
-        return tuple(product(range(len(self.roi_z_um)), range(len(self.roi_x_um))))
+    def positions(self) -> tuple[tuple[int, int, int], ...]:
+        """Return ZYX indices in acquisition order, advancing X first."""
+        axes = self.roi_z_um, self.roi_y_um, self.roi_x_um
+        return tuple(product(*(range(len(axis)) for axis in axes)))
 
 
 def _point_layout(
@@ -56,20 +58,42 @@ def _point_layout(
 
 
 def _sphere_layout(
-    layout: Mapping, size_zx: tuple[float, float], diameter: float
-) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
-    """Place a sphere in each ROI, each shared strip and each four-way overlap."""
-    pitch = xp.asarray(size_zx) * (1 - xp.asarray(layout["overlap_zx"]))
-    # Even indices are ROI centers. Odd indices are overlap midpoints.
-    z, x = (
+    layout: Mapping, size_zyx: tuple[float, float, float], sphere: Mapping
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray, xp.ndarray]:
+    """Place one sphere per interior, shared face, edge and corner of the mosaic."""
+    size = xp.asarray(size_zyx)
+    overlap = size * xp.asarray(layout["overlap_zyx"])
+    # Even indices are ROI centers. Odd indices are shared regions.
+    z, y, x = (
         xp.arange(1 - n, n) * step / 2
-        for n, step in zip(layout["roi_count_zx"], pitch, strict=True)
+        for n, step in zip(layout["roi_count_zyx"], size - overlap, strict=True)
     )
-    xx, zz = xp.meshgrid(x, z)
-    # Offset depth-seam spheres laterally to clear both neighboring rows.
-    xx[1::2] += diameter
-    centers = xp.column_stack((xx.ravel(), xp.zeros(xx.size), zz.ravel()))
-    return z[::2], x[::2], centers
+    zz, yy, xx = xp.meshgrid(z, y, x, indexing="ij")
+    k, j, i = xp.indices(xx.shape)
+    radius = sphere["diameter_um"] / 2
+    outer = radius + sphere["tube_diameter_um"] / 2
+    rng = xp.random.default_rng(layout["sphere_seed"])
+
+    # Keep shared centers in the narrow Y and Z overlaps. Move interior
+    # centers outwards, leaving room for the complete meridian tubes.
+    for axis, index, length, shared in (
+        (zz, k, size[0], overlap[0]),
+        (yy, j, size[1], overlap[1]),
+    ):
+        u = rng.random(xx.shape)
+        axis += xp.where(
+            index % 2, (u - 0.5) * shared, xp.sign(axis) * u * (length / 2 - outer)
+        )
+
+    # The X overlap is wider than a sphere. Alternate which edge it crosses
+    # and stagger neighboring depth layers to keep the spheres separate.
+    side = xp.where((k + j + i // 2) % 2, -1, 1)
+    u = rng.random(xx.shape)
+    edge = overlap[2] / 2 - u * radius
+    interior = outer + u * (size[2] / 2 - overlap[2] - 3 * outer)
+    xx += side * xp.where(i % 2, edge, interior)
+    centers = xp.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
+    return z[::2], y[::2], x[::2], centers
 
 
 def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
@@ -85,7 +109,7 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     Returns
     -------
     LabScene
-        Unblurred density, emitter centers and the lateral and depth ROI layout.
+        Unblurred density, emitter centers and the Cartesian ROI layout.
     """
     p = config["microscope"]
     layout = config["lab_scenes"]
@@ -99,7 +123,8 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     height = rows * p["pixel_size_um"]
     depth = ObliqueSRX(0.0, height, 0.0).to_cartesian(theta).z
     width = columns * p["pixel_size_um"]
-    roi_z = roi_x = xp.array([0.0])
+    roi_size = (depth, height, width)
+    roi_z = roi_y = roi_x = xp.array([0.0])
     specimens = config["specimens"]
     specimen = specimens["sphere" if kind == "spheres" else kind]
     features = specimen["features"]
@@ -108,12 +133,10 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
         extent = (depth / 2, xp.abs(centers[:, 1]).max() + spacing, width / 2)
         features = dict(features, centers_xyz_um=centers)
     elif kind == "spheres":
-        roi_z, roi_x, centers = _sphere_layout(
-            layout, (depth, width), features["diameter_um"]
-        )
+        roi_z, roi_y, roi_x, centers = _sphere_layout(layout, roi_size, features)
         extent = (
             roi_z[-1] + depth / 2,
-            specimen["half_extent_zyx_um"][1],
+            roi_y[-1] + height / 2,
             roi_x[-1] + width / 2,
         )
         features = dict(features, centers_xyz_um=centers)
@@ -127,7 +150,7 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
         centers[:, 0] = positions
     elif kind in ("sphere", "siemens-star"):
         centers = xp.zeros((1, 3))
-    return LabScene(axes, density, centers, roi_z, roi_x, (depth, width), kind)
+    return LabScene(axes, density, centers, roi_z, roi_y, roi_x, roi_size, kind)
 
 
 def specimen_density(
