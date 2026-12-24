@@ -10,7 +10,7 @@ from opm_processing.simulation.backend import xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 Target = Literal["points", "sphere", "spheres", "siemens-star", "line-pairs"]
 
@@ -24,7 +24,7 @@ class LabScene:
     """
 
     axes_zyx_um: CartesianZYX
-    density: xp.ndarray
+    density: xp.ndarray | SphereGrid
     centers_xyz_um: xp.ndarray
     roi_z_um: xp.ndarray
     roi_y_um: xp.ndarray
@@ -37,6 +37,12 @@ class LabScene:
         """Return ZYX indices in acquisition order, advancing X first."""
         axes = self.roi_z_um, self.roi_y_um, self.roi_x_um
         return tuple(product(*(range(len(axis)) for axis in axes)))
+
+    def occupied_zy(self) -> xp.ndarray:
+        """Project the fluorescent support along X for planning the common scan."""
+        if isinstance(self.density, SphereGrid):
+            return self.density.occupied_zy()
+        return self.density.any(axis=2)
 
 
 def _point_layout(
@@ -158,7 +164,7 @@ def specimen_density(
     spacing: float,
     half_extent_zyx_um: Sequence[float],
     features: Mapping,
-) -> tuple[CartesianZYX, xp.ndarray, Mapping]:
+) -> tuple[CartesianZYX, xp.ndarray | SphereGrid, Mapping]:
     """Build the shared ZYX specimen and its landmarks before optical simulation."""
     axes = CartesianZYX(
         *(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
@@ -173,7 +179,7 @@ def specimen_density(
     elif kind == "siemens-star":
         density = siemens_star(axes, **features)
     elif kind == "spheres":
-        density = meridian_spheres(axes, **features)
+        density = SphereGrid(axes, **features)
     elif kind == "sphere":
         density = meridian_sphere(axes, **features)
     else:
@@ -304,6 +310,65 @@ def meridian_sphere(
     return fluorescent.astype(xp.float32)
 
 
+@dataclass(frozen=True)
+class SphereGrid:
+    """Rasterize a requested part of the same laboratory grid at every position."""
+
+    axes: CartesianZYX
+    centers_xyz_um: xp.ndarray
+    diameter_um: float
+    tube_diameter_um: float
+    meridians: int
+
+    def __post_init__(self) -> None:
+        """Check the global bounds before selecting partial spheres in an ROI."""
+        radius = (self.diameter_um + self.tube_diameter_um) / 2
+        for axis, centers in zip(self.axes, self.centers_xyz_um.T[::-1], strict=True):
+            if centers.min() - radius < axis[0] or centers.max() + radius > axis[-1]:
+                raise ValueError("Sphere extends beyond the laboratory grid")
+
+    def _spheres(
+        self, axes: CartesianZYX
+    ) -> Iterator[tuple[tuple[slice, ...], xp.ndarray]]:
+        """Intersect the meridian tubes with a Cartesian window, including partial spheres."""
+        radius = (self.diameter_um + self.tube_diameter_um) / 2
+        centers = self.centers_xyz_um[:, ::-1]
+        bounds = [
+            axis.searchsorted(c - radius)
+            for axis, c in zip(axes, centers.T, strict=True)
+        ]
+        ends = [
+            axis.searchsorted(c + radius, side="right")
+            for axis, c in zip(axes, centers.T, strict=True)
+        ]
+        starts, stops = xp.stack(bounds, axis=1), xp.stack(ends, axis=1)
+        for i in xp.flatnonzero((starts < stops).all(axis=1)).tolist():
+            region = tuple(map(slice, starts[i].tolist(), stops[i].tolist()))
+            local = [a[s] - c for a, s, c in zip(axes, region, centers[i], strict=True)]
+            yield (
+                region,
+                meridian_sphere(
+                    local, self.diameter_um, self.tube_diameter_um, self.meridians
+                ),
+            )
+
+    def __getitem__(self, region: tuple) -> xp.ndarray:
+        """Return the union of fluorescent tubes at the requested ZYX samples."""
+        selected = [a[s] for a, s in zip(self.axes, region, strict=True)]
+        axes = CartesianZYX(*(xp.atleast_1d(a) for a in selected))
+        density = xp.zeros(tuple(map(len, axes)), dtype=bool)
+        for block, sphere in self._spheres(axes):
+            xp.logical_or(density[block], sphere, out=density[block])
+        return density.reshape(tuple(a.size for a in selected if a.ndim))
+
+    def occupied_zy(self) -> xp.ndarray:
+        """Accumulate the exact scan footprint without allocating the mosaic."""
+        occupied = xp.zeros((len(self.axes.z), len(self.axes.y)), dtype=bool)
+        for (zs, ys, _), sphere in self._spheres(self.axes):
+            occupied[zs, ys] |= sphere.any(axis=2)
+        return occupied
+
+
 def meridian_spheres(
     axes_zyx: Sequence[xp.ndarray],
     centers_xyz_um: Sequence[Sequence[float]],
@@ -311,27 +376,15 @@ def meridian_spheres(
     tube_diameter_um: float,
     meridians: int,
 ) -> xp.ndarray:
-    """Place identical meridian spheres on one Cartesian grid in micrometers.
-
-    Only the local coordinates change for each sphere. The full mosaic stores
-    binary density, with zero outside the fluorescent tubes.
-    """
-    radius = (diameter_um + tube_diameter_um) / 2
-    density = xp.zeros(tuple(map(len, axes_zyx)), dtype=bool)
-    for center in centers_xyz_um:
-        region = []
-        local_axes = []
-        for axis, origin in zip(axes_zyx, center[::-1], strict=True):
-            if origin - radius < axis[0] or origin + radius > axis[-1]:
-                raise ValueError("Sphere extends beyond the laboratory grid")
-            start = xp.searchsorted(axis, origin - radius)
-            end = xp.searchsorted(axis, origin + radius, side="right")
-            region.append(slice(int(start), int(end)))
-            local_axes.append(axis[start:end] - origin)
-        sphere = meridian_sphere(local_axes, diameter_um, tube_diameter_um, meridians)
-        block = density[tuple(region)]
-        xp.logical_or(block, sphere, out=block)
-    return density
+    """Rasterize all spheres on an explicitly supplied Cartesian grid."""
+    grid = SphereGrid(
+        CartesianZYX(*axes_zyx),
+        xp.asarray(centers_xyz_um),
+        diameter_um,
+        tube_diameter_um,
+        meridians,
+    )
+    return grid[:, :, :]
 
 
 def deposit_point(

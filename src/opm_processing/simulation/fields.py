@@ -11,11 +11,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 from pyotf.otf import HanserPSF
 from pyotf.zernike import fringe2degrees, zernike
+from ryomen import Slicer
 
 from opm_processing.simulation.backend import (
     gpu,
     irfftn,
     ndimage,
+    next_fast_len,
     release_buffers,
     to_host,
     xp,
@@ -477,6 +479,31 @@ def o3_psf(
     return psf, focus.sum(dtype=xp.float64)
 
 
+def _detector_sections(
+    columns: xp.ndarray, width: int, halo: int, pitch: float
+) -> Iterator[tuple[slice, tuple[float, float]]]:
+    """Yield disjoint detector columns and their overlapping source limits in µm."""
+    # Extend the coordinate axis, never reflect the fluorescence at an edge.
+    padded_width = ((len(columns) + width - 1) // width) * width
+    extended = columns[0] + xp.arange(-halo, padded_width + halo) * pitch
+    for window, _, dest in Slicer(
+        extended, crop_size=(width + 2 * halo,), overlap=(halo,), pad=False
+    ):
+        target = slice(dest[-1].start - halo, dest[-1].stop - halo)
+        yield target, (window[0], window[-1])
+
+
+def _scan_windows(
+    y: xp.ndarray, scans: xp.ndarray, row_y: xp.ndarray, margin: float, widefield: bool
+) -> list[slice]:
+    """Select every source Y that can reach the tilted detector at each step."""
+    if widefield:
+        return [slice(None)] * len(scans)
+    starts = y.searchsorted(scans + row_y[0] - margin)
+    stops = y.searchsorted(scans + row_y[-1] + margin, side="right")
+    return list(map(slice, starts.tolist(), stops.tolist()))
+
+
 def o3_scan(
     scene: LabScene,
     config: Mapping,
@@ -511,31 +538,66 @@ def o3_scan(
     radius = p["opm_response_half_extent_um"]
     size = len(centered_axis(radius, pitch))
     psf, total = o3_psf(config, emission_nm, (size,) * 3, dm_zernike_um)
-    axes, density = _illuminated_roi(scene, roi_zyx, (radius, radius), config, profile)
     scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
 
-    # Linear convolution starts at the sum of the specimen and response origins.
-    shape = tuple(n + size - 1 for n in density.shape)
-    image_axes = CartesianZYX(
-        *(
-            axis[0] + (xp.arange(n) - size // 2) * pitch
-            for axis, n in zip(axes, shape, strict=True)
-        )
+    # Overlap-save retains only samples surrounded by the full response radius
+    # plus one Cartesian cell for interpolation onto the oblique detector.
+    halo = size // 2 + 1
+    width = (len(columns) + 3) // 4
+    if len(scene.axes_zyx_um.x) <= width:
+        width = len(columns)
+    row = ObliqueSRX(0.0, rows, 0.0).to_cartesian(theta)
+    nz = int(xp.ceil(scene.roi_size_zyx_um[0] / pitch)) + 1
+    ny = (
+        len(scene.axes_zyx_um.y)
+        if widefield
+        else int(xp.ceil(xp.ptp(row.y) / pitch)) + 1
+    )
+    # A compact specimen can use its entire linear convolution instead.
+    shape = tuple(
+        next_fast_len(min(len(axis) + size - 1, n + 2 * halo))
+        for axis, n in zip(scene.axes_zyx_um, (nz, ny, width), strict=True)
     )
     with _uncached_fft():
         otf = xp.fft.rfftn(psf, s=shape)
         del psf
 
-    illumination = _illumination(axes, config, excitation_nm, -scans, widefield)
-    for i, position in enumerate(scans):
-        if i == 0 or not widefield:
-            with _uncached_fft():
-                spectrum = xp.fft.rfftn(density * illumination[i, ..., None], s=shape)
-                spectrum *= otf
-                image = irfftn(spectrum, s=shape, overwrite_x=True)
-                del spectrum
-        plane = ObliqueSRX(position, rows[:, None], columns)
-        rates = _sample_cartesian(image, image_axes, plane.to_cartesian(theta), pitch)
-        if not widefield:
+    offsets = [(xp.arange(n) - size // 2) * pitch for n in shape]
+    rates = xp.zeros((len(scans), len(rows), len(columns)), dtype=xp.float32)
+    illumination = None
+    for target, limits in _detector_sections(columns, width, halo, pitch):
+        axes, density = _illuminated_roi(
+            scene, roi_zyx, (radius, radius), config, profile, x_limits_um=limits
+        )
+        if not density.size:
+            continue
+        if illumination is None:
+            illumination = _illumination(axes, config, excitation_nm, -scans, widefield)
+            windows = _scan_windows(axes.y, scans, row.y, halo * pitch, widefield)
+        for i, (position, ys) in enumerate(zip(scans, windows, strict=True)):
+            if ys.start == ys.stop and not widefield:
+                continue
+            if i == 0 or not widefield:
+                image_axes = CartesianZYX(
+                    axes.z[0] + offsets[0],
+                    axes.y[ys][0] + offsets[1],
+                    axes.x[0] + offsets[2],
+                )
+                with _uncached_fft():
+                    source = density[:, ys] * illumination[i, :, ys, None]
+                    spectrum = xp.fft.rfftn(source, s=shape)
+                    del source
+                    spectrum *= otf
+                    image = irfftn(spectrum, s=shape, overwrite_x=True)
+                    del spectrum
+            plane = ObliqueSRX(position, rows[:, None], columns[target])
+            rates[i, :, target] = _sample_cartesian(
+                image, image_axes, plane.to_cartesian(theta), pitch
+            )
+            if not widefield:
+                del image
+        del density
+        if widefield:
             del image
-        yield OpticalPlane(float(position), rows, columns, xp.maximum(rates, 0) * scale)
+    for position, rate in zip(scans, rates, strict=True):
+        yield OpticalPlane(float(position), rows, columns, xp.maximum(rate, 0) * scale)

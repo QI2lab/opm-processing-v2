@@ -4,11 +4,11 @@ from pyotf.backend import gpu, to_host, xp
 
 if gpu:
     from cupyx.scipy import ndimage, signal, sparse, special
-    from cupyx.scipy.fft import irfftn
+    from cupyx.scipy.fft import irfftn, next_fast_len
     from cupyx.scipy.interpolate import PPoly
 else:
     from scipy import ndimage, signal, sparse, special
-    from scipy.fft import irfftn
+    from scipy.fft import irfftn, next_fast_len
     from scipy.interpolate import PPoly
 
 ndtr = special.ndtr
@@ -19,6 +19,7 @@ __all__ = [
     "irfftn",
     "ndimage",
     "ndtr",
+    "next_fast_len",
     "release_buffers",
     "signal",
     "sparse",

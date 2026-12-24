@@ -244,6 +244,8 @@ def _illuminated_roi(
     psf_radius_zx_um: tuple[float, float],
     config: Mapping,
     profile: Profile,
+    *,
+    x_limits_um: tuple[float, float] | None = None,
 ) -> tuple[CartesianZYX, xp.ndarray]:
     """Apply lateral illumination to one Cartesian volume, including the PSF margins."""
     z, y, x = scene.axes_zyx_um
@@ -255,9 +257,12 @@ def _illuminated_roi(
     pitch = config["microscope"]["fine_spacing_um"]
     dz, dx = psf_radius_zx_um
     z_max = depth / 2 + dz + pitch
-    x_max = width / 2 + dx + pitch
+    if x_limits_um is None:
+        x_max = width / 2 + dx + pitch
+        x_limits_um = (-x_max, x_max)
     zs = slice(z.searchsorted(-z_max), z.searchsorted(z_max, side="right"))
-    xs = slice(x.searchsorted(-x_max), x.searchsorted(x_max, side="right"))
+    lo, hi = x_limits_um
+    xs = slice(x.searchsorted(lo), x.searchsorted(hi, side="right"))
     volume = scene.density[zs, :, xs]
     axes = CartesianZYX(z[zs], y, x[xs])
     return axes, volume * illumination_profile(axes.x, width, profile, config)
@@ -282,7 +287,7 @@ def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueS
 
     # X does not affect where the sheet crosses a voxel. Project each occupied
     # ZY location relative to every tile center whose Cartesian field contains it.
-    k, j = xp.nonzero(scene.density.any(axis=2))
+    k, j = xp.nonzero(scene.occupied_zy())
     z = scene.axes_zyx_um.z[k, None, None] - scene.roi_z_um[:, None]
     y = scene.axes_zyx_um.y[j, None, None] - scene.roi_y_um
     depth, height, _ = scene.roi_size_zyx_um
