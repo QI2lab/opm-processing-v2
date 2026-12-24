@@ -96,7 +96,6 @@ def simulate_acquisition(
     """
     from opm_processing.simulation.lab_scene import make_lab_scene
 
-    _validate_scan_step(mode, scan_step_um)
     if config is None:
         config = load_config()
     simulate_acquisitions(
@@ -126,12 +125,13 @@ def simulate_acquisitions(
     """
     from opm_processing.simulation.backend import to_host
     from opm_processing.simulation.camera import Camera, capture_scan
-    from opm_processing.simulation.optics import render_scan, sum_projection
+    from opm_processing.simulation.optics import render_scan, scan_axes, sum_projection
     from opm_processing.simulation.saving import simulation_writer
 
     for mode, _ in outputs:
         _validate_scan_step(mode, scan_step_um)
     camera = Camera.from_config(config)
+    grid = scan_axes(scene, config, scan_step_um)
 
     def capture_roi(roi: tuple[int, int, int]) -> None:
         planes = render_scan(
@@ -139,7 +139,7 @@ def simulate_acquisitions(
             config,
             wavelength_nm=wavelength_nm,
             profile=profile,
-            scan_step_um=scan_step_um,
+            grid=grid,
             roi_zyx=roi,
         )
         for (project, exposure_ms), writers in streams.items():
@@ -157,6 +157,8 @@ def simulate_acquisitions(
                 path,
                 scene,
                 config,
+                camera=camera,
+                scans=grid.s,
                 wavelength_nm=wavelength_nm,
                 profile=profile,
                 scan_step_um=scan_step_um,

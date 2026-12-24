@@ -385,10 +385,11 @@ def render_scan(
     *,
     wavelength_nm: int,
     profile: Profile,
-    scan_step_um: float,
+    scan_step_um: float | None = None,
+    grid: ObliqueSRX | None = None,
     roi_zyx: tuple[int, int, int] = (0, 0, 0),
 ) -> tuple[OpticalPlane, ...]:
-    """Render one ROI through O3 using the same wavelength for excitation and emission."""
+    """Render one ROI on the shared acquisition grid or at the supplied scan step."""
     from opm_processing.simulation.fields import o3_scan
 
     return tuple(
@@ -399,6 +400,7 @@ def render_scan(
             emission_nm=wavelength_nm,
             profile=profile,
             scan_step_um=scan_step_um,
+            grid=grid,
             roi_zyx=roi_zyx,
         )
     )

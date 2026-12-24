@@ -113,10 +113,17 @@ def save_simulation(
     mode: AcquisitionMode,
 ) -> Path:
     """Write a single-channel simulation in position and scan order to OME-Zarr."""
+    from opm_processing.simulation import _validate_scan_step
+    from opm_processing.simulation.camera import Camera
+    from opm_processing.simulation.optics import scan_axes
+
+    _validate_scan_step(mode, scan_step_um)
     with simulation_writer(
         path,
         scene,
         config,
+        camera=Camera.from_config(config),
+        scans=scan_axes(scene, config, scan_step_um).s if mode != "projection" else (),
         wavelength_nm=wavelength_nm,
         profile=profile,
         scan_step_um=scan_step_um,
@@ -133,22 +140,18 @@ def simulation_writer(
     scene: LabScene,
     config: Mapping,
     *,
+    camera: Camera,
+    scans: Sequence[float],
     wavelength_nm: int,
     profile: Profile,
     scan_step_um: float,
     exposure_ms: float,
     mode: AcquisitionMode,
 ) -> AbstractContextManager[Callable[[np.ndarray], None]]:
-    """Open a single-channel frame stream with its own opm-v2 event plan."""
-    from opm_processing.simulation import _validate_scan_step
-    from opm_processing.simulation.camera import Camera
-    from opm_processing.simulation.optics import scan_axes
-
-    _validate_scan_step(mode, scan_step_um)
+    """Plan opm-v2 events from the camera and scan grid used for rendering."""
     sizes = {"t": 1, "p": len(scene.positions)}
     start = 0.0
     if mode != "projection":
-        scans = scan_axes(scene, config, scan_step_um).s
         sizes["z"] = len(scans)
         if mode == "stage":
             start = float(scans[0])
@@ -167,7 +170,7 @@ def simulation_writer(
         positions,
         [wavelength_nm],
         [exposure_ms],
-        Camera.from_config(config),
+        camera,
         p,
         mode=mode,
         scan_step_um=scan_step_um,

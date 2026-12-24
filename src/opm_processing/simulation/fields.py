@@ -484,6 +484,7 @@ def o3_scan(
     excitation_nm: float,
     emission_nm: float,
     scan_step_um: float | None = None,
+    grid: ObliqueSRX | None = None,
     profile: Profile = "uniform",
     roi_zyx: tuple[int, int, int] = (0, 0, 0),
     widefield: bool = False,
@@ -495,12 +496,14 @@ def o3_scan(
     OTF acts once on the illuminated specimen. The sensor axes use the specimen
     pixel pitch calibrated from the relay and tube lens magnifications.
     Both modes use equal incident power. A scan moves the sample by minus the
-    scan coordinate. Omit the step for a single centered frame.
+    scan coordinate. Omit both grid and step for a single centered frame.
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
-    if scan_step_um is None:
+    if grid is not None:
+        scans, rows, columns = grid
+    elif scan_step_um is None:
         rows, columns = _sensor_axes(config)
         scans = xp.zeros(1)
     else:
@@ -531,8 +534,8 @@ def o3_scan(
                 spectrum *= otf
                 image = irfftn(spectrum, s=shape, overwrite_x=True)
                 del spectrum
-        grid = ObliqueSRX(position, rows[:, None], columns)
-        rates = _sample_cartesian(image, image_axes, grid.to_cartesian(theta), pitch)
+        plane = ObliqueSRX(position, rows[:, None], columns)
+        rates = _sample_cartesian(image, image_axes, plane.to_cartesian(theta), pitch)
         if not widefield:
             del image
         yield OpticalPlane(float(position), rows, columns, xp.maximum(rates, 0) * scale)
