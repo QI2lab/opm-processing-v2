@@ -35,12 +35,14 @@ to report, not permission to rewrite the algorithm.
   tests, diagnostics, and benchmarks. Before starting the workload, verify the
   active backend in the run environment. For the simulator, confirm that
   `opm_processing.simulation.backend.xp` is CuPy and CUDA is available.
-- If the GPU is unavailable, the backend selects CPU, or approval for a GPU
-  run is missing or denied, stop and tell the user what blocked the run.
+- If the GPU is unavailable or the backend selects CPU, stop and tell the
+  user what blocked the run.
   Never disable CUDA or switch to CPU to work around a block. Run GPU-capable
   work on CPU only for an explicitly requested CPU cross-check or a CPU CI job.
-- Keep GPU diagnostics small. Do not replay full production ROIs or run large
-  GPU workloads unless requested.
+- The user grants standing approval for GPU work needed to implement and
+  verify requested changes, including full-size simulations, tests, diagnostics
+  and benchmarks. Do not ask again based on workload size or memory use.
+  Keep checks focused. Replay production ROIs only when requested.
   Stop agent GPU work when the user needs the GPU for processing.
 - Every test must run the production code for the behavior under test. Limit
   new test code to setup and assertions. Do not reimplement processing in
