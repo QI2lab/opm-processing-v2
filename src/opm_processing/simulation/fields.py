@@ -414,9 +414,8 @@ def _row_frequency(model: HanserPSF, angle_deg: float) -> xp.ndarray:
     return model._k[:, None] * xp.cos(theta) + model._kz * xp.sin(theta)
 
 
-def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
-    """Apply O3's tilted coherent transfer to the complex O2 components."""
-    o2 = remote.o2
+def _o3_transfer(o2: HanserPSF, p: Mapping) -> xp.ndarray:
+    """Return O3's coherent transfer on the O2 pupil frequency grid."""
     with _uncached_fft():
         pupil = _o3_model(o2, p["o3_na"], o2.size).OTFa[0, 0]
     # Tangential frequencies are continuous across the tilted air/glass face.
@@ -430,7 +429,7 @@ def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
     theta = xp.deg2rad(p["angle_deg"])
     normal = o2._kz * xp.cos(theta) - o2._k[:, None] * xp.sin(theta)
     transfer *= normal > 0
-    remote.channels[...] *= transfer
+    return transfer
 
 
 def response_axis(p: Mapping) -> xp.ndarray:
@@ -473,9 +472,11 @@ def o3_psf(
         o1=o1,
         image_pitch_um=p["remote_magnification"] * p["fine_spacing_um"],
     )
-    _o3_channels(remote, p)
-    z_um = (xp.arange(size) - size // 2) * remote.o2.res
-    psf = cartesian_psf(remote.o2, remote.channels, z_um).astype(xp.float32)
+    o2 = remote.o2
+    o3_channels = remote.channels * _o3_transfer(o2, p)
+    del remote
+    z_um = (xp.arange(size) - size // 2) * o2.res
+    psf = cartesian_psf(o2, o3_channels, z_um).astype(xp.float32)
     focus = _o3_plane(psf, _o3_focal_grid(axis, p), p)
     return axis, psf, focus.sum(dtype=xp.float64)
 
