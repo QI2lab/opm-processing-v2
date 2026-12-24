@@ -71,11 +71,11 @@ def integrate_cells(rate: xp.ndarray, edges: xp.ndarray) -> xp.ndarray:
 
 @lru_cache(maxsize=2)
 def pixel_weights(length: int, size: int) -> sparse.csr_matrix:
-    """Integrate unit-rate fine cells over sensor pixels along one axis."""
+    """Return the overlap lengths of fine cells and sensor pixels along one axis."""
     pixels = xp.linspace(0, length, size + 1)
     # Each interval lies in exactly one fine cell and one sensor pixel.
     edges = xp.union1d(xp.arange(length + 1), pixels)
-    weights = integrate_cells(xp.ones(length), edges)
+    weights = xp.diff(edges)
     cells = edges[:-1].astype(xp.int32)
     starts = xp.searchsorted(edges, pixels)
     return sparse.csr_matrix((weights, cells, starts), shape=(size, length))
@@ -120,6 +120,18 @@ def _scan_rng(
     return xp.random.default_rng((seed, *roi_zyx))
 
 
+def _capture_frames(
+    planes: Iterable[SensorPlane],
+    camera: Camera,
+    streams: Mapping[float, xp.random.Generator],
+) -> Iterator[tuple[float, xp.ndarray]]:
+    """Bin each plane once, then expose it with each independent noise stream."""
+    for plane in planes:
+        rates = bin_sensor_pixels(plane.photons_per_ms, camera)
+        for ms, rng in streams.items():
+            yield ms, _expose(rates, camera, ms, rng)
+
+
 def capture_exposures(
     planes: Iterable[SensorPlane],
     camera: Camera,
@@ -127,12 +139,9 @@ def capture_exposures(
     *,
     roi_zyx: tuple[int, int, int],
 ) -> Iterator[tuple[float, xp.ndarray]]:
-    """Bin each plane once and yield a fresh camera frame per exposure."""
+    """Stream camera frames in plane order for each requested exposure."""
     streams = {ms: _scan_rng(ms, roi_zyx) for ms in exposures_ms}
-    for plane in planes:
-        rates = bin_sensor_pixels(plane.photons_per_ms, camera)
-        for ms, rng in streams.items():
-            yield ms, _expose(rates, camera, ms, rng)
+    yield from _capture_frames(planes, camera, streams)
 
 
 def capture_scan(
@@ -145,9 +154,8 @@ def capture_scan(
 ) -> xp.ndarray:
     """Digitize a complete scan with a reproducible noise stream per ROI."""
     rng = _scan_rng(exposure_ms, roi_zyx, seed)
-    return xp.stack(
-        [capture(plane, camera, exposure_ms=exposure_ms, rng=rng) for plane in planes]
-    )
+    frames = _capture_frames(planes, camera, {exposure_ms: rng})
+    return xp.stack([frame for _, frame in frames])
 
 
 def digitize(
