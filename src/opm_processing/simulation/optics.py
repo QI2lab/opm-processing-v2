@@ -51,11 +51,18 @@ def detection_psf(
     p = config["microscope"]
     axes, width = cartesian_psf_grid(p, emission_nm)
     o1 = fields._o1_objective(p, emission_nm, width)
-    channels = xp.fft.ifftshift(fields._focal_pupil(o1), axes=(-2, -1))
-    psf = fields.cartesian_psf(o1, channels, axes.z)
-    integral = psf[len(axes.z) // 2].sum() * p["fine_spacing_um"] ** 2
-    y0, x0 = (width // 2 - len(axis) // 2 for axis in (axes.y, axes.x))
-    crop = psf[:, y0 : y0 + len(axes.y), x0 : x0 + len(axes.x)]
+    nz, ny, nx = map(len, axes)
+    y0, x0 = width // 2 - ny // 2, width // 2 - nx // 2
+    crop = xp.empty((nz, ny, nx), dtype=xp.float64)
+    # Each Z plane is independent. pyOTF releases its six fields when zrange changes.
+    with fields._uncached_fft():
+        for i, z in enumerate(axes.z):
+            o1.zrange = z
+            plane = o1.PSFi[0]
+            if i == nz // 2:
+                integral = plane.sum() * p["fine_spacing_um"] ** 2
+            crop[i] = plane[y0 : y0 + ny, x0 : x0 + nx]
+        del o1, plane
     return axes, (crop / integral).astype(xp.float32)
 
 

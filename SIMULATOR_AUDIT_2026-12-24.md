@@ -6,19 +6,32 @@ packages. The initial review ran no simulations.
 
 ## Follow-up review · 2026-12-24
 
-Findings 1–3 are addressed. Findings 4–10 remain open.
+Findings 1–4 are addressed. Findings 5–10 remain open.
 
 | # | Change | Verification |
 |---|---|---|
 | 1 | The geometry test reads `pixel_size_um`. [`load_config()`](src/opm_processing/simulation/__init__.py) owns the relay magnification and rounding. | A source search found no second calculation in simulator tests or fixtures. The mosaic geometry test passed. |
 | 2 | For fresh acquisitions the [recording fixture](tests/simulator/test_integration.py) observes the real renderer's output. The reference runs `capture_scan()` independently of the writer's `capture_exposures()`. Projection runs `sum_projection()` independently on the same optical planes. | The five line-pair comparisons passed without setting up a second optical volume. All five passed again in a new process that read the stores and rendered a fresh reference. |
 | 3 | [`camera_events()`](src/opm_processing/simulation/saving.py) supplies the shared scene origin as `scan_reference_z_um = 0`. opm-v2 calculates laboratory Z. Its depth planner would also move stage X, so the writer keeps the supplied physical commands. | The [mosaic writer test](tests/simulator/test_saving.py) reopened three frames per position across 16 ROIs. All 48 physical XYZ commands and both laboratory depths (±6.682 µm) matched the scene. |
+| 4 | [`detection_psf()`](src/opm_processing/simulation/optics.py) uses pyOTF’s `HanserPSF.PSFi` one depth at a time. It retains the central crop and normalizes it using the full focal plane. | Both Cartesian point-image tests passed. The scan and point kernel share this function. Only the OPM relay and O1/O2 diagnostics still propagate individual complex pupils. |
 
-The GPU selection passed seven geometry and saving tests plus five integration
-tests each on fresh and reused stores. The line-pair cases used 488 nm, uniform
+For findings 1–3, seven geometry and saving tests passed on the GPU. Five
+integration tests passed on both fresh and reused stores. The line-pair cases used 488 nm, uniform
 illumination and 0.4 µm steps. Mirror and stage used 0.5 and 10 ms. Projection
 used 0.5 ms. The full optical mosaic and column-gain integrations were outside
 this focused run. Existing files on disk retain their original metadata.
+
+### 4. Cartesian detection
+
+At each wavelength, direct pyOTF matched the axes and all 232,897 returned
+float32 voxels from `6bbd2fe` exactly. This held for a single 97-plane call,
+16-plane groups and individual planes. Peak live CuPy allocations on the
+RTX 3090 were measured without a memory limit.
+
+| Wavelength | `6bbd2fe` | All 97 planes at once | 16 at a time, retaining full planes | One at a time, retaining only the crop |
+|---|---:|---:|---:|---:|
+| 488 nm | 1,698 MiB | 9,016 MiB | 1,756 MiB | 136 MiB |
+| 637 nm | 2,888 MiB | 15,341 MiB | 2,988 MiB | 230 MiB |
 
 ## Findings
 
