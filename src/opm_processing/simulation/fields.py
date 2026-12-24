@@ -444,27 +444,27 @@ def _o3_plane(volume: xp.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
     return sample_cartesian(volume, None, points, p["fine_spacing_um"])
 
 
-def _o3_focal_grid(shape: tuple[int, int, int], p: Mapping) -> ObliqueSRX:
+def _o3_focal_grid(axis: xp.ndarray, p: Mapping) -> ObliqueSRX:
     """Return the full tilted focal plane for normalizing the point response."""
-    nz, ny, nx = shape
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
-    half_row = min((nz // 2) / xp.sin(theta), (ny // 2) / xp.cos(theta))
+    half = len(axis) // 2
+    half_row = min(half / xp.sin(theta), half / xp.cos(theta))
     r = centered_axis(half_row * pitch, pitch)
-    x = (xp.arange(nx) - nx // 2) * pitch
-    return ObliqueSRX(0.0, r[:, None], x)
+    return ObliqueSRX(0.0, r[:, None], axis)
 
 
 def o3_psf(
     config: Mapping,
     emission_nm: float,
-    shape_1: tuple[int, int, int],
+    *,
     dm_zernike_um: xp.ndarray | None = None,
-) -> tuple[xp.ndarray, xp.ndarray]:
-    """Evaluate pyOTF's intensity response after O3 on a conjugate optical grid."""
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+    """Return the common specimen axis in µm, O3 intensity cube and focal sum."""
     p = config["microscope"]
-    nz, ny, nx = shape_1
-    o1 = _o1_objective(p, emission_nm, max(ny, nx))
+    axis = response_axis(p)
+    size = len(axis)
+    o1 = _o1_objective(p, emission_nm, size)
     remote = o2_pupil(
         config,
         emission_nm,
@@ -474,31 +474,16 @@ def o3_psf(
         image_pitch_um=p["remote_magnification"] * p["fine_spacing_um"],
     )
     _o3_channels(remote, p)
-    z_um = (xp.arange(nz) - nz // 2) * remote.o2.res
+    z_um = (xp.arange(size) - size // 2) * remote.o2.res
     psf = cartesian_psf(remote.o2, remote.channels, z_um).astype(xp.float32)
-    focus = _o3_plane(psf, _o3_focal_grid(psf.shape, p), p)
-    return psf, focus.sum(dtype=xp.float64)
+    focus = _o3_plane(psf, _o3_focal_grid(axis, p), p)
+    return axis, psf, focus.sum(dtype=xp.float64)
 
 
 def opm_photon_scale(config: Mapping, focal_sum: xp.ndarray) -> xp.ndarray:
     """Convert density to photons/ms using voxel volume and the full O3 focal sum."""
     pitch = config["microscope"]["fine_spacing_um"]
     return config["optics"]["source_rate_per_ms"] * pitch**3 / focal_sum
-
-
-def _o3_transfer(
-    config: Mapping,
-    emission_nm: float,
-    dm_zernike_um: xp.ndarray | None,
-    size: int,
-    shape: tuple[int, ...],
-) -> tuple[xp.ndarray, xp.ndarray]:
-    """Transform the O3 intensity response once on the padded convolution grid."""
-    psf, total = o3_psf(config, emission_nm, (size,) * 3, dm_zernike_um)
-    with _uncached_fft():
-        otf = xp.fft.rfftn(psf, s=shape)
-        del psf
-    return otf, opm_photon_scale(config, total)
 
 
 def _scan_layout(
@@ -625,11 +610,14 @@ def o3_scan(
     scans, rows, columns = grid
     detector = detector_coordinates(grid, p["angle_deg"])
     radius = p["opm_response_half_extent_um"]
-    size = len(response_axis(p))
-    shape, width, halo = _scan_layout(scene, detector, pitch, size, widefield)
-    otf, scale = _o3_transfer(config, emission_nm, dm_zernike_um, size, shape)
+    axis, psf, total = o3_psf(config, emission_nm, dm_zernike_um=dm_zernike_um)
+    shape, width, halo = _scan_layout(scene, detector, pitch, len(axis), widefield)
+    with _uncached_fft():
+        otf = xp.fft.rfftn(psf, s=shape)
+        del psf
+    scale = opm_photon_scale(config, total)
     # The first convolution sample is the sum of the source and PSF origins.
-    psf_origin = -(size // 2) * pitch
+    psf_origin = axis[0]
     # Independent planes let calibration release each float32 input as it goes.
     rates = deque(
         xp.zeros((len(rows), len(columns)), dtype=xp.float32) for _ in range(len(scans))

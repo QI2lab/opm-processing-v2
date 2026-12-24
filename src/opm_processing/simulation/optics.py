@@ -66,10 +66,9 @@ def detection_psf(
     return axes, (crop / integral).astype(xp.float32)
 
 
-def _response_axes(p: Mapping) -> ObliqueSRX:
+def _response_axes(p: Mapping, x: xp.ndarray) -> ObliqueSRX:
     """Project the calibrated Cartesian OPM response onto the scan and row axes."""
     pitch = p["fine_spacing_um"]
-    x = fields.response_axis(p)
     corner = CartesianZYX(x[0], x[-1], 0.0).to_oblique(xp.deg2rad(p["angle_deg"]))
     return ObliqueSRX(
         centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
@@ -114,12 +113,12 @@ def point_response(
     Projection shears and sums these illuminated planes before pixel integration.
     """
     p = config["microscope"]
-    s, _, x = _response_axes(p)
+    axis, psf, total = fields.o3_psf(config, emission_nm)
+    s = _response_axes(p, axis).s
     scans = centered_axis(s[-1], scan_step_um)
     rows, columns = point_sensor_axes(config, projection=projection)
     grid = ObliqueSRX(scans, rows, columns)
     detector = detector_coordinates(grid, p["angle_deg"])
-    psf, total = fields.o3_psf(config, emission_nm, (len(x),) * 3)
 
     def planes() -> Iterator[OpticalPlane]:
         """Sample the sheet-weighted response before camera integration."""
@@ -167,16 +166,16 @@ def point_photon_rates(
     profile: Profile,
     nm: float,
     *,
-    response: tuple[xp.ndarray, xp.ndarray],
+    response: tuple[xp.ndarray, xp.ndarray, xp.ndarray],
 ) -> Iterator[tuple[tuple[xp.ndarray, xp.ndarray, xp.ndarray], xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
     Sample the fixed O3 response relative to each of the emitter's
     Cartesian voxels, independently of the image convolution.
     """
-    psf, total = response
+    axis, psf, total = response
     p = config["microscope"]
-    hs, hr, hx = _response_axes(p)
+    hs, hr, hx = _response_axes(p, axis)
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
     scans, rows, columns = scan_axes(scene, config, scan_step_um)

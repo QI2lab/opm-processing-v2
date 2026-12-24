@@ -116,9 +116,9 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
 def point_psf(request, simulation_parameters):
     """Use the full oblique point support at both channel wavelengths."""
     p = simulation_parameters["microscope"]
-    grid = _response_axes(p)
-    volume, total = o3_psf(simulation_parameters, request.param, (len(grid.x),) * 3)
-    focus = _o3_focal_grid(volume.shape, p)
+    axis, volume, total = o3_psf(simulation_parameters, request.param)
+    grid = _response_axes(p, axis)
+    focus = _o3_focal_grid(axis, p)
     return grid, volume, total, _o3_plane(volume, focus, p) / total
 
 
@@ -144,8 +144,8 @@ def test_oblique_psf_is_centered(simulation_parameters, point_psf):
 def test_psf_normalization_independent_of_width(simulation_parameters, point_psf):
     """Cropping the O3 image at focus collects less light at the same peak."""
     p = simulation_parameters["microscope"]
-    _, volume, total, large = point_psf
-    focus = _o3_focal_grid(volume.shape, p)
+    grid, volume, total, large = point_psf
+    focus = _o3_focal_grid(grid.x, p)
     small = _o3_plane(volume, focus._replace(x=focus.x[1:-1]), p) / total
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
@@ -168,14 +168,14 @@ def _point_scan(scene, config, optical_settings):
     step, profile, nm = optical_settings
     response = None
 
-    def capture(parameters, emission_nm, shape_1, dm_zernike_um):
+    def capture(parameters, emission_nm, *, dm_zernike_um):
         nonlocal response
-        p = config["microscope"]
-        axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
-        assert shape_1 == (len(axis),) * 3
         assert emission_nm == nm
         assert dm_zernike_um is None
-        response = o3_psf(parameters, emission_nm, shape_1, dm_zernike_um)
+        response = o3_psf(parameters, emission_nm, dm_zernike_um=dm_zernike_um)
+        p = config["microscope"]
+        axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
+        assert response[1].shape == (len(axis),) * 3
         return response
 
     with pytest.MonkeyPatch.context() as patch:
@@ -191,7 +191,7 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     _, profile, nm = optical_settings
     config = simulation_parameters
     p = config["microscope"]
-    scan, (psf, total) = _point_scan(centered_point, config, optical_settings)
+    scan, (_, psf, total) = _point_scan(centered_point, config, optical_settings)
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
     assert focus.scan_um == 0

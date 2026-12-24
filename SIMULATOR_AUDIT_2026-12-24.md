@@ -6,7 +6,7 @@ packages. The initial review ran no simulations.
 
 ## Follow-up review · 2026-12-24
 
-Findings 1–4 are addressed. Findings 5–10 remain open.
+Findings 1–5 are addressed. Findings 6–10 remain open.
 
 | # | Change | Verification |
 |---|---|---|
@@ -14,6 +14,7 @@ Findings 1–4 are addressed. Findings 5–10 remain open.
 | 2 | For fresh acquisitions the [recording fixture](tests/simulator/test_integration.py) observes the real renderer's output. The reference runs `capture_scan()` independently of the writer's `capture_exposures()`. Projection runs `sum_projection()` independently on the same optical planes. | The five line-pair comparisons passed without setting up a second optical volume. All five passed again in a new process that read the stores and rendered a fresh reference. |
 | 3 | [`camera_events()`](src/opm_processing/simulation/saving.py) supplies the shared scene origin as `scan_reference_z_um = 0`. opm-v2 calculates laboratory Z. Its depth planner would also move stage X, so the writer keeps the supplied physical commands. | The [mosaic writer test](tests/simulator/test_saving.py) reopened three frames per position across 16 ROIs. All 48 physical XYZ commands and both laboratory depths (±6.682 µm) matched the scene. |
 | 4 | [`detection_psf()`](src/opm_processing/simulation/optics.py) uses pyOTF’s `HanserPSF.PSFi` one depth at a time. It retains the central crop and normalizes it using the full focal plane. | Both Cartesian point-image tests passed. The scan and point kernel share this function. Only the OPM relay and O1/O2 diagnostics still propagate individual complex pupils. |
+| 5 | [`o3_psf()`](src/opm_processing/simulation/fields.py) now returns the calibrated specimen axis, intensity cube and focal sum. The scan, point response and MTF measurement all use that axis. | No caller supplies a cube shape. Both wavelengths passed the centering and normalization tests. |
 
 For findings 1–3, seven geometry and saving tests passed on the GPU. Five
 integration tests passed on both fresh and reused stores. The line-pair cases used 488 nm, uniform
@@ -32,6 +33,13 @@ RTX 3090 were measured without a memory limit.
 |---|---:|---:|---:|---:|
 | 488 nm | 1,698 MiB | 9,016 MiB | 1,756 MiB | 136 MiB |
 | 637 nm | 2,888 MiB | 15,341 MiB | 2,988 MiB | 230 MiB |
+
+### 5. O3 grid
+
+At 488 and 637 nm, the full 315³ response, focal sum, oblique axes, 32 emitter
+positions and common MTF window extent matched `3d20de5` exactly on the GPU.
+The centered 488 nm line-pair frame also matched pixel for pixel. The scan
+still determines FFT padding separately from the calibrated optical grid.
 
 ## Findings
 

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from opm_processing.simulation.backend import ndimage, signal, special, xp
 from opm_processing.simulation.coordinates import CartesianZYX
-from opm_processing.simulation.fields import o3_psf, response_axis
+from opm_processing.simulation.fields import o3_psf
 from opm_processing.simulation.optics import illuminated_point
 
 if TYPE_CHECKING:
@@ -116,8 +116,7 @@ def point_response_geometry(
     p = config["microscope"]
     theta = xp.deg2rad(p["angle_deg"])
     pitch = p["fine_spacing_um"]
-    axis = response_axis(p)
-    psf, _ = o3_psf(config, wavelength_nm, (len(axis),) * 3)
+    axis, psf, _ = o3_psf(config, wavelength_nm)
     offsets = CartesianZYX(axis[:, None], axis, axis).to_oblique(theta)
     x, y, z = centers_xyz_um.T
     positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
