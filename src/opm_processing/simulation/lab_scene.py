@@ -33,7 +33,7 @@ class LabScene:
     roi_size_zyx_um: tuple[float, float, float]
     kind: Target
 
-    @property
+    @cached_property
     def positions(self) -> tuple[tuple[int, int, int], ...]:
         """Return ZYX indices in acquisition order, advancing X first."""
         axes = self.roi_z_um, self.roi_y_um, self.roi_x_um

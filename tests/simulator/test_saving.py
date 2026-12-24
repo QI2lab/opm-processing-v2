@@ -44,6 +44,7 @@ def test_save_simulation(
         to_host(frames),
         scene,
         simulation_parameters,
+        scans=scans,
         wavelength_nm=nm,
         profile=profile,
         scan_step_um=step,

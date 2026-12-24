@@ -19,8 +19,46 @@ if TYPE_CHECKING:
     from opm_processing.simulation.optics import Profile
 
 
+def _event_config(
+    wavelengths_nm: Sequence[int],
+    camera: Camera,
+    microscope: Mapping,
+    excess_frames: int,
+    camera_center_xy: tuple[int, int] | None,
+) -> dict:
+    """Build the opm-v2 settings shared by all timepoints and positions."""
+    from opm_v2.utils.laser_modes import INTERLEAVED
+
+    height, width = camera.shape_yx
+    cx, cy = camera_center_xy or (width // 2, height // 2)
+    names = [f"{nm}nm" for nm in wavelengths_nm]
+    daq = {
+        "channel_states": [True] * len(names),
+        "channel_powers": [microscope["laser_powers_percent"][name] for name in names],
+        "laser_mode": INTERLEAVED,
+        "laser_blanking": True,
+    }
+    return {
+        "OPM": {
+            "channel_ids": names,
+            "angle_deg": microscope["angle_deg"],
+            "camera_Zstage_orientation": "positive",
+            "camera_XYstage_orientation": "positive",
+            "camera_mirror_orientation": "positive",
+        },
+        "acq_config": {
+            "DAQ": daq,
+            "camera_roi": {"center_x": cx, "center_y": cy, "crop_x": width},
+            "stage_scan": {
+                "excess_start_frames": excess_frames,
+                "excess_end_frames": excess_frames,
+            },
+        },
+    }
+
+
 def camera_events(
-    positions_xyz_um: Sequence[tuple[float, float, float]],
+    positions_xyz_um: Iterable[tuple[float, float, float]],
     wavelengths_nm: Sequence[int],
     exposures_ms: Sequence[float],
     camera: Camera,
@@ -38,60 +76,38 @@ def camera_events(
         create_opm_image_events,
         get_channel_plan,
     )
-    from opm_v2.utils.laser_modes import INTERLEAVED
 
-    height, width = camera.shape_yx
-    cx, cy = camera_center_xy or (width // 2, height // 2)
-    names = [f"{nm}nm" for nm in wavelengths_nm]
-    daq = {
-        "channel_states": [True] * len(names),
-        "channel_powers": [microscope["laser_powers_percent"][name] for name in names],
-        "laser_mode": INTERLEAVED,
-        "laser_blanking": True,
-    }
-    config = {
-        "OPM": {
-            "channel_ids": names,
-            "angle_deg": microscope["angle_deg"],
-            "camera_Zstage_orientation": "positive",
-            "camera_XYstage_orientation": "positive",
-            "camera_mirror_orientation": "positive",
-        },
-        "acq_config": {
-            "DAQ": daq,
-            "camera_roi": {"center_x": cx, "center_y": cy, "crop_x": width},
-            "stage_scan": {
-                "excess_start_frames": excess_frames,
-                "excess_end_frames": excess_frames,
-            },
-        },
-    }
+    config = _event_config(
+        wavelengths_nm, camera, microscope, excess_frames, camera_center_xy
+    )
+    positions = [dict(zip("xyz", xyz, strict=True)) for xyz in positions_xyz_um]
+    conversion = (camera.offset_adu, camera.electrons_per_adu)
     events = []
     for t, ms in enumerate(exposures_ms):
-        daq["channel_exposures_ms"] = [ms] * len(names)
+        config["acq_config"]["DAQ"]["channel_exposures_ms"] = [ms] * len(wavelengths_nm)
         plan = get_channel_plan(config)
         event = _imaging_daq_event(
             mode,
             config,
             plan,
-            height,
+            camera.shape_yx[0],
             interleaved=plan["interleaved"],
             image_mirror_step_um=scan_step_um,
         )
         if mode == "stage":
             # Sample motion is opposite increasing image Y.
             event.action.data["DAQ"]["scan_axis_step_um"] = -scan_step_um
-        for p, z in product(range(len(positions_xyz_um)), range(planes)):
+        for (p, position), z in product(enumerate(positions), range(planes)):
             index = {"t": t, "p": p}
             if mode != "projection":
                 index["z"] = z
             for frame in create_opm_image_events(
                 index=index,
                 config=config,
-                stage_position=dict(zip("xyz", positions_xyz_um[p], strict=True)),
+                stage_position=position,
                 daq_event=event,
                 channel_plan=plan,
-                camera_conversion=(camera.offset_adu, camera.electrons_per_adu),
+                camera_conversion=conversion,
                 mirror_step=scan_step_um,
                 is_excess_image=z < excess_frames or z >= planes - excess_frames,
             ):
@@ -111,27 +127,29 @@ def save_simulation(
     scan_step_um: float,
     exposure_ms: float,
     mode: AcquisitionMode,
+    scans: Sequence[float] | None = None,
 ) -> Path:
-    """Write a single-channel simulation in position and scan order to OME-Zarr."""
+    """Save precomputed frames using the original scan positions in µm when supplied."""
     from opm_processing.simulation import _validate_scan_step
     from opm_processing.simulation.camera import Camera
-    from opm_processing.simulation.optics import scan_axes
+    from opm_processing.simulation.scan import scan_axes
 
     _validate_scan_step(mode, scan_step_um)
-    with simulation_writer(
+    if scans is None:
+        scans = () if mode == "projection" else scan_axes(scene, config, scan_step_um).s
+    writer = simulation_writer(
         path,
         scene,
         config,
         camera=Camera.from_config(config),
-        scans=scan_axes(scene, config, scan_step_um).s if mode != "projection" else (),
+        scans=scans,
         wavelength_nm=wavelength_nm,
         profile=profile,
         scan_step_um=scan_step_um,
         exposure_ms=exposure_ms,
         mode=mode,
-    ) as write:
-        for frame in frames:
-            write(frame)
+    )
+    _write_frames(writer, frames)
     return path
 
 
@@ -149,25 +167,24 @@ def simulation_writer(
     mode: AcquisitionMode,
 ) -> AbstractContextManager[Callable[[np.ndarray], None]]:
     """Plan opm-v2 events from the camera and scan grid used for rendering."""
-    sizes = {"t": 1, "p": len(scene.positions)}
-    start = 0.0
-    if mode != "projection":
-        sizes["z"] = len(scans)
-        if mode == "stage":
-            start = float(scans[0])
-    sizes["c"] = 1
-    p = config["microscope"]
+    rois = scene.positions
     # Stage XYZ corresponds to specimen (-Y, X, -Z).
-    positions = [
+    start = float(scans[0]) if mode == "stage" else 0.0
+    positions_xyz_um = (
         (
             -float(scene.roi_y_um[y]) - start,
             float(scene.roi_x_um[x]),
             -float(scene.roi_z_um[z]),
         )
-        for z, y, x in scene.positions
-    ]
+        for z, y, x in rois
+    )
+    sizes = {"t": 1, "p": len(rois)}
+    if mode != "projection":
+        sizes["z"] = len(scans)
+    sizes["c"] = 1
+    p = config["microscope"]
     events = camera_events(
-        positions,
+        positions_xyz_um,
         [wavelength_nm],
         [exposure_ms],
         camera,
@@ -177,7 +194,7 @@ def simulation_writer(
         planes=sizes.get("z", 1),
     )
     acquisition = {"opm_mode": mode}
-    if len(scene.positions) > 1:
+    if len(rois) > 1:
         depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
         acquisition["Positions"] = {
             "z_axis_overlap": depth,
@@ -217,7 +234,7 @@ def save_acquisition(
     The caller supplies the scan plan and an iterable of digitized YX frames.
     Each frame goes directly to opm-v2 before the next frame is requested.
     """
-    with _frame_writer(
+    writer = _frame_writer(
         path,
         events=events,
         index_sizes=index_sizes,
@@ -225,10 +242,19 @@ def save_acquisition(
         pixel_size_um=pixel_size_um,
         acquisition_metadata=acquisition_metadata,
         live_manifest=live_manifest,
-    ) as write:
+    )
+    _write_frames(writer, frames)
+    return path
+
+
+def _write_frames(
+    writer: AbstractContextManager[Callable[[np.ndarray], None]],
+    frames: Iterable[np.ndarray],
+) -> None:
+    """Send each frame to the open writer before requesting the next."""
+    with writer as write:
         for frame in frames:
             write(frame)
-    return path
 
 
 @contextmanager

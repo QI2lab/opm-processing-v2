@@ -124,17 +124,22 @@ matched exactly with and without column gain.
 Keep opm-v2 responsible for event creation, frame validation, storage and
 completion. Preserve the signed stage step and recorded XYZ trajectory.
 
-- [ ] [`camera_events()`](src/opm_processing/simulation/saving.py#L22)
-  combines acquisition configuration and event generation. Separate these
-  responsibilities and build the XYZ dictionary once per position.
-- [ ] [`simulation_writer()`](src/opm_processing/simulation/saving.py#L152)
-  materializes `scene.positions` three times. Reuse the position sequence.
-- [ ] [`save_simulation()`](src/opm_processing/simulation/saving.py#L103)
-  recalculates the scan grid for precomputed acquisitions. Reuse the original
-  scan coordinates when available.
-- [ ] Review the identical frame loops in `save_simulation()` and
-  [`save_acquisition()`](src/opm_processing/simulation/saving.py#L204).
-  Both already share `_frame_writer()`.
+- [x] [`_event_config()`](src/opm_processing/simulation/saving.py#L22) builds
+  the shared acquisition settings. [`camera_events()`](src/opm_processing/simulation/saving.py#L60)
+  creates one XYZ dictionary per position for all planes and timepoints.
+- [x] [`simulation_writer()`](src/opm_processing/simulation/saving.py#L156)
+  reuses the scene's [ROI indices](src/opm_processing/simulation/lab_scene.py#L36)
+  and passes stage coordinates directly to the event planner.
+- [x] [`save_simulation()`](src/opm_processing/simulation/saving.py#L119)
+  accepts the original scan coordinates. Only mirror and stage acquisitions
+  without supplied coordinates need a new grid.
+- [x] Both save functions use [`_write_frames()`](src/opm_processing/simulation/saving.py#L250)
+  to stream frames through the same opm-v2 handler.
+
+All 78 saving units and five 488 nm, 0.4 µm line-pair integrations passed.
+Across all three modes, saved calibration frames and metadata matched
+`ac65704` exactly for the 16-position layout and a two-channel, two-timepoint
+series. Supplied scan coordinates and projections required no grid calculation.
 
 ## 7. Scientific decision pending
 
