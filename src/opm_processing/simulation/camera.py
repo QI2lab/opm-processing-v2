@@ -48,18 +48,28 @@ class Camera:
             **config["microscope"]["camera"], shape_yx=tuple(config["camera_shape_yx"])
         )
 
+    @property
+    def max_code(self) -> int:
+        """Largest unsigned code recorded by the ADC."""
+        return 2**self.bit_depth - 1
 
-def _pixel_sums(rate: xp.ndarray, size: int) -> xp.ndarray:
-    """Integrate constant fine cells between successive camera pixel edges."""
-    length = rate.shape[0]
-    integral = PPoly(rate[None], xp.arange(length + 1)).antiderivative()
-    return xp.diff(integral(xp.linspace(0, length, size + 1)), axis=0)
+    def adc_codes(self, charge: xp.ndarray) -> xp.ndarray:
+        """Convert charge after readout to rounded, clipped detector codes."""
+        raw = xp.rint(self.offset_adu + charge / self.electrons_per_adu)
+        return xp.clip(raw, 0, self.max_code).astype(xp.uint16)
+
+
+def integrate_cells(rate: xp.ndarray, edges: xp.ndarray) -> xp.ndarray:
+    """Sum constant photon rates between fractional cell edges along axis zero."""
+    integral = PPoly(rate[None], xp.arange(rate.shape[0] + 1)).antiderivative()
+    return xp.diff(integral(edges), axis=0)
 
 
 @lru_cache(maxsize=2)
 def pixel_weights(length: int, size: int) -> sparse.csr_matrix:
     """Apply the same integral to unit cells once per sensor axis."""
-    return sparse.csr_matrix(_pixel_sums(xp.eye(length), size))
+    edges = xp.linspace(0, length, size + 1)
+    return sparse.csr_matrix(integrate_cells(xp.eye(length), edges))
 
 
 def bin_sensor_pixels(values: xp.ndarray, camera: Camera) -> xp.ndarray:
@@ -144,9 +154,4 @@ def digitize(
     if camera.detector_gain_x is not None:
         detected = detected * camera.detector_gain_x
     charge = detected + camera.read_noise_e * rng.standard_normal(detected.shape)
-    raw = xp.clip(
-        xp.rint(camera.offset_adu + charge / camera.electrons_per_adu),
-        0,
-        2**camera.bit_depth - 1,
-    ).astype(xp.uint16)
-    return raw
+    return camera.adc_codes(charge)

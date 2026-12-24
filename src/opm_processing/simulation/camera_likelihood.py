@@ -20,6 +20,15 @@ if TYPE_CHECKING:
     from opm_processing.simulation.camera import Camera
 
 
+def _adc_edges(
+    codes: xp.ndarray, centers_adu: xp.ndarray, maximum: int
+) -> tuple[xp.ndarray, xp.ndarray]:
+    """Return half-code edges about the supplied centers, including clipped tails."""
+    lower = xp.where(codes == 0, -xp.inf, centers_adu - 0.5)
+    upper = xp.where(codes == maximum, xp.inf, centers_adu + 0.5)
+    return lower, upper
+
+
 def read_noise_moments(
     codes: xp.ndarray, calibrated: xp.ndarray, signal_e: float, camera: Camera
 ) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray, xp.ndarray]:
@@ -36,9 +45,7 @@ def read_noise_moments(
         - camera.offset_adu
         - signal_e / camera.electrons_per_adu
     )
-    # The ADC clips both tails into the first and last codes.
-    lower = xp.where(codes == 0, -xp.inf, delta - 0.5)
-    upper = xp.where(codes == 2**camera.bit_depth - 1, xp.inf, delta + 0.5)
+    lower, upper = _adc_edges(codes, delta, camera.max_code)
     probability = ndtr(upper / sigma_adu) - ndtr(lower / sigma_adu)
     adc_variance = xp.sum(delta**2 * probability)
     values = calibrated.astype(xp.float64)
@@ -85,11 +92,10 @@ def camera_log_likelihood(
         xp.asarray(1.0) if camera.detector_gain_x is None else camera.detector_gain_x,
     )
     gain = gain.ravel()
-    maximum = 2**camera.bit_depth - 1
     if (
         xp.any(codes != xp.rint(codes))
         or xp.any(codes < 0)
-        or xp.any(codes > maximum)
+        or xp.any(codes > camera.max_code)
         or not xp.isfinite(rates).all()
         or xp.any(rates < 0)
         or camera.read_noise_e < 0
@@ -140,19 +146,13 @@ def camera_log_likelihood(
             adc = adc[:, None]
             rate = rates.ravel()[indices, None]
             if camera.read_noise_e == 0:
-                digitized = xp.clip(
-                    xp.rint(camera.offset_adu + charge / camera.electrons_per_adu),
-                    0,
-                    maximum,
-                )
+                digitized = camera.adc_codes(charge)
                 log_interval = xp.where(adc == digitized, 0, -xp.inf)
             else:
-                lower = (adc - 0.5 - camera.offset_adu) * camera.electrons_per_adu
-                upper = (adc + 0.5 - camera.offset_adu) * camera.electrons_per_adu
-                lower = xp.where(adc == 0, -xp.inf, lower)
-                upper = xp.where(adc == maximum, xp.inf, upper)
-                lo = (lower - charge) / camera.read_noise_e
-                hi = (upper - charge) / camera.read_noise_e
+                centers = adc.astype(xp.float64) - camera.offset_adu
+                lower, upper = _adc_edges(adc, centers, camera.max_code)
+                lo = (lower * camera.electrons_per_adu - charge) / camera.read_noise_e
+                hi = (upper * camera.electrons_per_adu - charge) / camera.read_noise_e
                 # Reflect positive intervals to avoid subtracting CDFs near one.
                 log_hi = special.log_ndtr(xp.where(lo > 0, -lo, hi))
                 log_lo = special.log_ndtr(xp.where(lo > 0, -hi, lo))

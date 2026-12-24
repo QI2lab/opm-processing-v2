@@ -20,6 +20,17 @@ def test_sensor_photon_sums(camera_calibration):
     xp.testing.assert_allclose(sensor.mean(), fine.sum() / sensor.size, rtol=0.02)
 
 
+def _assert_adu_moments(raw, camera, photons):
+    """Column gain scales photon noise. Read noise and ADC rounding follow it."""
+    gain = 1 if camera.detector_gain_x is None else camera.detector_gain_x
+    mean = camera.offset_adu + photons * gain / camera.electrons_per_adu
+    variance = (
+        photons * gain**2 + camera.read_noise_e**2
+    ) / camera.electrons_per_adu**2 + 1 / 12
+    xp.testing.assert_allclose(raw.mean(axis=0), mean, rtol=0.01)
+    xp.testing.assert_allclose(raw.var(axis=0), variance, rtol=0.05)
+
+
 @pytest.mark.parametrize("photons", [24, 240])
 def test_capture(camera_calibration, exposure_ms, photons):
     """Check the raw ADC mean and variance of a uniformly exposed 200×200 sensor."""
@@ -27,14 +38,9 @@ def test_capture(camera_calibration, exposure_ms, photons):
     rates = xp.full(camera.shape_yx, photons / exposure_ms)
     plane = SimpleNamespace(photons_per_ms=rates)
     raw = capture(plane, camera, exposure_ms=exposure_ms, rng=xp.random.default_rng(0))
-    mean_adu = camera.offset_adu + photons / camera.electrons_per_adu
-    # Shot and read noise in ADU², plus rounding to the nearest ADU.
-    variance = (photons + camera.read_noise_e**2) / camera.electrons_per_adu**2 + 1 / 12
-
     assert raw.shape == camera.shape_yx
     assert raw.dtype == xp.uint16
-    xp.testing.assert_allclose(raw.mean(), mean_adu, rtol=0.01)
-    xp.testing.assert_allclose(raw.var(), variance, rtol=0.05)
+    _assert_adu_moments(raw.ravel(), camera, photons)
 
 
 @pytest.mark.parametrize("photons", [24, 240])
@@ -46,10 +52,4 @@ def test_column_gain(camera_calibration, camera_gain_profile, photons):
     )
     raw = digitize(xp.full(camera.shape_yx, photons), camera)
 
-    # Only the photon variance scales with the square of the column gain.
-    mean = camera.offset_adu + photons * gain / camera.electrons_per_adu
-    variance = (
-        photons * gain**2 + camera.read_noise_e**2
-    ) / camera.electrons_per_adu**2 + 1 / 12
-    xp.testing.assert_allclose(raw.mean(axis=0), mean, rtol=0.01)
-    xp.testing.assert_allclose(raw.var(axis=0), variance, rtol=0.05)
+    _assert_adu_moments(raw, camera, photons)

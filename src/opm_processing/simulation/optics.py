@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
-from opm_processing.simulation.backend import PPoly, ndimage, signal, xp
+from opm_processing.simulation.backend import ndimage, signal, xp
+from opm_processing.simulation.camera import integrate_cells
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 
@@ -368,8 +369,7 @@ def sum_projection(planes: Sequence[OpticalPlane], angle_deg: float) -> Cartesia
 
     # Integrate between the XY row edges so compression preserves photon counts.
     edges = (xp.arange(height + 1) - height / 2) / cosine + rows / 2
-    integral = PPoly(summed[None], xp.arange(rows + 1)).antiderivative()
-    rates = xp.diff(integral(edges), axis=0)
+    rates = integrate_cells(summed, edges)
     return CartesianPlane(None, center.row_um, center.x_um, rates)
 
 
