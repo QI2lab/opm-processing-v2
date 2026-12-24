@@ -35,7 +35,7 @@ Keep the [opm-v2 coordinate transforms](src/opm_processing/simulation/coordinate
 For tilt θ, the scan and detector row coordinates are
 `s = y − z cot θ` and `r = z / sin θ`. X is unchanged.
 
-- [x] [`scan_axes()`](src/opm_processing/simulation/optics.py#L282) adds
+- [x] [`scan_axes()`](src/opm_processing/simulation/scan.py#L41) adds
   [`microscope.scan_margin_um`](src/opm_processing/simulation/simulation.json#L17)
   (1.2 µm per end) before rounding outward to whole scan steps. The Cartesian
   PSF extent and the 7.85 µm OPM response half-extent remain independent.
@@ -57,31 +57,32 @@ the full response overlap and the separate Cartesian reference and O1/O2 diagnos
 | Detector intensity response after O3 | $h = \sum_c \lvert E_{3,c}\rvert^2$, then $H = \mathcal{F}(h)$ on the padded grid |
 | Image formation | $G_s = \mathcal{F}^{-1}[\mathcal{F}(F_s) H]$, sampled at the detector coordinates |
 
-- [ ] **High** — [`o3_scan()`](src/opm_processing/simulation/fields.py#L535)
-  handles optical setup, FFT sizing, chunking, illumination, convolution,
-  sampling and calibration. Keep one scan driver. Give convolution and detector
-  sampling clear responsibilities, such as `convolve_fluorescence()` and
-  `sample_detector()`.
-- [ ] **High** — Remove the circular dependency between
-  [`fields.py`](src/opm_processing/simulation/fields.py#L28) and
-  [`optics.py`](src/opm_processing/simulation/optics.py#L398).
-  The point reference also [imports back into fields](src/opm_processing/simulation/optics.py#L195).
-- [ ] **Medium** — Move [`_row_frequency()` and `_glass_index()`](src/opm_processing/simulation/optics.py#L107)
-  next to their only consumers in the O3 implementation.
-- [ ] **Medium** — Distinguish the [lateral profile applied to the ROI](src/opm_processing/simulation/optics.py#L241)
-  from the [sheet or widefield irradiance](src/opm_processing/simulation/fields.py#L332)
-  in function names and docstrings.
-- [ ] **Medium** — Reuse the fixed detector row geometry across
-  [scan steps and sections](src/opm_processing/simulation/fields.py#L571).
-- [ ] **Medium** — Review the repeated photon calibration in the
-  [renderer](src/opm_processing/simulation/fields.py#L569) and
-  [point reference](src/opm_processing/simulation/optics.py#L204).
-  Preserve independent point sampling for the analytical comparison.
+- [x] [`o3_scan()`](src/opm_processing/simulation/fields.py#L591) builds one
+  transfer per scan and calls [`convolve_fluorescence()`](src/opm_processing/simulation/fields.py#L559)
+  and [`sample_detector()`](src/opm_processing/simulation/fields.py#L576).
+- [x] `optics.py` imports `fields.py` in one direction. Both use
+  [`scan.py`](src/opm_processing/simulation/scan.py) for sampling and illumination.
+- [x] [`_glass_index()`](src/opm_processing/simulation/fields.py#L381) and
+  [`_row_frequency()`](src/opm_processing/simulation/fields.py#L408) sit with O3.
+- [x] [`apply_lateral_profile()`](src/opm_processing/simulation/scan.py#L99)
+  applies L(x) to the ROI. [`excitation_zy()`](src/opm_processing/simulation/scan.py#L167)
+  supplies the sheet or widefield irradiance.
+- [x] The driver computes [detector rows](src/opm_processing/simulation/fields.py#L621)
+  once for all positions and sections. Interpolation uses the image origin and pitch.
+- [x] The renderer and [point reference](src/opm_processing/simulation/optics.py#L87)
+  share [`opm_photon_scale()`](src/opm_processing/simulation/fields.py#L478).
+  The reference still samples each emitter directly without a specimen FFT.
+
+All 13 selected GPU optics tests passed. Against `452d430`, the line-pair
+rates matched exactly at −2.8, 0 and +2.8 µm for all three sheet profiles
+and uniform widefield. Both modes also matched in a four-section Ryomen
+check on an 80 × 320 region of the fine grid. The direct O3 and Cartesian
+point references matched exactly at 488 and 637 nm.
 
 ## 4. GPU memory
 
-- [ ] [`o3_scan()`](src/opm_processing/simulation/fields.py#L584) retains the
-  original rates while [`render_scan()`](src/opm_processing/simulation/optics.py#L387)
+- [ ] [`o3_scan()`](src/opm_processing/simulation/fields.py#L629) retains the
+  original rates while [`render_scan()`](src/opm_processing/simulation/optics.py#L228)
   collects calibrated planes. Keep one calibrated volume and release completed
   intermediates promptly.
 

@@ -21,9 +21,7 @@ from opm_processing.simulation.fields import (
 )
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
-    _illuminated_roi,
     _response_axes,
-    _sample_cartesian,
     cartesian_scan,
     detection_psf,
     illumination_profile,
@@ -33,6 +31,7 @@ from opm_processing.simulation.optics import (
     sheet_geometry,
     sum_projection,
 )
+from opm_processing.simulation.scan import apply_lateral_profile, sample_cartesian
 
 pytestmark = pytest.mark.unit
 
@@ -76,7 +75,7 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     radius_zx = (p["opm_response_half_extent_um"],) * 2
     z, y, x = scene.axes_zyx_um
     illuminated = xp.zeros_like(scene.density)
-    (bz, by, bx), volume = _illuminated_roi(
+    (bz, by, bx), volume = apply_lateral_profile(
         scene, (0, 0, 0), radius_zx, simulation_parameters, profile
     )
     indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
@@ -234,13 +233,14 @@ def test_cartesian_point_image(
     optics = config["optics"]
     waist = (nm / 1000) / (xp.pi * optics["illumination_na"])
     axes, psf = detection_psf(config, nm)
+    origin = CartesianZYX(*(axis[0] for axis in axes))
     psf = psf.astype(xp.float64)
     scan = cartesian_scan(centered_point, config, wavelength_nm=nm, z_um=cartesian_z_um)
 
     peaks, errors = [], []
     for z, plane in zip(cartesian_z_um, scan, strict=True):
         points = CartesianZYX(z, plane.y_um[:, None], plane.x_um)
-        response = _sample_cartesian(psf, axes, points, pitch)
+        response = sample_cartesian(psf, origin, points, pitch)
         sheet = xp.exp(-2 * (z / waist) ** 2)
         expected = optics["source_rate_per_ms"] * pitch**2 * sheet * response
         peaks.append(expected.max())

@@ -25,24 +25,21 @@ from opm_processing.simulation.backend import (
 )
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis
-from opm_processing.simulation.optics import (
+from opm_processing.simulation.scan import (
     OpticalPlane,
-    _glass_index,
-    _illuminated_roi,
-    _psf_grid,
-    _row_frequency,
-    _sample_cartesian,
-    _sensor_axes,
-    light_sheet,
+    apply_lateral_profile,
+    cartesian_psf_grid,
+    excitation_zy,
+    sample_cartesian,
     scan_axes,
-    sheet_geometry,
+    sensor_axes,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from opm_processing.simulation.lab_scene import LabScene
-    from opm_processing.simulation.optics import Profile
+    from opm_processing.simulation.scan import Profile
 
 
 @contextmanager
@@ -78,7 +75,7 @@ def o1_model(
     """
     p = config["microscope"]
     if object_shape is None:
-        _, width = _psf_grid(p, emission_nm)
+        _, width = cartesian_psf_grid(p, emission_nm)
     else:
         width = 2 * max(object_shape) - 1
     return _o1_objective(p, emission_nm, _pupil_size(width, p))
@@ -329,26 +326,6 @@ def _image_from_spectrum(
     return image
 
 
-def _illumination(
-    axes: CartesianZYX,
-    config: Mapping,
-    excitation_nm: float,
-    positions: xp.ndarray,
-    widefield: bool,
-) -> xp.ndarray:
-    """Return the ZY excitation at each displacement, or one shared widefield value."""
-    if widefield:
-        # Integrate the Gaussian across its thickness. Both beams share X.
-        _, _, waist = sheet_geometry(0.0, 0.0, 0.0, excitation_nm, config)
-        height = config["camera_shape_yx"][0] * config["microscope"]["pixel_size_um"]
-        irradiance = waist * xp.sqrt(xp.pi / 2) / height
-        return irradiance.astype(xp.float32).reshape(1, 1, 1)
-    z, y, _ = axes
-    return light_sheet(
-        y + positions[:, None, None], z[:, None], 0.0, excitation_nm, config
-    )
-
-
 def relay_scan(
     scene: LabScene,
     config: Mapping,
@@ -386,10 +363,10 @@ def relay_scan(
     positions = xp.zeros(1)
     if not widefield and scan_step_um is not None:
         positions = scan_axes(scene, config, scan_step_um).s
-    illumination = _illumination(
+    irradiance = excitation_zy(
         scene.axes_zyx_um, config, excitation_nm, positions, widefield
     )
-    for sample_y, sheet in zip(positions, illumination, strict=True):
+    for sample_y, sheet in zip(positions, irradiance, strict=True):
         fluorescence = xp.asarray(scene.density) * sheet[..., None]
         spectrum = to_host(_object_spectrum(fluorescence, size))
         del fluorescence
@@ -399,6 +376,18 @@ def relay_scan(
         image_2 = _image_from_spectrum(xp.asarray(spectrum), otf_2, shape)
         del spectrum
         yield float(sample_y), image_1, image_2
+
+
+def _glass_index(wavelength_um: float) -> float:
+    """Evaluate OHARA's S-LAM2 Sellmeier dispersion at the emission wavelength."""
+    # https://oharacorp.com/wp-content/uploads/2025/04/eslam02.pdf
+    w2 = wavelength_um**2
+    return (
+        1
+        + 1.77130000 * w2 / (w2 - 0.00976652444)
+        + 0.195814230 * w2 / (w2 - 0.0412718628)
+        + 1.19487834 * w2 / (w2 - 110.458122)
+    ) ** 0.5
 
 
 def _o3_model(o2: HanserPSF, na: float, size: int) -> HanserPSF:
@@ -414,6 +403,12 @@ def _o3_model(o2: HanserPSF, na: float, size: int) -> HanserPSF:
         condition="sine",
         xp=xp,
     )
+
+
+def _row_frequency(model: HanserPSF, angle_deg: float) -> xp.ndarray:
+    """Project pyOTF's pupil frequencies onto a tilted row, in cycles/µm."""
+    theta = xp.deg2rad(angle_deg)
+    return model._k[:, None] * xp.cos(theta) + model._kz * xp.sin(theta)
 
 
 def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
@@ -438,9 +433,9 @@ def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
 def _o3_plane(volume: xp.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
     """Sample a point response in specimen coordinates on the tilted detector."""
     pitch = p["fine_spacing_um"]
-    axes = CartesianZYX(*((xp.arange(n) - n // 2) * pitch for n in volume.shape))
-    return _sample_cartesian(
-        volume, axes, grid.to_cartesian(xp.deg2rad(p["angle_deg"])), pitch
+    origin = CartesianZYX(*(-(n // 2) * pitch for n in volume.shape))
+    return sample_cartesian(
+        volume, origin, grid.to_cartesian(xp.deg2rad(p["angle_deg"])), pitch
     )
 
 
@@ -480,23 +475,52 @@ def o3_psf(
     return psf, focus.sum(dtype=xp.float64)
 
 
+def opm_photon_scale(config: Mapping, focal_sum: xp.ndarray) -> xp.ndarray:
+    """Convert density to photons/ms using voxel volume and the full O3 focal sum."""
+    pitch = config["microscope"]["fine_spacing_um"]
+    return config["optics"]["source_rate_per_ms"] * pitch**3 / focal_sum
+
+
+def _o3_transfer(
+    config: Mapping,
+    emission_nm: float,
+    dm_zernike_um: xp.ndarray | None,
+    size: int,
+    shape: tuple[int, ...],
+) -> tuple[xp.ndarray, xp.ndarray]:
+    """Transform the O3 intensity response once on the padded convolution grid."""
+    psf, total = o3_psf(config, emission_nm, (size,) * 3, dm_zernike_um)
+    with _uncached_fft():
+        otf = xp.fft.rfftn(psf, s=shape)
+        del psf
+    return otf, opm_photon_scale(config, total)
+
+
 def _scan_layout(
-    source_shape: tuple[int, int, int],
-    field_shape: tuple[int, int, int],
+    scene: LabScene,
+    row: CartesianZYX,
+    pitch: float,
     response_size: int,
+    widefield: bool,
 ) -> tuple[tuple[int, ...], int, int]:
     """Select FFT dimensions, retained X width and overlap from grid sizes.
 
     Use the whole field when its padded transform is no larger than one
     full-depth, quarter-width detector section. Otherwise split only X.
     """
+    nz = int(xp.ceil(scene.roi_size_zyx_um[0] / pitch)) + 1
+    ny = (
+        len(scene.axes_zyx_um.y)
+        if widefield
+        else int(xp.ceil(xp.ptp(row.y) / pitch)) + 1
+    )
+    nx = len(row.x)
     # Full response radius plus one cell for interpolation onto the detector.
     halo = response_size // 2 + 1
     full = tuple(
         next_fast_len(min(source + response_size - 1, field + 2 * halo))
-        for source, field in zip(source_shape, field_shape, strict=True)
+        for source, field in zip(scene.density.shape, (nz, ny, nx), strict=True)
     )
-    nz, ny, nx = field_shape
     width = (nx + 3) // 4
     section = tuple(next_fast_len(n + 2 * halo) for n in (nz, ny, width))
     if prod(full) <= prod(section):
@@ -522,14 +546,46 @@ def _detector_sections(
 
 
 def _scan_windows(
-    y: xp.ndarray, scans: xp.ndarray, row_y: xp.ndarray, margin: float, widefield: bool
+    y: xp.ndarray, detector_y: xp.ndarray, margin: float, widefield: bool
 ) -> list[slice]:
     """Select every source Y that can reach the tilted detector at each step."""
     if widefield:
-        return [slice(None)] * len(scans)
-    starts = y.searchsorted(scans + row_y[0] - margin)
-    stops = y.searchsorted(scans + row_y[-1] + margin, side="right")
+        return [slice(None)] * len(detector_y)
+    starts = y.searchsorted(detector_y[:, 0] - margin)
+    stops = y.searchsorted(detector_y[:, -1] + margin, side="right")
     return list(map(slice, starts.tolist(), stops.tolist()))
+
+
+def convolve_fluorescence(
+    density: xp.ndarray,
+    irradiance_zy: xp.ndarray,
+    otf: xp.ndarray,
+    shape: tuple[int, ...],
+) -> xp.ndarray:
+    """Convolve the X-weighted density times I(z, y) with the OPM intensity response."""
+    with _uncached_fft():
+        source = density * irradiance_zy[..., None]
+        spectrum = xp.fft.rfftn(source, s=shape)
+        del source
+        spectrum *= otf
+        image = irfftn(spectrum, s=shape, overwrite_x=True)
+        del spectrum
+    return image
+
+
+def sample_detector(
+    image: xp.ndarray,
+    origin: CartesianZYX,
+    detector: CartesianZYX,
+    step: int,
+    section: slice,
+    pitch: float,
+) -> xp.ndarray:
+    """Sample one RX section at the tilted rows for this scan position."""
+    points = CartesianZYX(
+        detector.z[:, None], detector.y[step, :, None], detector.x[section]
+    )
+    return sample_cartesian(image, origin, points, pitch)
 
 
 def o3_scan(
@@ -555,67 +611,47 @@ def o3_scan(
     """
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
-    theta = xp.deg2rad(p["angle_deg"])
-    if grid is not None:
-        scans, rows, columns = grid
-    elif scan_step_um is None:
-        rows, columns = _sensor_axes(config)
-        scans = xp.zeros(1)
-    else:
-        scans, rows, columns = scan_axes(scene, config, scan_step_um)
+    if grid is None:
+        grid = (
+            ObliqueSRX(xp.zeros(1), *sensor_axes(config))
+            if scan_step_um is None
+            else scan_axes(scene, config, scan_step_um)
+        )
+    scans, rows, columns = grid
+    row = ObliqueSRX(0.0, rows, columns).to_cartesian(xp.deg2rad(p["angle_deg"]))
+    detector = CartesianZYX(row.z, scans[:, None] + row.y, columns)
     radius = p["opm_response_half_extent_um"]
     size = len(centered_axis(radius, pitch))
-    psf, total = o3_psf(config, emission_nm, (size,) * 3, dm_zernike_um)
-    scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
-
-    row = ObliqueSRX(0.0, rows, 0.0).to_cartesian(theta)
-    nz = int(xp.ceil(scene.roi_size_zyx_um[0] / pitch)) + 1
-    ny = (
-        len(scene.axes_zyx_um.y)
-        if widefield
-        else int(xp.ceil(xp.ptp(row.y) / pitch)) + 1
-    )
-    shape, width, halo = _scan_layout(scene.density.shape, (nz, ny, len(columns)), size)
-    with _uncached_fft():
-        otf = xp.fft.rfftn(psf, s=shape)
-        del psf
-
-    offsets = [(xp.arange(n) - size // 2) * pitch for n in shape]
+    shape, width, halo = _scan_layout(scene, row, pitch, size, widefield)
+    otf, scale = _o3_transfer(config, emission_nm, dm_zernike_um, size, shape)
+    # The first convolution sample is the sum of the source and PSF origins.
+    psf_origin = -(size // 2) * pitch
     rates = xp.zeros((len(scans), len(rows), len(columns)), dtype=xp.float32)
-    illumination = None
+    irradiance = None
     for target, limits in _detector_sections(columns, width, halo, pitch):
-        axes, density = _illuminated_roi(
+        axes, density = apply_lateral_profile(
             scene, roi_zyx, (radius, radius), config, profile, x_limits_um=limits
         )
         if not density.size:
             continue
-        if illumination is None:
-            illumination = _illumination(axes, config, excitation_nm, -scans, widefield)
-            windows = _scan_windows(axes.y, scans, row.y, halo * pitch, widefield)
-        for i, (position, ys) in enumerate(zip(scans, windows, strict=True)):
-            if ys.start == ys.stop and not widefield:
+        if irradiance is None:
+            irradiance = excitation_zy(axes, config, excitation_nm, -scans, widefield)
+            windows = _scan_windows(axes.y, detector.y, halo * pitch, widefield)
+        z0, x0 = axes.z[0] + psf_origin, axes.x[0] + psf_origin
+        image = None
+        for i, ys in enumerate(windows):
+            if not widefield and ys.start == ys.stop:
                 continue
-            if i == 0 or not widefield:
-                image_axes = CartesianZYX(
-                    axes.z[0] + offsets[0],
-                    axes.y[ys][0] + offsets[1],
-                    axes.x[0] + offsets[2],
+            if image is None:
+                origin = CartesianZYX(z0, axes.y[ys][0] + psf_origin, x0)
+                image = convolve_fluorescence(
+                    density[:, ys], irradiance[i, :, ys], otf, shape
                 )
-                with _uncached_fft():
-                    source = density[:, ys] * illumination[i, :, ys, None]
-                    spectrum = xp.fft.rfftn(source, s=shape)
-                    del source
-                    spectrum *= otf
-                    image = irfftn(spectrum, s=shape, overwrite_x=True)
-                    del spectrum
-            plane = ObliqueSRX(position, rows[:, None], columns[target])
-            rates[i, :, target] = _sample_cartesian(
-                image, image_axes, plane.to_cartesian(theta), pitch
+            rates[i, :, target] = sample_detector(
+                image, origin, detector, i, target, pitch
             )
             if not widefield:
-                del image
-        del density
-        if widefield:
-            del image
+                image = None
+        del density, image
     for position, rate in zip(scans, rates, strict=True):
         yield OpticalPlane(float(position), rows, columns, xp.maximum(rate, 0) * scale)
