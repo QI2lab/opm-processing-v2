@@ -80,7 +80,12 @@ def camera_events(
     config = _event_config(
         wavelengths_nm, camera, microscope, excess_frames, camera_center_xy
     )
-    positions = [dict(zip("xyz", xyz, strict=True)) for xyz in positions_xyz_um]
+    # All simulated XYZ commands share the specimen origin. Without a reference
+    # opm-v2 treats each position's own Z as laboratory zero.
+    positions = [
+        {"x": x, "y": y, "z": z, "scan_reference_z_um": 0.0}
+        for x, y, z in positions_xyz_um
+    ]
     conversion = (camera.offset_adu, camera.electrons_per_adu)
     events = []
     for t, ms in enumerate(exposures_ms):

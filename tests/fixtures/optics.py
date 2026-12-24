@@ -70,10 +70,11 @@ def simulation_parameters():
     return PARAMETERS
 
 
-def _selected_outputs(items):
+@pytest.fixture(scope="session")
+def selected_outputs(request):
     """Group selected stores by optical setup and camera calibration."""
     requested = defaultdict(set)
-    for item in items:
+    for item in request.session.items:
         if "saved_acquisitions" not in item.fixturenames:
             continue
         params = item.callspec.params
@@ -108,12 +109,11 @@ def _selected_outputs(items):
 
 @pytest.fixture(scope="session")
 def saved_acquisitions(
-    request, tmp_path_factory, simulation_parameters, lab_scene_factory
+    selected_outputs, tmp_path_factory, simulation_parameters, lab_scene_factory
 ):
     """Share new OME-Zarr scans or reuse those in OPM_SIMULATION_DIR when set."""
     existing = os.environ.get("OPM_SIMULATION_DIR")
     directory = tmp_path_factory.mktemp("simulation")
-    requested = _selected_outputs(request.session.items)
     saved = {}
 
     def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
@@ -131,7 +131,7 @@ def saved_acquisitions(
             microscope = config["microscope"]
             camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
             config = dict(config, microscope=dict(microscope, camera=camera))
-        variants = requested.pop(key, set())
+        variants = selected_outputs[key]
         variants.add((mode, exposure_ms))
         paths = {
             (kind, ms): directory

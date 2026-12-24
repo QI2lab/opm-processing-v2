@@ -16,15 +16,15 @@ from tests.fixtures.optics import (
 )
 from yaozarrs import open_group
 
-from opm_processing.simulation import PROJECTION_STEP_UM
-from opm_processing.simulation.backend import signal, xp
+from opm_processing.simulation import PROJECTION_STEP_UM, optics
+from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     ScanMode,
     bin_sensor_pixels,
     capture,
     capture_scan,
 )
-from opm_processing.simulation.optics import sum_projection
+from opm_processing.simulation.optics import render_scan, sum_projection
 from opm_processing.simulation.saving import camera_events, save_acquisition
 
 pytestmark = pytest.mark.integration
@@ -78,6 +78,72 @@ def projection_frame(
     )[0]
 
 
+@pytest.fixture(scope="module")
+def camera_references(optical_settings):
+    """Share host-side camera frames across modes within one optical setting."""
+    return {}
+
+
+@pytest.fixture
+def recorded_scan(
+    request,
+    monkeypatch,
+    saved_acquisitions,
+    selected_outputs,
+    camera_references,
+    scene_roi,
+    optical_settings,
+    exposure_ms,
+    camera_calibration,
+    simulation_parameters,
+):
+    """Pair each store with a separate camera exposure of the same optical input."""
+    target, roi = scene_roi
+    angle = simulation_parameters["microscope"]["angle_deg"]
+
+    def acquire(mode, *, detector_gain_x=None):
+        gain = detector_gain_x is not None
+        calibration = replace(camera_calibration, detector_gain_x=detector_gain_x)
+        variants = selected_outputs[target, optical_settings, gain]
+
+        def capture_reference(planes, position):
+            """Share one direct exposure between mirror and stage recordings."""
+            scans = tuple(p.scan_um for p in planes)
+            for kind, ms in variants:
+                project = kind == "projection"
+                key = target, position, ms, project, gain
+                if key in camera_references:
+                    continue
+                images = (sum_projection(planes, angle),) if project else planes
+                frames = capture_scan(
+                    images, calibration, exposure_ms=ms, roi_zyx=position
+                )
+                camera_references[key] = scans, to_host(frames)
+
+        def render(*args, roi_zyx, **kwargs):
+            planes = render_scan(*args, roi_zyx=roi_zyx, **kwargs)
+            capture_reference(planes, roi_zyx)
+            return planes
+
+        with monkeypatch.context() as patch:
+            patch.setattr(optics, "render_scan", render)
+            path = saved_acquisitions(
+                target,
+                optical_settings,
+                exposure_ms,
+                mode,
+                detector_gain_x=detector_gain_x,
+            )
+        key = target, roi, exposure_ms, mode == "projection", gain
+        if key not in camera_references:
+            # Reused stores require a fresh optical reference for this ROI.
+            capture_reference(request.getfixturevalue("optical_volume"), roi)
+        scans, expected = camera_references[key]
+        return path, scans, xp.asarray(expected)
+
+    return acquire
+
+
 @point_roi
 @pytest.mark.parametrize(
     "optical_settings",
@@ -96,12 +162,10 @@ def test_projection_correlation(
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
 def test_saved_acquisition(
-    saved_acquisitions,
+    recorded_scan,
     lab_scene,
     scene_roi,
     optical_settings,
-    optical_volume,
-    camera_volume,
     simulation_parameters,
     exposure_ms,
     mode,
@@ -109,7 +173,7 @@ def test_saved_acquisition(
     """Reopen each ROI and match its recorded planes to the in-memory camera scan."""
     target, (z, y, x) = scene_roi
     step, profile, nm = optical_settings
-    path = saved_acquisitions(target, optical_settings, exposure_ms, mode)
+    path, scans, expected = recorded_scan(mode)
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     config = opm["configuration"]
@@ -137,7 +201,7 @@ def test_saved_acquisition(
     assert metadata.omero.channels[0].label == f"{nm}nm"
     assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
     records = image.attrs["ome_writers"]["frame_metadata"]
-    scans = xp.asarray([plane.scan_um for plane in optical_volume]).round(3).tolist()
+    scans = xp.asarray(scans).round(3).tolist()
     scan_center = float(lab_scene.roi_y_um[y])
     y_pos = float(lab_scene.roi_x_um[x].round(3))
     z_pos = -float(lab_scene.roi_z_um[z].round(3))
@@ -150,12 +214,13 @@ def test_saved_acquisition(
         )
         assert stage["y_pos"] == y_pos
         assert stage["z_pos"] == z_pos
+        assert stage["laboratory_scan_um"]["z"] == -z_pos
 
     stored = image["0"].to_tensorstore().read().result()
     sensor_shape = simulation_parameters["camera_shape_yx"]
-    assert stored.shape == (1, 1, len(optical_volume), *sensor_shape)
+    assert stored.shape == (1, 1, len(scans), *sensor_shape)
     assert stored.dtype == xp.uint16
-    xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), camera_volume)
+    xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), expected)
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
@@ -166,24 +231,12 @@ def test_saved_acquisition(
     indirect=True,
 )
 def test_saved_column_gain(
-    saved_acquisitions,
-    camera_calibration,
+    recorded_scan,
     camera_gain_profile,
-    optical_settings,
-    optical_volume,
-    exposure_ms,
     mode,
 ):
     """Preserve the detector response in every plane of a complete point scan."""
-    path = saved_acquisitions(
-        "points",
-        optical_settings,
-        exposure_ms,
-        mode,
-        detector_gain_x=camera_gain_profile,
-    )
-    camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
-    expected = capture_scan(optical_volume, camera, exposure_ms=exposure_ms)
+    path, _, expected = recorded_scan(mode, detector_gain_x=camera_gain_profile)
     stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
     xp.testing.assert_array_equal(xp.asarray(stored), expected)
 
@@ -251,16 +304,15 @@ def test_saved_channel_time_series(
 @projection_settings
 @pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
 def test_saved_projection(
-    saved_acquisitions,
+    recorded_scan,
     lab_scene,
     scene_roi,
     optical_settings,
-    projection_frame,
     exposure_ms,
 ):
     """Match every stored projection to one exposure of the full optical sum."""
     target, (z, y, x) = scene_roi
-    path = saved_acquisitions(target, optical_settings, exposure_ms, "projection")
+    path, _, expected = recorded_scan("projection")
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     assert opm["configuration"]["scan_step_um"] == PROJECTION_STEP_UM
@@ -275,10 +327,11 @@ def test_saved_projection(
     assert stage["x_pos"] == -float(lab_scene.roi_y_um[y].round(3))
     assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
     assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
+    assert stage["laboratory_scan_um"]["z"] == float(lab_scene.roi_z_um[z].round(3))
 
     stored = image["0"].to_tensorstore().read().result()
     assert stored.dtype == xp.uint16
-    xp.testing.assert_array_equal(xp.asarray(stored), projection_frame[None, None])
+    xp.testing.assert_array_equal(xp.asarray(stored), expected[None])
 
 
 @pytest.mark.parametrize("profile", PROFILES)

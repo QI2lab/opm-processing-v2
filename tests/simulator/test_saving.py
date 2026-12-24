@@ -1,9 +1,14 @@
 """Check opm-v2 serialization independently of optics and camera noise."""
 
+from itertools import repeat
 from typing import get_args
 
 import pytest
-from tests.fixtures.optics import PROJECTION_EXPOSURES_MS, projection_settings
+from tests.fixtures.optics import (
+    PROJECTION_EXPOSURES_MS,
+    position_image,
+    projection_settings,
+)
 from yaozarrs import open_group
 
 from opm_processing.simulation.backend import to_host, xp
@@ -19,6 +24,41 @@ def camera_ramp(camera_calibration):
     """Distinguish the recorded coordinates of every camera frame."""
     height, width = camera_calibration.shape_yx
     return xp.arange(height * width, dtype=xp.uint16).reshape(height, width)
+
+
+def test_mosaic_stage_coordinates(
+    tmp_path, lab_scene_factory, simulation_parameters, camera_ramp
+):
+    """Preserve physical XYZ and a common laboratory origin across all depths."""
+    scene = lab_scene_factory("spheres")
+    step = simulation_parameters["microscope"]["scan_step_um"]
+    scans = (-step, 0.0, step)
+    path = save_simulation(
+        tmp_path / "mosaic.ome.zarr",
+        repeat(to_host(camera_ramp), len(scene.positions) * len(scans)),
+        scene,
+        simulation_parameters,
+        wavelength_nm=488,
+        profile="uniform",
+        scan_step_um=step,
+        exposure_ms=10.0,
+        mode="stage",
+        scans=scans,
+    )
+    root = open_group(path)
+    for position, (z, y, x) in enumerate(scene.positions):
+        image = position_image(root, scene.kind, position)
+        records = image.attrs["ome_writers"]["frame_metadata"]
+        for scan, record in zip(scans, records, strict=True):
+            stage = record["event_metadata"]["Stage"]
+            assert stage["physical_stage_command_um"] == {
+                "x": round(-float(scene.roi_y_um[y]) - scan, 3),
+                "y": round(float(scene.roi_x_um[x]), 3),
+                "z": round(-float(scene.roi_z_um[z]), 3),
+            }
+            assert stage["laboratory_scan_um"]["z"] == round(
+                float(scene.roi_z_um[z]), 3
+            )
 
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
