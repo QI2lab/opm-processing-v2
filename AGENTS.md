@@ -73,3 +73,31 @@ to report, not permission to rewrite the algorithm.
 Simulation, camera correction, illumination correction, deconvolution, deskew,
 registration, and fusion are separate scopes. Authorization to modify one grants
 no implicit authorization to modify another.
+
+## OPM simulator optical model
+
+- Apply the excitation intensity to the 3D Cartesian specimen before detection.
+  Preserve all physically relevant contributions from the illuminated volume.
+- Use pyOTF's `OTFa` for coherent propagation. Preserve the complex electric
+  field of each point through O1 → DM → O2 → O3. The DM acts on phase, so
+  apply its aberrations only at the pupil conjugate to O1 and O2.
+- Preserve the complex response through remote refocusing and tilted O3
+  detection. Form the detector intensity response only after O3. Use its
+  intensity OTF and the convolution theorem to image incoherent fluorescence.
+- Keep specimen and remote Cartesian coordinates, oblique detector coordinates,
+  and their Fourier coordinates distinct. Make each transformation explicit.
+- Justify array dimensions mathematically. Separate physical field coverage
+  and optical sampling from numerical choices such as FFT padding. Never
+  change the physics to accommodate memory or runtime constraints.
+
+## Required review before changing simulator optics
+
+1. Read the optical model above and the current implementation. Repeat this
+   review when resuming after context compaction or in a new session.
+2. Identify the physical operation affected and where the complex field
+   becomes intensity.
+3. Present the governing equations and proposed pseudocode to the user.
+4. Identify the applicable upstream pyOTF functions and what they compute.
+5. Obtain explicit user approval before changing the mathematical model or
+   numerical approach, including for performance work.
+6. Stop immediately and report any conflict with these invariants.
