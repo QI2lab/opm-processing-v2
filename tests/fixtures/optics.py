@@ -155,11 +155,16 @@ def saved_acquisitions(
 
 @pytest.fixture(scope="session")
 def lab_scene_factory(simulation_parameters):
-    """Reuse the same Cartesian density across positions and optical settings."""
+    """Keep only the current specimen across positions and optical settings."""
     from opm_processing.simulation.lab_scene import make_lab_scene
 
-    @cache
+    scene = None
+
     def create(name):
+        nonlocal scene
+        if scene is not None and scene.kind == name:
+            return scene
+        scene = None  # Release the previous density before building the next one.
         scene = make_lab_scene(name, simulation_parameters)
         if isinstance(scene.density, np.ndarray):
             scene.density.setflags(write=False)

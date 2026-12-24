@@ -106,9 +106,15 @@ def o1_pupil(
     sampled at 1 / (size * fine_spacing_um). Use `xp.abs` for relative
     amplitude and `xp.angle` for phase in radians wherever the field is nonzero.
     """
-    # With only z=0, OTFa is the lateral Fourier transform of the focal field.
+    return _focal_pupil(o1_model(config, emission_nm, object_shape=object_shape))
+
+
+def _focal_pupil(o1: HanserPSF) -> xp.ndarray:
+    """Keep the O1 ray coordinates for the DM, releasing the cached focal field."""
     with _uncached_fft():
-        return o1_model(config, emission_nm, object_shape=object_shape).OTFa[:, 0]
+        pupil = o1.OTFa[:, 0]
+        del o1.PSFa, o1.OTFa
+        return pupil
 
 
 @dataclass(frozen=True)
@@ -116,7 +122,7 @@ class O2Pupil:
     """O2 objective and its six complex pupil components in pyOTF order."""
 
     o2: HanserPSF
-    channels: xp.ndarray
+    channels: np.ndarray | xp.ndarray
 
 
 def dm_coefficients(amplitudes_um: Mapping[str, float]) -> xp.ndarray:
@@ -133,24 +139,20 @@ def dm_coefficients(amplitudes_um: Mapping[str, float]) -> xp.ndarray:
     return coefficients
 
 
-def _apply_dm(
-    pupil: xp.ndarray, p: Mapping, emission_nm: float, coefficients: xp.ndarray | None
-) -> xp.ndarray:
-    """Apply WaveKit Zernike coefficients in µm RMS at the conjugate O1 pupil."""
-    if coefficients is None:
-        return pupil
+def _dm_phase(o1: HanserPSF, coefficients: xp.ndarray) -> xp.ndarray | None:
+    """Return the conjugate mirror's phase factor for WaveKit coefficients in µm RMS."""
     weights = xp.asarray(coefficients)
     (active,) = xp.nonzero(weights)
     if not active.size:
-        return pupil
+        return None
     # The pupil radius and ray coordinates scale together in the relay to the DM.
-    o1 = _o1_objective(p, emission_nm, pupil.shape[-1])
-    o1._gen_kr()
+    if not hasattr(o1, "_kr"):
+        o1._gen_kr()
     rho = o1._kr * o1.wl / o1.na
     # Array slot 0 is WaveKit mode 1, or Fringe mode 2 (piston omitted).
     modes = zernike(rho, o1._phi, *fringe2degrees(active + 2, xp=xp), norm=True, xp=xp)
     wavefront_um = (weights[active, None, None] * modes).sum(axis=0)
-    return pupil * xp.exp(2j * xp.pi * xp.fft.fftshift(wavefront_um) / o1.wl)
+    return xp.exp(2j * xp.pi * xp.fft.fftshift(wavefront_um) / o1.wl)
 
 
 def _center_pad(length: int, size: int) -> tuple[int, int]:
@@ -164,14 +166,22 @@ def o2_pupil(
     emission_nm: float,
     pupil_1: xp.ndarray,
     dm_zernike_um: xp.ndarray | None = None,
+    *,
+    o1: HanserPSF | None = None,
+    host: bool = False,
 ) -> O2Pupil:
     """Relay O1 through a conjugate phase mirror onto O2 at the O1 image pitch.
 
     Use `dm_coefficients` to supply named opm-v2 modes in µm RMS of wavefront.
-    A flat mirror leaves the pupil unchanged.
+    Supply the original O1 model to reuse its ray coordinates. For large O3
+    grids, stage the expanded components in host memory one at a time.
     """
     p = config["microscope"]
-    size = round(pupil_1.shape[-1] * p["remote_magnification"])
+    n = pupil_1.shape[-1]
+    size = round(n * p["remote_magnification"])
+    phase = None
+    if dm_zernike_um is not None:
+        phase = _dm_phase(o1 or _o1_objective(p, emission_nm, n), dm_zernike_um)
     o2 = HanserPSF(
         wl=emission_nm / 1000,
         na=p["o2_na"],
@@ -183,28 +193,38 @@ def o2_pupil(
         condition="none",
         xp=xp,
     )
-    field = _apply_dm(pupil_1, p, emission_nm, dm_zernike_um)
-    n = field.shape[-1]
-    if o2.size != n:
-        pad = _center_pad(n, o2.size)
-        field = xp.pad(field, ((0, 0), pad, pad))
     o2._gen_kr()
-    channels = xp.fft.ifftshift(field, axes=(-2, -1))
-    channels *= o2._gen_pupil()
+    aperture = o2._gen_pupil()
+    pad = _center_pad(n, size)
+    storage = np if host else xp
+    dtype = pupil_1.dtype if phase is None else xp.result_type(pupil_1, phase)
+    channels = storage.empty((len(pupil_1), size, size), dtype=dtype)
+    for i, field in enumerate(pupil_1):
+        if phase is not None:
+            field = field * phase
+        if size != n:
+            field = xp.pad(field, pad)
+        field = xp.fft.ifftshift(field)
+        field *= aperture
+        channels[i] = to_host(field) if host else field
+        del field
     return O2Pupil(o2, channels)
 
 
 def _propagate_channels(
-    objective: HanserPSF, channels: xp.ndarray, z_um: float | xp.ndarray
+    objective: HanserPSF, channels: np.ndarray | xp.ndarray, z_um: float | xp.ndarray
 ) -> Iterator[HanserPSF]:
-    """Propagate one complex pupil at a time with O1's corrections already applied."""
+    """Share pyOTF's defocus across the six already corrected field components."""
     model = copy(objective)
     model.zrange = z_um
-    model.vec_corr = model.condition = "none"
+    if not hasattr(model, "_kz"):
+        model._gen_kr()
+    defocus = model._calc_defocus()
     for channel in channels:
         with _uncached_fft():
-            model.apply_pupil(channel)
+            model.PSFa = model._pupil_to_psf((xp.asarray(channel) * defocus)[None])
             yield model
+            model._attribute_changed()
 
 
 def cartesian_field(remote: O2Pupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
@@ -217,7 +237,7 @@ def cartesian_field(remote: O2Pupil, z_2_um: float | xp.ndarray) -> xp.ndarray:
 
 
 def cartesian_psf(
-    objective: HanserPSF, channels: xp.ndarray, z_um: xp.ndarray
+    objective: HanserPSF, channels: np.ndarray | xp.ndarray, z_um: xp.ndarray
 ) -> xp.ndarray:
     """Reconstruct the ZYX intensity PSF from complex pupils in pyOTF order.
 
@@ -234,7 +254,7 @@ def cartesian_psf(
 
 def _psf_volume(
     objective: HanserPSF,
-    channels: xp.ndarray,
+    channels: np.ndarray | xp.ndarray,
     shape: tuple[int, int, int] | None = None,
     *,
     batch: int = 50,
@@ -384,14 +404,14 @@ def relay_scan(
     """
     shape = scene.density.shape
     # The optical transfer stays fixed as the sample moves.
-    pupil = o1_pupil(config, emission_nm, object_shape=shape)
-    size = pupil.shape[-1]
+    o1 = o1_model(config, emission_nm, object_shape=shape)
+    pupil = _focal_pupil(o1)
+    size = o1.size
     if include_o1:
-        o1 = o1_model(config, emission_nm, object_shape=shape)
         otf_1 = cartesian_otf(o1, xp.fft.ifftshift(pupil, axes=(-2, -1)))
         focal_shape = (1, *shape[1:])
-    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
-    del pupil
+    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um, o1=o1)
+    del pupil, o1
     otf_2 = cartesian_otf(remote.o2, remote.channels)
     del remote
 
@@ -428,20 +448,24 @@ def _o3_model(o2: HanserPSF, na: float, size: int) -> HanserPSF:
     )
 
 
-def _o3_channels(remote: O2Pupil, p: Mapping) -> xp.ndarray:
-    """Apply O3's coherent transfer to the complex O2 point response."""
+def _o3_channels(remote: O2Pupil, p: Mapping) -> None:
+    """Apply O3's coherent transfer in place to the staged O2 components."""
     o2 = remote.o2
-    o3 = _o3_model(o2, p["o3_na"], o2.size)
+    with _uncached_fft():
+        pupil = _o3_model(o2, p["o3_na"], o2.size).OTFa[0, 0]
     # Tangential frequencies are continuous across the tilted air/glass face.
     row = _row_frequency(o2, p["angle_deg"])
-    frequencies = xp.stack(xp.broadcast_arrays(row, o2._k[None, :]))
-    indices = o3.size // 2 + frequencies * (o3.size * o3.res)
-    with _uncached_fft():
-        transfer = ndimage.map_coordinates(o3.OTFa[0, 0], indices, order=1)
+    indices = xp.stack(xp.broadcast_arrays(row, o2._k[None, :]))
+    indices *= o2.size * o2.res
+    indices += o2.size // 2
+    transfer = ndimage.map_coordinates(pupil, indices, order=1)
+    del pupil, indices, row
     # Only rays travelling into the glass reach O3 (Sapoznik et al., Appendix 2).
     theta = xp.deg2rad(p["angle_deg"])
     normal = o2._kz * xp.cos(theta) - o2._k[:, None] * xp.sin(theta)
-    return remote.channels * (transfer * (normal > 0))
+    transfer *= normal > 0
+    for channel in remote.channels:
+        channel[:] = to_host(xp.asarray(channel) * transfer)
 
 
 def _o3_plane(volume: np.ndarray, grid: ObliqueSRX, p: Mapping) -> xp.ndarray:
@@ -524,15 +548,16 @@ def o3_psf(
     """
     p = config["microscope"]
     shape_2 = tuple(round(n * p["remote_magnification"]) for n in shape_1)
-    with _uncached_fft():
-        pupil = _o1_objective(p, emission_nm, max(shape_1[1:])).OTFa[:, 0]
-    remote = o2_pupil(config, emission_nm, pupil, dm_zernike_um)
-    del pupil
-    channels = _o3_channels(remote, p)
-    objective = remote.o2
+    o1 = _o1_objective(p, emission_nm, max(shape_1[1:]))
+    remote = o2_pupil(
+        config, emission_nm, _focal_pupil(o1), dm_zernike_um, o1=o1, host=True
+    )
+    del o1
+    _o3_channels(remote, p)
+    # Keep the work per batch within the measured three 7000 × 7000 planes.
+    batch = min(3, max(1, 3 * 7000**2 // remote.o2.size**2))
+    psf = _psf_volume(remote.o2, remote.channels, shape_2, batch=batch)
     del remote
-    psf = _psf_volume(objective, channels, shape_2, batch=3)
-    del channels, objective
     release_buffers()
 
     focus = _o3_plane(psf, _o3_focal_grid(shape_2, p), p)

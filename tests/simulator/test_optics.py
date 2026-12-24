@@ -11,6 +11,7 @@ from tests.fixtures.optics import (
     projection_settings,
 )
 
+from opm_processing.simulation import fields
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.fields import (
@@ -171,30 +172,34 @@ def centered_point(lab_scene_factory):
     )
 
 
-@pytest.fixture(scope="package")
-def point_scan_psf(lab_scene_factory, simulation_parameters, optical_settings):
-    """Use the same pupil sampling as the scan for the direct emitter reference."""
-    scene = lab_scene_factory("points")
-    step, _, nm = optical_settings
-    grid = scan_axes(scene, simulation_parameters, step)
-    shape = _o3_shape(scene.axes_zyx_um, grid, simulation_parameters["microscope"])
-    return o3_psf(simulation_parameters, nm, shape)
-
-
-def test_centered_point_image(
-    centered_point, simulation_parameters, optical_settings, point_scan_psf
-):
-    """Check oblique point placement, symmetry and the full 3D photon response."""
+def _point_scan(scene, config, optical_settings):
+    """Keep the real scan PSF for direct sampling without a second propagation."""
     step, profile, nm = optical_settings
+    response = None
+
+    def capture(parameters, emission_nm, shape_1, dm_zernike_um):
+        nonlocal response
+        grid = scan_axes(scene, config, step)
+        assert shape_1 == _o3_shape(scene.axes_zyx_um, grid, config["microscope"])
+        assert emission_nm == nm
+        assert dm_zernike_um is None
+        response = o3_psf(parameters, emission_nm, shape_1, dm_zernike_um)
+        return response
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fields, "o3_psf", capture)
+        scan = render_scan(
+            scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step
+        )
+    return scan, response
+
+
+def test_centered_point_image(centered_point, simulation_parameters, optical_settings):
+    """Check oblique point placement, symmetry and the full 3D photon response."""
+    _, profile, nm = optical_settings
     config = simulation_parameters
     p = config["microscope"]
-    scan = render_scan(
-        centered_point,
-        config,
-        wavelength_nm=nm,
-        profile=profile,
-        scan_step_um=step,
-    )
+    scan, (psf, total) = _point_scan(centered_point, config, optical_settings)
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
     assert focus.scan_um == 0
@@ -207,7 +212,6 @@ def test_centered_point_image(
     xp.testing.assert_allclose(lines, lines[:, ::-1], atol=1e-5 * float(peaks.max()))
 
     # Sample the point response directly, independently of the specimen FFT.
-    psf, total = point_scan_psf
     grid = ObliqueSRX(0.0, focus.row_um[rows, None], focus.x_um[cols])
     peak = _o3_plane(psf, grid, p) / total
     optics = config["optics"]
@@ -252,23 +256,28 @@ def test_cartesian_point_image(
     assert xp.stack(errors).max() < 1e-3 * xp.stack(peaks).max()
 
 
-@pytest.fixture(scope="package")
-def emitter_reference(
-    lab_scene_factory, simulation_parameters, optical_settings, point_scan_psf
-):
-    """Store the oblique projections and each isolated PSF peak before rendering."""
-    scene = lab_scene_factory("points")
-    x, y, z = scene.centers_xyz_um.T
+@pytest.fixture(scope="module")
+def emitter_positions(lab_scene, simulation_parameters):
+    """Project the known emitter coordinates independently of the rendered image."""
+    x, y, z = lab_scene.centers_xyz_um.T
     theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
-    positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
-    step, profile, nm = optical_settings
-    peaks = [
-        (indices, rate.argmax())
-        for indices, rate in point_photon_rates(
-            scene, simulation_parameters, step, profile, nm, response=point_scan_psf
-        )
-    ]
-    return positions, peaks
+    return xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
+
+
+@pytest.fixture(scope="module")
+def distributed_scan(lab_scene, simulation_parameters, optical_settings):
+    """Share the distributed point scan and its response across the point checks."""
+    return _point_scan(lab_scene, simulation_parameters, optical_settings)
+
+
+@pytest.fixture
+def emitter_peaks(lab_scene, simulation_parameters, optical_settings, distributed_scan):
+    """Locate isolated peaks before stacking the scan on the GPU."""
+    _, response = distributed_scan
+    rates = point_photon_rates(
+        lab_scene, simulation_parameters, *optical_settings, response=response
+    )
+    return [(indices, rate.argmax()) for indices, rate in rates]
 
 
 @point_roi
@@ -276,8 +285,9 @@ class TestDistributedPoints:
     """Check the recorded grid and each sampled point in the same scan."""
 
     @projection_settings
-    def test_sum_projection(self, optical_volume, simulation_parameters):
+    def test_sum_projection(self, distributed_scan, simulation_parameters):
         """Shearing along Y must preserve each X column's total photon rate."""
+        optical_volume, _ = distributed_scan
         angle = simulation_parameters["microscope"]["angle_deg"]
         # Y = r cos(theta) + s. Allow the full scan displacement on both sides.
         rows = optical_volume[0].row_um
@@ -304,13 +314,14 @@ class TestDistributedPoints:
 
     def test_oblique_geometry(
         self,
-        emitter_reference,
+        emitter_positions,
         lab_scene,
-        optical_volume,
+        distributed_scan,
         optical_settings,
         simulation_parameters,
     ):
         """The sheet crosses each point at s = y − z cot θ."""
+        optical_volume, _ = distributed_scan
         step, _, nm = optical_settings
         scans = xp.asarray([plane.scan_um for plane in optical_volume])
         rows, x = optical_volume[0].row_um, optical_volume[0].x_um
@@ -319,18 +330,21 @@ class TestDistributedPoints:
             xp.testing.assert_allclose(xp.diff(axis), spacing)
             xp.testing.assert_array_equal(axis, -axis[::-1])
 
-        positions, _ = emitter_reference
         _, y, z = lab_scene.centers_xyz_um.T
         distance, _, _ = sheet_geometry(y, z, scans[:, None], nm, simulation_parameters)
         theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
         xp.testing.assert_allclose(
-            distance, (scans[:, None] - positions[:, 0]) * xp.sin(theta)
+            distance, (scans[:, None] - emitter_positions[:, 0]) * xp.sin(theta)
         )
 
-    def test_sampled_emitter_positions(self, emitter_reference, optical_volume):
+    def test_sampled_emitter_positions(
+        self, emitter_positions, emitter_peaks, distributed_scan
+    ):
         """Locate each emitter in its own PSF window on the recorded grid."""
-        positions, peaks = emitter_reference
+        optical_volume, _ = distributed_scan
         volume = xp.stack([plane.photons_per_ms for plane in optical_volume])
-        for center, (indices, expected) in zip(positions, peaks, strict=True):
+        for center, (indices, expected) in zip(
+            emitter_positions, emitter_peaks, strict=True
+        ):
             observed = volume[indices]
             assert observed.argmax() == expected, f"Emitter at {center} µm"
