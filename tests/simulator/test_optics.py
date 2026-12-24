@@ -17,7 +17,6 @@ from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.fields import (
     _o3_focal_grid,
     _o3_plane,
-    _o3_shape,
     o3_psf,
 )
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
@@ -31,7 +30,6 @@ from opm_processing.simulation.optics import (
     light_sheet,
     point_photon_rates,
     render_scan,
-    scan_axes,
     sheet_geometry,
     sum_projection,
 )
@@ -75,10 +73,7 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     """Check the illuminated point density before sheet excitation and blur."""
     scene = lab_scene_factory("points")
     p = simulation_parameters["microscope"]
-    radius_zx = tuple(
-        centered_axis(h, p["fine_spacing_um"])[-1]
-        for h in p["psf_half_extent_zyx_um"][::2]
-    )
+    radius_zx = (p["opm_response_half_extent_um"],) * 2
     z, y, x = scene.axes_zyx_um
     illuminated = xp.zeros_like(scene.density)
     (bz, by, bx), volume = _illuminated_roi(
@@ -122,11 +117,8 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
 def point_psf(request, simulation_parameters):
     """Use the full oblique point support at both channel wavelengths."""
     p = simulation_parameters["microscope"]
-    scans, rows, _ = _response_axes(p)
-    grid = ObliqueSRX(scans, rows, rows)
-    origin = CartesianZYX(*(xp.zeros(1) for _ in range(3)))
-    shape = _o3_shape(origin, grid, p)
-    volume, total = o3_psf(simulation_parameters, request.param, shape)
+    grid = _response_axes(p)
+    volume, total = o3_psf(simulation_parameters, request.param, (len(grid.x),) * 3)
     focus = _o3_focal_grid(volume.shape, p)
     return grid, volume, total, _o3_plane(volume, focus, p) / total
 
@@ -135,10 +127,10 @@ def test_oblique_psf_is_centered(simulation_parameters, point_psf):
     """The relay peaks at the origin and its full in-focus O3 image sums to one."""
     p = simulation_parameters["microscope"]
     axes, volume, total, focus = point_psf
-    scans, rows, _ = axes
+    scans, rows, columns = axes
     psf = (
         xp.stack(
-            [_o3_plane(volume, ObliqueSRX(s, rows[:, None], rows), p) for s in scans]
+            [_o3_plane(volume, ObliqueSRX(s, rows[:, None], columns), p) for s in scans]
         )
         / total
     )
@@ -155,7 +147,7 @@ def test_psf_normalization_independent_of_width(simulation_parameters, point_psf
     p = simulation_parameters["microscope"]
     _, volume, total, large = point_psf
     focus = _o3_focal_grid(volume.shape, p)
-    small = _o3_plane(volume, focus._replace(x=_response_axes(p).x), p) / total
+    small = _o3_plane(volume, focus._replace(x=focus.x[1:-1]), p) / total
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
 
@@ -179,8 +171,9 @@ def _point_scan(scene, config, optical_settings):
 
     def capture(parameters, emission_nm, shape_1, dm_zernike_um):
         nonlocal response
-        grid = scan_axes(scene, config, step)
-        assert shape_1 == _o3_shape(scene.axes_zyx_um, grid, config["microscope"])
+        p = config["microscope"]
+        axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
+        assert shape_1 == (len(axis),) * 3
         assert emission_nm == nm
         assert dm_zernike_um is None
         response = o3_psf(parameters, emission_nm, shape_1, dm_zernike_um)

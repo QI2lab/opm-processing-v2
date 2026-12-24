@@ -14,7 +14,6 @@ from opm_processing.simulation.lab_scene import centered_axis, point_sources
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
-    import numpy as np
     from pyotf.otf import HanserPSF
 
     from opm_processing.simulation.lab_scene import LabScene
@@ -96,13 +95,13 @@ def _sample_cartesian(
 
 
 def _response_axes(p: Mapping) -> ObliqueSRX:
-    """Keep the fourfold oblique support used for ROI margins and isolated points."""
+    """Project the calibrated Cartesian OPM response onto the scan and row axes."""
     pitch = p["fine_spacing_um"]
-    z, y, x = (centered_axis(h, pitch) for h in p["psf_half_extent_zyx_um"])
-    corner = CartesianZYX(z[0], y[-1], x).to_oblique(xp.deg2rad(p["angle_deg"]))
-    axes = centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
-    radii = (4 * (len(axis) // 2) for axis in axes)
-    return ObliqueSRX(*(xp.arange(-n, n + 1) * pitch for n in radii))
+    x = centered_axis(p["opm_response_half_extent_um"], pitch)
+    corner = CartesianZYX(x[0], x[-1], 0.0).to_oblique(xp.deg2rad(p["angle_deg"]))
+    return ObliqueSRX(
+        centered_axis(corner.s, pitch), centered_axis(-corner.r, pitch), x
+    )
 
 
 def _row_frequency(model: HanserPSF, angle_deg: float) -> xp.ndarray:
@@ -186,7 +185,7 @@ def point_photon_rates(
     profile: Profile,
     nm: float,
     *,
-    response: tuple[np.ndarray, xp.ndarray],
+    response: tuple[xp.ndarray, xp.ndarray],
 ) -> Iterator[tuple[tuple[xp.ndarray, xp.ndarray, xp.ndarray], xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
