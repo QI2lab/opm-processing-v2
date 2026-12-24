@@ -30,41 +30,7 @@
       "offset_adu": 100.0,
       "bit_depth": 16
     },
-    "psf_parameters": [
-      [
-        "ni0",
-        1.4
-      ],
-      [
-        "ni",
-        1.4
-      ],
-      [
-        "ns",
-        1.4
-      ],
-      [
-        "tg0",
-        170
-      ],
-      [
-        "tg",
-        170
-      ],
-      [
-        "ti0",
-        300
-      ],
-      [
-        "ng0",
-        1.515
-      ],
-      [
-        "ng",
-        1.515
-      ]
-    ],
-    "psf_depth_um": 0.0
+    "refractive_index": 1.4
   },
   "specimens": {
     "line-pairs": {

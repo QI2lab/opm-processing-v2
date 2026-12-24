@@ -87,7 +87,7 @@ def _o1_objective(p: Mapping, emission_nm: float, size: int) -> HanserPSF:
     return HanserPSF(
         wl=emission_nm / 1000,
         na=p["numerical_aperture"],
-        ni=dict(p["psf_parameters"])["ni"],
+        ni=p["refractive_index"],
         res=p["fine_spacing_um"],
         size=size,
         zrange=[0.0],

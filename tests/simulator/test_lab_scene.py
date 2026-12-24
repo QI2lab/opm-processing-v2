@@ -77,7 +77,7 @@ def test_spheres_cover_rois_and_overlaps(lab_scene_factory, simulation_parameter
 
     # Project the physical sensor pitch back to the specimen in whole nanometers.
     lens_ratio = p["o3_focal_length_mm"] / p["o3_tube_lens_mm"]
-    index_ratio = p["o2_refractive_index"] / dict(p["psf_parameters"])["ni"]
+    index_ratio = p["o2_refractive_index"] / p["refractive_index"]
     pitch = round(1000 * p["sensor_pixel_um"] * lens_ratio * index_ratio) / 1000
     depth, height, width = scene.roi_size_zyx_um
     assert depth == pytest.approx(

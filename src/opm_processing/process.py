@@ -1624,8 +1624,8 @@ def process(
         Scan planes removed from a chunk after GPU allocation failure; None uses the
         solver default.
     decon_psf_paths : list[Path] or None
-        Channel-ordered PSF files; None generates theoretical PSFs. Planar
-        processing uses a central Z slice of 3D PSFs.
+        Channel-ordered measured PSFs. None generates camera-sampled pyOTF
+        kernels. Planar data use the central slice of a measured 3D kernel.
     resume : bool
         Reuse compatible output checkpoints; False asks before overwriting partial
         outputs and overwrites completed output runs.
@@ -1886,8 +1886,8 @@ def process_skewed(
         Scan planes removed from a chunk after GPU allocation failure; None uses the
         solver default.
     decon_psf_paths : list[Path] or None
-        Channel-ordered PSF files; None generates theoretical PSFs. Planar
-        processing uses a central Z slice of 3D PSFs.
+        Channel-ordered measured PSFs. None generates camera-sampled pyOTF
+        kernels. Planar data use the central slice of a measured 3D kernel.
     output_dir : Path or None
         Directory for processed images and state; None uses the source directory.
     illumination_path : Path or None
@@ -2911,8 +2911,8 @@ def process_projection(
     decon_verbose : int
         Solver diagnostics: zero (default) disables them; one enables them.
     decon_psf_paths : list[Path] or None
-        Channel-ordered PSF files; None generates theoretical PSFs. Planar
-        processing uses a central Z slice of 3D PSFs.
+        Channel-ordered measured PSFs. None generates camera-sampled pyOTF
+        kernels. Planar data use the central slice of a measured 3D kernel.
     output_dir : Path or None
         Directory for processed images and state; None uses the source directory.
 

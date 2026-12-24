@@ -42,11 +42,12 @@ pass the acquisition directory. The command waits for completion before
 estimating illumination or processing images. See the
 [live acquisition guide](live.md#wait-for-completion-before-processing).
 
-`--deconvolve` uses GPU RLGC; channel-ordered PSFs can be supplied with repeated
-`--decon-psf-paths` options. Otherwise theoretical PSFs use the qi2lab silicone
-objective defaults and channel wavelengths; recorded PSF calibration overrides
-these defaults. Combined channels such as `561 + 637` use the longest wavelength
-for their single PSF. As-acquired stores need no processing-specific PSF metadata.
+`--deconvolve` uses GPU RLGC. Supply measured PSFs in channel order with repeated
+`--decon-psf-paths` options. Otherwise the simulator's pyOTF relay generates
+the response at the light-sheet waist. Recorded emission wavelengths override
+the channel approximation for detection. Combined channels such as `561 + 637`
+use the longest wavelength for their single PSF. As-acquired stores need no
+processing-specific PSF metadata.
 Camera correction applies the detector gain. Illumination correction divides
 the calibrated image by the flatfield before optional RLGC and deskewing.
 

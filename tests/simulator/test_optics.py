@@ -94,7 +94,7 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
     p = simulation_parameters["microscope"]
     wavelength = nm / 1000
     waist = wavelength / (xp.pi * simulation_parameters["optics"]["illumination_na"])
-    index = dict(p["psf_parameters"])["ns"]
+    index = p["refractive_index"]
     rayleigh = xp.pi * index * waist**2 / wavelength
     theta = xp.deg2rad(p["angle_deg"])
     sine, cosine = xp.sin(theta), xp.cos(theta)

@@ -1,22 +1,35 @@
 """Measure resolution on the same simulated point volume before and after RLGC."""
 
-from types import SimpleNamespace
+from functools import cache
 
 import pytest
 
-from opm_processing.dataio.deconvolution import psf_parameters_from_metadata
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
-from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
+from opm_processing.imageprocessing.opmpsf import generate_opm_psf
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.metrics import (
     isolated_point_windows,
     mean_point_mtf,
     mtf50_areas,
     mtf_profiles,
+    point_response_geometry,
 )
 from opm_processing.simulation.optics import illumination_profile
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu]
+
+
+@pytest.fixture(scope="module")
+def point_geometry(lab_scene, simulation_parameters):
+    """Share the noiseless window geometry across scan steps at each wavelength."""
+
+    @cache
+    def geometry(nm):
+        return point_response_geometry(
+            lab_scene.centers_xyz_um, simulation_parameters, nm
+        )
+
+    return geometry
 
 
 @pytest.mark.parametrize(
@@ -26,12 +39,12 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu]
     "optical_settings, scan_factor",
     [
         pytest.param((0.4, "uniform", 488), 1, id="0.4um-488nm"),
-        pytest.param((0.1, "uniform", 488), 1, id="0.1um-488nm"),
         pytest.param((0.4, "uniform", 488), 4, id="0.4um-488nm-4x"),
         pytest.param((0.8, "uniform", 488), 2, id="0.8um-488nm-2x"),
         pytest.param((0.8, "uniform", 488), 8, id="0.8um-488nm-8x"),
         pytest.param((1.2, "uniform", 488), 3, id="1.2um-488nm-3x"),
         pytest.param((1.2, "uniform", 488), 12, id="1.2um-488nm-12x"),
+        pytest.param((0.1, "uniform", 488), 1, id="0.1um-488nm"),
     ],
     indirect=["optical_settings"],
     scope="session",
@@ -39,7 +52,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu]
 @pytest.mark.parametrize("exposure_ms", [10.0], indirect=True, ids=["10ms"])
 def test_point_mtf(
     camera_volume,
-    lab_scene,
+    point_geometry,
     camera_calibration,
     optical_settings,
     scan_factor,
@@ -64,18 +77,12 @@ def test_point_mtf(
         calibrated, to_host(xp.broadcast_to(field, camera.shape_yx))
     )
 
-    parameters = psf_parameters_from_metadata(SimpleNamespace(deconvolution=None))
-    parameters["lens"] = dict(
-        microscope["psf_parameters"], NA=microscope["numerical_aperture"]
-    )
-    parameters["skewed_depth_um"] = microscope["psf_depth_um"]
     # RLGC blurs on the reconstruction grid and samples only the acquired planes.
-    psf = generate_skewed_psf(
-        nm / 1000,
-        pitch,
-        reconstruction_step,
-        microscope["angle_deg"],
-        parameters=parameters,
+    psf = generate_opm_psf(
+        simulation_parameters,
+        excitation_nm=nm,
+        emission_nm=nm,
+        scan_step_um=reconstruction_step,
     )
     restored = rlgc(
         instrument,
@@ -87,15 +94,14 @@ def test_point_mtf(
     planes = (instrument.shape[0] - 1) * scan_factor + 1
     assert restored.shape == (planes, *instrument.shape[1:])
 
+    volumes = (
+        ("instrument", instrument, (step, pitch, pitch)),
+        ("rlgc", restored, (reconstruction_step, pitch, pitch)),
+    )
+    grids = [(volume.shape, spacing) for _, volume, spacing in volumes]
+    paired_windows = isolated_point_windows(*point_geometry(nm), grids)
     measurements = {}
-    for name, volume, scan_step in (
-        ("instrument", instrument, step),
-        ("rlgc", restored, reconstruction_step),
-    ):
-        spacing = (scan_step, pitch, pitch)
-        windows = isolated_point_windows(
-            lab_scene.centers_xyz_um, volume.shape, spacing, microscope
-        )
+    for (name, volume, spacing), windows in zip(volumes, paired_windows, strict=True):
         assert len(windows) > 1
         mtf = mean_point_mtf(volume, windows)
         assert xp.isfinite(mtf).all()

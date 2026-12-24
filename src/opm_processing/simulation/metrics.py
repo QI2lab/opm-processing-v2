@@ -6,9 +6,12 @@ from typing import TYPE_CHECKING
 
 from opm_processing.simulation.backend import ndimage, signal, special, xp
 from opm_processing.simulation.coordinates import CartesianZYX
+from opm_processing.simulation.fields import o3_psf
+from opm_processing.simulation.lab_scene import centered_axis
+from opm_processing.simulation.scan import light_sheet
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
     from numpy.typing import ArrayLike
 
@@ -100,42 +103,68 @@ def cartesian_point_peaks(
     return starts + xp.stack(offsets)
 
 
-def isolated_point_windows(
+def point_response_geometry(
     centers_xyz_um: xp.ndarray,
-    shape_srx: tuple[int, int, int],
-    spacing_srx_um: tuple[float, float, float],
-    microscope: Mapping,
-) -> tuple[tuple[slice, ...], ...]:
-    """Locate complete, isolated point responses on the oblique camera grid.
+    config: Mapping,
+    wavelength_nm: int,
+) -> tuple[xp.ndarray, xp.ndarray]:
+    """Return emitter centers and a common response half-extent in SRX µm.
 
-    Use the known emitter coordinates and optical support before inspecting
-    either image. Reserve one voxel around each response for local background.
+    At scan offset ds from emitter i's crossing, its noiseless response is
+    the O3 intensity PSF times the sheet irradiance at scan s_i + ds.
+    Enclose the 0.1%-of-peak contour of every emitter on the fine grid.
     """
-    theta = xp.deg2rad(microscope["angle_deg"])
-    spacing = xp.asarray(spacing_srx_um)
-    shape = xp.asarray(shape_srx)
+    p = config["microscope"]
+    theta = xp.deg2rad(p["angle_deg"])
+    pitch = p["fine_spacing_um"]
+    axis = centered_axis(p["opm_response_half_extent_um"], pitch)
+    psf, _ = o3_psf(config, wavelength_nm, (len(axis),) * 3)
+    offsets = CartesianZYX(axis[:, None], axis, axis).to_oblique(theta)
     x, y, z = centers_xyz_um.T
     positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
-    centers = xp.rint(positions / spacing + (shape - 1) / 2).astype(int)
+    support = xp.zeros(3)
+    for yi, zi, si in zip(y, z, positions[:, 0], strict=True):
+        sheet = light_sheet(yi, zi, si + offsets.s, wavelength_nm, config)
+        response = psf * sheet[..., None]
+        k, i, j = xp.nonzero(response >= 1e-3 * response.max())
+        contour = xp.stack((offsets.s[k, i], offsets.r[k, 0], offsets.x[j]))
+        support = xp.maximum(support, xp.abs(contour).max(axis=1))
 
     # One fine cell each for point deposition and optical interpolation.
-    pitch = microscope["fine_spacing_um"]
-    extent = xp.asarray(microscope["psf_half_extent_zyx_um"])
-    dz, dy, dx = (xp.ceil(extent / pitch) + 2) * pitch
-    corner = CartesianZYX(-dz, dy, dx).to_oblique(theta)
-    support = xp.abs(xp.stack(corner))
-    radius = xp.ceil(support / spacing).astype(int)
-    outer = radius + 1
-    complete = xp.all((centers >= outer) & (centers + outer < shape), axis=1)
-    separation = xp.abs(centers[:, None] - centers[None, :])
-    overlaps = xp.all(separation <= outer + radius, axis=2)
-    isolated = overlaps.sum(axis=1) == 1  # Only the emitter itself.
-    starts = (centers[complete & isolated] - outer).tolist()
-    widths = (2 * outer + 1).tolist()
-    return tuple(
-        tuple(slice(i, i + n) for i, n in zip(start, widths, strict=True))
-        for start in starts
-    )
+    margin = CartesianZYX(-2 * pitch, 2 * pitch, 2 * pitch).to_oblique(theta)
+    return positions, support + xp.abs(xp.asarray(margin))
+
+
+def isolated_point_windows(
+    positions_srx_um: xp.ndarray,
+    support_srx_um: xp.ndarray,
+    grids: Iterable[tuple[tuple[int, int, int], tuple[float, float, float]]],
+) -> Iterator[tuple[tuple[slice, ...], ...]]:
+    """Yield the same complete, isolated emitters on each (shape, spacing) grid.
+
+    Reserve one outer voxel for background and exclude a window if another
+    emitter's response touches it on any grid.
+    """
+    keep = xp.ones(len(positions_srx_um), dtype=bool)
+    layouts = []
+    for shape_srx, spacing_srx_um in grids:
+        shape = xp.asarray(shape_srx)
+        spacing = xp.asarray(spacing_srx_um)
+        centers = xp.rint(positions_srx_um / spacing + (shape - 1) / 2).astype(int)
+        radius = xp.ceil(support_srx_um / spacing).astype(int)
+        outer = radius + 1
+        complete = xp.all((centers >= outer) & (centers + outer < shape), axis=1)
+        separation = xp.abs(centers[:, None] - centers[None, :])
+        overlaps = xp.all(separation <= outer + radius, axis=2)
+        keep &= complete & (overlaps.sum(axis=1) == 1)
+        layouts.append((centers - outer, 2 * outer + 1))
+
+    for starts, widths in layouts:
+        size = widths.tolist()
+        yield tuple(
+            tuple(slice(i, i + n) for i, n in zip(start, size, strict=True))
+            for start in starts[keep].tolist()
+        )
 
 
 def mean_point_mtf(

@@ -16,13 +16,9 @@ Coordinate = float | xp.ndarray
 
 @cache
 def _tilt(theta_rad: float) -> tuple[float, float, float]:
-    """Transform unit row and depth vectors with opm-v2, leaving arrays on xp."""
-    from opm_v2.utils.position_tools import cam2lab, lab2cam
-
-    angle = float(xp.rad2deg(theta_rad))
-    _, dy, dz = cam2lab(0, 1, 0, angle)
-    _, dr, _ = lab2cam(0, 0, 1, angle)
-    return float(dy), float(dz), float(dr)
+    """Return the row's Y and Z direction cosines and the inverse Z scale."""
+    sine = float(xp.sin(theta_rad))
+    return float(xp.cos(theta_rad)), sine, 1.0 / sine
 
 
 class CartesianZYX(NamedTuple):

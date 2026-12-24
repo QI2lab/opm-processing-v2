@@ -141,7 +141,7 @@ def sheet_geometry(
     """
     p = config["microscope"]
     theta = xp.deg2rad(p["angle_deg"])
-    n = dict(p["psf_parameters"])["ns"]
+    n = p["refractive_index"]
     wavelength = excitation_nm / 1000
     waist = wavelength / (xp.pi * config["optics"]["illumination_na"])
     rayleigh = xp.pi * n * waist**2 / wavelength

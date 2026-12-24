@@ -17,16 +17,11 @@ from tests.fixtures.optics import (
 )
 
 from opm_processing.dataio.acquisition import acquisition_stem
-from opm_processing.dataio.deconvolution import (
-    load_deconvolution_psfs,
-    psf_parameters_from_metadata,
-    read_noise_from_metadata,
-)
+from opm_processing.dataio.deconvolution import read_noise_from_metadata
 from opm_processing.dataio.ngff import round_spatial_values
 from opm_processing.dataio.position_collection import (
     open_image_array,
     open_position_collection,
-    update_group_attributes,
 )
 from opm_processing.dataio.processing_state import (
     ProcessingState,
@@ -36,10 +31,7 @@ from opm_processing.fuse import register_and_fuse
 from opm_processing.imageprocessing.camera import camera_correct, illumination_correct
 from opm_processing.imageprocessing.opmpsf import (
     camera_grid_center,
-    centered_sensor_axes,
-    create_psf_silicone_100x,
-    get_skewed_coords,
-    integrate_camera_pixels,
+    generate_cartesian_psf,
 )
 from opm_processing.imageprocessing.opmtools import deskew_coverage
 from opm_processing.process import (
@@ -208,12 +200,10 @@ def processing_scan(
     exposure_ms,
     illumination,
     saved_acquisitions,
-    simulation_parameters,
     tmp_path_factory,
 ):
-    """Give process private scans with the known specimen index and flatfield."""
+    """Give process private scans with the known flatfield."""
     directory = tmp_path_factory.mktemp("processing")
-    ns = dict(simulation_parameters["microscope"]["psf_parameters"])["ns"]
 
     @cache
     def acquire(step, mode):
@@ -222,11 +212,6 @@ def processing_scan(
         )
         path = copytree(source, directory / source.name)
         acquisition = load_acquisition_metadata(path)
-        parameters = psf_parameters_from_metadata(acquisition)
-        parameters["lens"]["ns"] = ns
-        update_group_attributes(
-            path, {"opm_processing": {"deconvolution": {"psf_parameters": parameters}}}
-        )
         shape = flatfield_shape(acquisition)
         write_flatfield(
             directory / f"{acquisition_stem(path)}_flatfield.ome.tif",
@@ -311,53 +296,20 @@ def cartesian_camera(
     return acquisition, center_y, tuple(map(capture_position, scene.positions))
 
 
-def cartesian_psf(acquisition, wavelength_nm):
-    """Integrate the production field on the Cartesian ZYX grid."""
-    parameters = psf_parameters_from_metadata(acquisition)
-    parameters["lens"] = dict(parameters["lens"], sf=1, mode=1)
-    samples = parameters["grid_oversampling"]
-    pitch = acquisition.pixel_size_um
-    _, y, z = get_skewed_coords(
-        acquisition.shape[-3:],
-        pitch,
-        acquisition.scan_axis_step_um,
-        float(xp.deg2rad(acquisition.angle_deg)),
-    )
-    # One detector row sets the projected spacing before optical oversampling.
-    dxy, dz = y[0, 1, 0] / samples, z[0, 1, 0] / samples
-    # Cartesian field dimensions used by generate_skewed_psf at 0.4 µm.
-    nxy, nz = {488: (485, 292), 637: (621, 380)}[wavelength_nm]
-    field = create_psf_silicone_100x(
-        dxy,
-        dz,
-        nxy,
-        nz,
-        wavelength_nm / 1000,
-        parameters["skewed_depth_um"],
-        parameters=parameters,
-    )
-    axes = centered_sensor_axes(field.shape, (dz, dxy, dxy))
-    spacing = (2 * pitch, pitch, pitch)
-    shape = tuple(2 * int(a[-1] / d) + 1 for a, d in zip(axes, spacing, strict=True))
-    return integrate_camera_pixels(
-        field,
-        axes,
-        centered_sensor_axes(shape, spacing),
-        pixel_size_um=pitch,
-        theta_deg=0,
-        samples=samples,
-        geometry="cartesian",
-    )
-
-
 @pytest.fixture(scope="module")
-def cartesian_reference(cartesian_camera, wavelength_nm, deconvolve):
+def cartesian_reference(
+    cartesian_camera, wavelength_nm, deconvolve, simulation_parameters
+):
     """Share the same reference across scan steps and acquisition modes."""
     acquisition, center_y, images = cartesian_camera
     if deconvolve:
         from opm_processing.imageprocessing.rlgc import rlgc
 
-        psf = cartesian_psf(acquisition, wavelength_nm)
+        psf = generate_cartesian_psf(
+            simulation_parameters,
+            wavelength_nm,
+            z_step_um=2 * acquisition.pixel_size_um,
+        )
         noise = read_noise_from_metadata(acquisition)
         images = tuple(rlgc(image, psf, read_noise=noise) for image in images)
     return center_y, images
@@ -603,7 +555,9 @@ def test_process_projection(
     if deconvolve:
         from opm_processing.imageprocessing.rlgc import rlgc
 
-        (psf,), _ = load_deconvolution_psfs(acquisition, projection=True)
+        psf = generate_cartesian_psf(
+            simulation_parameters, wavelength_nm, z_step_um=2 * pixel, projection=True
+        )
         noise = read_noise_from_metadata(acquisition)
     for position, (image, roi) in enumerate(zip(output.arrays, positions, strict=True)):
         raw = cartesian_projections(target, profile, wavelength_nm, roi)[exposure_ms]

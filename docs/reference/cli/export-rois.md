@@ -35,7 +35,7 @@ when the acquisition and preview retain their names and relative layout.
 | `--save-float32` | Preserve fractional intensities; default uint16. |
 | `--z-downsample-level INTEGER` | Output Z binning factor; default 1. |
 | `--registration-channel INTEGER` | Required zero-based local registration channel. Use 0 for single-channel data. |
-| `--decon-psf-paths PATH` | Channel-ordered measured PSFs; repeat per channel. Otherwise use recorded optical calibration or processing defaults. |
+| `--decon-psf-paths PATH` | Supply one measured PSF per channel in storage order. Otherwise use the simulator's pyOTF relay. |
 | `--decon-crop-scan INTEGER` | Retained reconstruction scan planes per chunk; default automatic. |
 | `--decon-gpu-id INTEGER` | CUDA device; default 0. |
 | `--decon-verbose INTEGER` | Opt-in reconstruction diagnostics: default 0 (off); 1 reports chunk geometry and iterations. |

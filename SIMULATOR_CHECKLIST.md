@@ -31,7 +31,7 @@ the mosaic. The mosaic's ZY occupancy also matched exactly.
 
 ## 2. Coordinates and scan planning
 
-Keep the [opm-v2 coordinate transforms](src/opm_processing/simulation/coordinates.py#L17).
+Keep the [shared oblique coordinate transforms](src/opm_processing/simulation/coordinates.py#L17).
 For tilt θ, the scan and detector row coordinates are
 `s = y − z cot θ` and `r = z / sin θ`. X is unchanged.
 
@@ -141,10 +141,16 @@ Across all three modes, saved calibration frames and metadata matched
 `ac65704` exactly for the 16-position layout and a two-channel, two-timepoint
 series. Supplied scan coordinates and projections required no grid calculation.
 
-## 7. Scientific decision pending
+## 7. Point windows for MTF measurements
 
-- [ ] [`isolated_point_windows()`](src/opm_processing/simulation/metrics.py#L103)
-  uses the historical Cartesian PSF half-extents of (2.4, 1.2, 1.2) µm in ZYX.
-  The OPM response now has a 7.85 µm half-extent. The current windows have
-  not been shown to contain complete isolated OPM responses. Agree on the
-  appropriate measurement window before changing the MTF calculation or tests.
+- [x] [`point_response_geometry()`](src/opm_processing/simulation/metrics.py#L106)
+  encloses each emitter's sheet-weighted O3 response at 0.1% of its peak.
+  The common window includes the deposition and interpolation margins.
+- [x] [`isolated_point_windows()`](src/opm_processing/simulation/metrics.py#L138)
+  retains the same complete, isolated emitters on both grids and reserves one
+  outer voxel for background.
+
+The GPU geometry check selected the same nine emitters in all seven 488 nm
+acquisition and reconstruction pairs. Window sizes including the background
+shell were 111, 31, 17 and 13 scan samples at 0.1, 0.4, 0.8 and 1.2 µm,
+respectively, with 107 rows and 51 columns.

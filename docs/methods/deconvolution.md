@@ -26,11 +26,16 @@ Without deconvolution, processing uses the acquired scan spacing.
 The [usage example](../examples/index.md) runs the same pipeline from Python.
 
 As-acquired OME-Zarr stores do not need processing-specific PSF attributes.
-Processing defaults to the qi2lab 100x, NA 1.35 silicone objective, with immersion
-index 1.4, specimen index 1.38, coverslip index 1.515 and thickness 170 micrometers,
-and design working distance 300 micrometers. The default source depth is zero
-for oblique scans and 15 micrometers for planar kernels. Camera pitch, scan step
-and angle still come from acquisition metadata.
+Processing uses the simulator's pyOTF model with NA 1.35, a matched refractive
+index of 1.40 and a flat mirror. The complex field passes through O1, the
+conjugate mirror, O2 and tilted O3 before conversion to intensity. The point
+response at the Gaussian sheet waist is sampled at the recorded camera pitch
+and tilt, with the scan spacing of the reconstruction.
+
+Projection kernels use the simulator's 0.4 µm sweep, shear and optical sum.
+After camera pixel integration, each kernel retains the smallest centered box
+containing the 0.1%-of-peak contour. Values inside the box are preserved and
+the cropped kernel is normalized to unit sum.
 
 Without recorded emission calibration, processing uses the channel wavelength
 as a PSF approximation. Combined labels such as `561 + 637` represent one stored
@@ -45,7 +50,6 @@ Optional overrides belong under the root's `opm_processing.deconvolution` object
 | --- | --- |
 | `read_noise` | Optional object with `rms` and `units`. Units are `ADU`, `electrons`, or `calibrated-detector-counts`. Missing calibration selects zero read noise. |
 | `emission_wavelengths_nm` | One positive emission wavelength per channel, in storage order; overrides the channel wavelength approximation. |
-| `psf_parameters` | Complete optical and numerical PSF settings described below; overrides the processing defaults. |
 | `detector_gain_x` | Optional measured positive response, one value per recorded detector column; overrides the qi2lab stage-camera calibration. An explicit `null` disables it. |
 
 Frame `Camera.read_noise_e` or `Camera.read_noise_adu` is also read when the root
@@ -63,21 +67,6 @@ gain before illumination correction and deconvolution.
 Flatfields are reusable only with the same detector gain, so enabling or changing
 the correction requires a new BaSiC fit. Previously completed channels retain
 their recorded calibration and must be reprocessed to acquire the correction.
-
-`psf_parameters.lens` contains `NA`, `ni0`, `ni`, `ns`, `ng0`, `ng`, `tg0`, `tg`,
-and `ti0`: numerical aperture, design/actual immersion and specimen refractive
-indices, design/actual coverslip refractive indices and thicknesses, and design
-working distance. Lengths are in
-micrometers. Supply `skewed_depth_um` and `projection_depth_um` as source depths;
-`taper_sigma_px_3d` and `taper_sigma_px_2d` as Gaussian taper widths in pixels;
-`support_fwhms`, `depth_width_scale`, and `grid_oversampling` as dimensionless
-numerical controls; `depth_scale_um` in micrometers; and `projection_nz`,
-`projection_nxy`, `projection_dz_um` as the planar PSF grid dimensions and axial
-spacing. These values must describe the acquisition's optical calibration.
-
-The generated 3D PSF integrates over the tilted camera pixels using the recorded
-camera pitch. `grid_oversampling` is a positive integer controlling optical-grid
-resolution and midpoint integration samples along each pixel dimension.
 
 To use measured kernels instead, repeat `--decon-psf-paths` once per channel.
 Files may be NumPy `.npy` or TIFF, in camera YX or scan-YX order, sampled on the
@@ -185,8 +174,8 @@ PSFs must match channel order and reconstruction sampling. Theoretical PSFs use
 resolved optical settings and wavelengths, and recorded oblique geometry.
 Planar processing uses the central plane of a supplied 3D PSF. Kernels are
 normalized to unit sum. Supplying measured `--decon-psf-paths` bypasses theoretical
-generation. Explicit optical calibration takes precedence over defaults. An
-unresolvable channel wavelength requires emission calibration or a measured PSF.
+generation. A channel without a resolvable wavelength requires emission
+calibration or a measured PSF.
 
 The processing pipeline passes the camera- and illumination-corrected image to
 RLGC with `detector_response=None`. Each mirror plane uses its matching flatfield

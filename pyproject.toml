@@ -56,7 +56,7 @@ processing = [
     "napari-plugin-engine",
     "numba",
     "psutil",
-    "psfmodels",
+    "pyotf @ git+https://github.com/QI2lab/pyotf.git@3dad4552930e7034c5a526066694d9989d21ad38",
     "pyyaml",
     "rich",
     "ryomen",
@@ -78,8 +78,8 @@ gpu = [
 ]
 
 simulation = [
-    "psfmodels",
     "pyotf @ git+https://github.com/QI2lab/pyotf.git@3dad4552930e7034c5a526066694d9989d21ad38",
+    "ryomen",
     "scipy",
     "ome-writers[tensorstore] @ git+https://github.com/pymmcore-plus/ome-writers@3f4e14332a44b6970d69c5fb555325dfbb35ceb6",
     "pymmcore-plus @ git+https://github.com/pymmcore-plus/pymmcore-plus@d811ae9f53daf5cb495b6b94a6815d201d7adfd0",

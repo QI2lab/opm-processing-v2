@@ -23,11 +23,9 @@ source-documented functions.
 
 ## PSFs and RLGC
 
-::: opm_processing.imageprocessing.opmpsf.integrate_camera_pixels
+::: opm_processing.imageprocessing.opmpsf.generate_opm_psf
 
-::: opm_processing.imageprocessing.opmpsf.generate_skewed_psf
-
-::: opm_processing.imageprocessing.opmpsf.generate_proj_psf
+::: opm_processing.imageprocessing.opmpsf.generate_cartesian_psf
 
 ::: opm_processing.imageprocessing.rlgc.rlgc
 

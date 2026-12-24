@@ -479,7 +479,7 @@ def export_rois(
     decon_verbose : int
         Reconstruction diagnostics: zero (default) disables them; one enables them.
     decon_psf_paths : list[pathlib.Path] or None
-        Channel-ordered measured PSFs; None uses recorded theoretical calibration.
+        Channel-ordered measured PSFs. None uses the simulator's pyOTF relay.
     registration_channel : int
         Required zero-based channel used for local registration of the ROI.
     resume : bool

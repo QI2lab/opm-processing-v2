@@ -13,7 +13,7 @@ from opm_processing.imageprocessing.camera import qi2lab_stage_scan_camera_gain
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from opm_processing.dataio.acquisition import AcquisitionMetadata
+    from opm_processing.dataio.acquisition import AcquisitionMetadata, ChannelMetadata
 
 
 TARGET_SCAN_STEP_UM = 0.4
@@ -105,49 +105,6 @@ def read_noise_from_metadata(acquisition: AcquisitionMetadata) -> float:
     return value
 
 
-def psf_parameters_from_metadata(acquisition: AcquisitionMetadata) -> dict:
-    """Read theoretical PSF settings, defaulting to the qi2lab silicone objective.
-
-    Parameters
-    ----------
-    acquisition : AcquisitionMetadata
-        Inspected OME-Zarr acquisition and its recorded calibration attributes.
-
-    Returns
-    -------
-    dict
-        Recorded settings when supplied; otherwise the processing defaults for
-        the 100x, NA 1.35 silicone objective. Each call returns fresh defaults.
-    """
-    parameters = (acquisition.deconvolution or {}).get("psf_parameters")
-    if parameters is not None:
-        return parameters
-    return {
-        "lens": {
-            "NA": 1.35,
-            "ni0": 1.4,
-            "ni": 1.4,
-            "ns": 1.38,
-            "ng0": 1.515,
-            "ng": 1.515,
-            "tg0": 170.0,
-            "tg": 170.0,
-            "ti0": 300.0,
-        },
-        "skewed_depth_um": 0.0,
-        "projection_depth_um": 15.0,
-        "projection_nz": 20,
-        "projection_dz_um": 0.115,
-        "projection_nxy": 71,
-        "taper_sigma_px_3d": 10.0,
-        "taper_sigma_px_2d": 15.0,
-        "depth_scale_um": 15.0,
-        "depth_width_scale": 5.0,
-        "support_fwhms": 12.0,
-        "grid_oversampling": 2,
-    }
-
-
 def detector_gain_from_metadata(
     acquisition: AcquisitionMetadata, detector_width: int
 ) -> np.ndarray | None:
@@ -193,6 +150,17 @@ def detector_gain_from_metadata(
     return gain
 
 
+def _channel_wavelength_nm(channel: ChannelMetadata) -> float | None:
+    """Use the longest labeled wavelength for a combined channel."""
+    parts = [
+        re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:nm)?\s*", part, re.IGNORECASE)
+        for part in channel.name.split("+")
+    ]
+    if all(parts):
+        return max(float(part[1]) for part in parts)
+    return channel.wavelength_nm
+
+
 def emission_wavelengths_from_metadata(
     acquisition: AcquisitionMetadata,
 ) -> tuple[float, ...]:
@@ -224,14 +192,9 @@ def emission_wavelengths_from_metadata(
     else:
         values = []
         for channel in acquisition.channels:
-            parts = [
-                re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:nm)?\s*", part, re.IGNORECASE)
-                for part in channel.name.split("+")
-            ]
-            if all(parts):
-                values.append(max(float(part[1]) for part in parts))
-            elif channel.wavelength_nm is not None:
-                values.append(channel.wavelength_nm)
+            wavelength = _channel_wavelength_nm(channel)
+            if wavelength is not None:
+                values.append(wavelength)
             else:
                 raise ValueError(
                     f"Cannot resolve a PSF wavelength for channel {channel.name!r}. "
@@ -295,25 +258,54 @@ def load_deconvolution_psfs(
             np.load(path) if Path(path).suffix == ".npy" else np.asarray(imread(path))
             for path in tqdm(measured_paths, desc="PSFs", unit="PSF")
         ], None
-    from opm_processing.imageprocessing.opmpsf import (
-        generate_proj_psf,
-        generate_skewed_psf,
-    )
+    from opm_processing.imageprocessing.opmpsf import generate_opm_psf
+    from opm_processing.simulation import PROJECTION_STEP_UM, load_config
 
-    parameters = psf_parameters_from_metadata(acquisition)
-    settings = {"pixel_size_um": acquisition.pixel_size_um, "parameters": parameters}
-    generate = generate_proj_psf if projection else generate_skewed_psf
-    if not projection:
-        settings.update(
-            scan_axis_step_um=acquisition.scan_axis_step_um
-            if reconstruction_step_um is None
-            else reconstruction_step_um,
-            theta_deg=acquisition.angle_deg,
-        )
+    config = load_config()
+    p = config["microscope"]
+    p.update(pixel_size_um=acquisition.pixel_size_um, angle_deg=acquisition.angle_deg)
+    step = PROJECTION_STEP_UM if projection else reconstruction_step_um
+    if step is None:
+        step = acquisition.scan_axis_step_um
+    emissions = emission_wavelengths_from_metadata(acquisition)
+    excitation_nm = [
+        _channel_wavelength_nm(channel) or emission * 1000
+        for channel, emission in zip(acquisition.channels, emissions, strict=True)
+    ]
     kernels = [
-        generate(em_wvl=wavelength, **settings)
-        for wavelength in tqdm(
-            emission_wavelengths_from_metadata(acquisition), desc="PSFs", unit="PSF"
+        generate_opm_psf(
+            config,
+            excitation_nm=excitation,
+            emission_nm=emission * 1000,
+            scan_step_um=step,
+            projection=projection,
+        )
+        for excitation, emission in tqdm(
+            zip(excitation_nm, emissions, strict=True),
+            total=len(emissions),
+            desc="PSFs",
+            unit="PSF",
         )
     ]
+    parameters = {
+        "model": "pyotf-o3",
+        "excitation_wavelengths_nm": excitation_nm,
+        "illumination_na": config["optics"]["illumination_na"],
+        "scan_step_um": step,
+        **{
+            key: p[key]
+            for key in (
+                "numerical_aperture",
+                "refractive_index",
+                "o2_na",
+                "o2_refractive_index",
+                "remote_magnification",
+                "o3_na",
+                "angle_deg",
+                "pixel_size_um",
+                "fine_spacing_um",
+                "opm_response_half_extent_um",
+            )
+        },
+    }
     return kernels, parameters

@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from opm_processing.imageprocessing.opmpsf import create_psf_silicone_100x
 from opm_processing.simulation import fields
 from opm_processing.simulation.backend import ndimage, signal, xp
 from opm_processing.simulation.camera import integrate_cells
@@ -42,36 +41,19 @@ class CartesianPlane:
     photons_per_ms: xp.ndarray
 
 
-def _vectorial_psf(p: Mapping, emission_nm: float, nxy: int, nz: int) -> xp.ndarray:
-    """Evaluate the unit-sum vectorial PSF at the laboratory pitch."""
-    pitch = p["fine_spacing_um"]
-    lens = dict(p["psf_parameters"], NA=p["numerical_aperture"], sf=1, mode=1)
-    psf = create_psf_silicone_100x(
-        pitch,
-        pitch,
-        nxy,
-        nz,
-        emission_nm / 1000,
-        p["psf_depth_um"],
-        parameters={"lens": lens, "taper_sigma_px_3d": xp.inf},
-    )
-    return xp.asarray(psf)
-
-
 def detection_psf(
     config: Mapping, emission_nm: float
 ) -> tuple[CartesianZYX, xp.ndarray]:
-    """Return the Cartesian PSF in inverse µm², preserving light lost outside the field."""
+    """Return the untilted O1 intensity in µm⁻², normalized before cropping."""
     p = config["microscope"]
-    pitch = p["fine_spacing_um"]
     axes, width = cartesian_psf_grid(p, emission_nm)
-    nxy, nz = len(axes[2]), len(axes[0])
-    psf = _vectorial_psf(p, emission_nm, nxy, nz)
-    reference = _vectorial_psf(p, emission_nm, width, 1)
-    # The generator normalizes each volume separately. Match their on-axis values.
-    center = psf[nz // 2, nxy // 2, nxy // 2]
-    psf *= reference[0, width // 2, width // 2] / (center * pitch**2)
-    return axes, psf.astype(xp.float32)
+    o1 = fields._o1_objective(p, emission_nm, width)
+    channels = xp.fft.ifftshift(fields._focal_pupil(o1), axes=(-2, -1))
+    psf = fields.cartesian_psf(o1, channels, axes.z)
+    integral = psf[len(axes.z) // 2].sum() * p["fine_spacing_um"] ** 2
+    y0, x0 = (width // 2 - len(axis) // 2 for axis in (axes.y, axes.x))
+    crop = psf[:, y0 : y0 + len(axes.y), x0 : x0 + len(axes.x)]
+    return axes, (crop / integral).astype(xp.float32)
 
 
 def _response_axes(p: Mapping) -> ObliqueSRX:
