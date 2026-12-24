@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import product
 from typing import TYPE_CHECKING, Literal
 
@@ -61,6 +62,11 @@ def _point_layout(
     return xp.column_stack((point.x, point.y, point.z))
 
 
+def _outer_radius_um(diameter_um: float, tube_diameter_um: float) -> float:
+    """Return the sphere radius including the outer half of each meridian tube."""
+    return (diameter_um + tube_diameter_um) / 2
+
+
 def _sphere_layout(
     layout: Mapping, size_zyx: tuple[float, float, float], sphere: Mapping
 ) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray, xp.ndarray]:
@@ -75,7 +81,7 @@ def _sphere_layout(
     zz, yy, xx = xp.meshgrid(z, y, x, indexing="ij")
     k, j, i = xp.indices(xx.shape)
     radius = sphere["diameter_um"] / 2
-    outer = radius + sphere["tube_diameter_um"] / 2
+    outer = _outer_radius_um(sphere["diameter_um"], sphere["tube_diameter_um"])
     rng = xp.random.default_rng(layout["sphere_seed"])
 
     # Keep shared centers in the narrow Y and Z overlaps. Move interior
@@ -100,21 +106,19 @@ def _sphere_layout(
     return z[::2], y[::2], x[::2], centers
 
 
+def centered_axis(half_extent: float, spacing: float) -> xp.ndarray:
+    """Return an odd axis centered at zero covering ±half_extent in µm."""
+    radius = int(xp.ceil(half_extent / spacing))
+    return xp.arange(-radius, radius + 1) * spacing
+
+
+def _scene_axes(half_extent_zyx_um: Sequence[float], spacing_um: float) -> CartesianZYX:
+    """Build the specimen's ZYX axes on the isotropic laboratory grid."""
+    return CartesianZYX(*(centered_axis(h, spacing_um) for h in half_extent_zyx_um))
+
+
 def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
-    """Generate a single specimen on the fine Cartesian grid.
-
-    Parameters
-    ----------
-    kind : str
-        Distributed points, one sphere, a sphere mosaic, a Siemens star or line pairs.
-    config : mapping
-        Physical settings from ``opm_processing.simulation.load_config()``.
-
-    Returns
-    -------
-    LabScene
-        Unblurred density, emitter centers and the Cartesian ROI layout.
-    """
+    """Build unblurred ZYX fluorescence, XYZ landmarks and ROI positions in µm."""
     p = config["microscope"]
     layout = config["lab_scenes"]
     spacing = p["fine_spacing_um"]
@@ -129,91 +133,75 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     width = columns * p["pixel_size_um"]
     roi_size = (depth, height, width)
     roi_z = roi_y = roi_x = xp.array([0.0])
-    specimens = config["specimens"]
-    specimen = specimens["sphere" if kind == "spheres" else kind]
-    features = specimen["features"]
+
     if kind == "points":
         centers = _point_layout(layout, width, height, theta, spacing)
         extent = (depth / 2, xp.abs(centers[:, 1]).max() + spacing, width / 2)
-        features = dict(features, centers_xyz_um=centers)
+        axes = _scene_axes(extent, spacing)
+        density = point_sources(axes, centers)
     elif kind == "spheres":
+        features = config["specimens"]["sphere"]["features"]
         roi_z, roi_y, roi_x, centers = _sphere_layout(layout, roi_size, features)
         extent = (
             roi_z[-1] + depth / 2,
             roi_y[-1] + height / 2,
             roi_x[-1] + width / 2,
         )
-        features = dict(features, centers_xyz_um=centers)
+        axes = _scene_axes(extent, spacing)
+        density = SphereGrid(axes, centers, **features)
     else:
-        extent = specimen["half_extent_zyx_um"]
+        specimen = config["specimens"][kind]
+        axes = _scene_axes(specimen["half_extent_zyx_um"], spacing)
+        features = specimen["features"]
+        # Fixed targets share the ROI center in Y and Z. Lines differ only in X.
+        centers_x = roi_x
+        if kind == "sphere":
+            density = meridian_sphere(axes, **features)
+        elif kind == "siemens-star":
+            density = siemens_star(axes, **features)
+        elif kind == "line-pairs":
+            density, centers_x = line_pairs(axes, spacing_um=spacing, **features)
+        else:
+            raise ValueError(f"Unknown specimen kind {kind!r}")
+        centers = xp.zeros((len(centers_x), 3))
+        centers[:, 0] = centers_x
 
-    axes, density, features = specimen_density(kind, spacing, extent, features)
-    if kind == "line-pairs":
-        positions = features["positions_x_um"]
-        centers = xp.zeros((len(positions), 3))
-        centers[:, 0] = positions
-    elif kind in ("sphere", "siemens-star"):
-        centers = xp.zeros((1, 3))
     return LabScene(axes, density, centers, roi_z, roi_y, roi_x, roi_size, kind)
-
-
-def specimen_density(
-    kind: Target,
-    spacing: float,
-    half_extent_zyx_um: Sequence[float],
-    features: Mapping,
-) -> tuple[CartesianZYX, xp.ndarray | SphereGrid, Mapping]:
-    """Build the shared ZYX specimen and its landmarks before optical simulation."""
-    axes = CartesianZYX(
-        *(centered_axis(extent, spacing) for extent in half_extent_zyx_um)
-    )
-    if kind == "points":
-        density = point_sources(axes, features["centers_xyz_um"])
-    elif kind == "line-pairs":
-        features = dict(features)
-        density, positions = line_pairs(axes, spacing_um=spacing, **features)
-        features.pop("pair_gap_um")
-        features["positions_x_um"] = positions
-    elif kind == "siemens-star":
-        density = siemens_star(axes, **features)
-    elif kind == "spheres":
-        density = SphereGrid(axes, **features)
-    elif kind == "sphere":
-        density = meridian_sphere(axes, **features)
-    else:
-        raise ValueError(f"Unknown specimen kind {kind!r}")
-    return axes, density, features
 
 
 def point_sources(
     axes_zyx: Sequence[xp.ndarray],
     centers_xyz_um: Sequence[Sequence[float]],
-    photons: float = 1.0,
+    mass: float = 1.0,
 ) -> xp.ndarray:
-    """Deposit the same integrated photon count at every specified position."""
+    """Return ZYX density with equal integrated fluorescence at each XYZ center in µm."""
     density = xp.zeros(tuple(map(len, axes_zyx)), dtype=xp.float32)
     for center in centers_xyz_um:
-        deposit_point(density, axes_zyx, center, photons)
+        deposit_point(density, axes_zyx, center, mass)
     return density
 
 
-def centered_axis(half_extent: float, spacing: float) -> xp.ndarray:
-    """Cover a physical half extent with an odd grid centered on zero.
+def deposit_point(
+    density: xp.ndarray,
+    axes: Sequence[xp.ndarray],
+    center_xyz: Sequence[float],
+    mass: float,
+) -> None:
+    """Distribute integrated fluorescence over the eight neighboring ZYX voxels.
 
-    Parameters
-    ----------
-    half_extent
-        Physical distance from the centered grid origin to its edge.
-    spacing
-        Physical voxel spacing in ZYX order, in micrometers.
-
-    Returns
-    -------
-    xp.ndarray
-        Odd-length physical coordinate axis centered at zero.
+    The weights preserve the XYZ centroid in µm and sum(density) × spacing³
+    increases by the specified mass.
     """
-    radius = int(xp.ceil(half_extent / spacing))
-    return xp.arange(-radius, radius + 1) * spacing
+    spacing = float(axes[0][1] - axes[0][0])
+    location = xp.stack(
+        [(c - a[0]) / spacing for c, a in zip(center_xyz[::-1], axes, strict=True)]
+    )
+    lower = xp.floor(location).astype(int)
+    fraction = location - lower
+    for offset in xp.ndindex(2, 2, 2):
+        offset = xp.asarray(offset)
+        weight = xp.prod(xp.where(offset, fraction, 1 - fraction))
+        density[tuple(lower + offset)] += mass * weight / spacing**3
 
 
 def line_pairs(
@@ -227,37 +215,30 @@ def line_pairs(
     voxel_samples: int,
     offset_x_um: float = 0.0,
 ) -> tuple[xp.ndarray, xp.ndarray]:
-    """Volume-average finite Y cylinders and return their prescribed X centers.
+    """Return ZYX density and X centers in µm for paired cylinders along Y.
 
-    The integral of each line equals its physical length. Pair gaps and the
-    optional common translation specify source geometry before any acquisition.
+    Each line integrates to its length. Sample each voxel at the centers of
+    voxel_samples equal subdivisions along each axis.
     """
-    spacing = spacing_um
     gaps = xp.asarray(gaps_um)
     starts = xp.r_[0, xp.cumsum(gaps[:-1] + pair_gap_um)]
     positions = xp.column_stack((starts, starts + gaps)).ravel()
     positions += offset_x_um - (positions[0] + positions[-1]) / 2
     if not isinstance(voxel_samples, int) or voxel_samples < 1:
         raise ValueError("Specimen voxel_samples must be a positive integer")
+    midpoints = xp.arange(voxel_samples) - (voxel_samples - 1) / 2
+    offsets = midpoints * spacing_um / voxel_samples
+    radius_squared = (diameter_um / 2) ** 2
     density = xp.zeros(tuple(len(a) for a in axes_zyx), xp.float32)
     z, y, x = xp.meshgrid(*axes_zyx, indexing="ij", sparse=True)
     for center in positions:
         line = xp.zeros_like(density)
-        for dz, dy, dx in xp.ndindex(voxel_samples, voxel_samples, voxel_samples):
-            line += (
-                (z + (dz - (voxel_samples - 1) / 2) * spacing / voxel_samples) ** 2
-                + (
-                    x
-                    + (dx - (voxel_samples - 1) / 2) * spacing / voxel_samples
-                    - center
-                )
-                ** 2
-                <= (diameter_um / 2) ** 2
-            ) & (
-                xp.abs(y + (dy - (voxel_samples - 1) / 2) * spacing / voxel_samples)
-                <= length_um / 2
+        for dz, dy, dx in product(offsets, repeat=3):
+            distance_squared = (z + dz) ** 2 + (x + dx - center) ** 2
+            line += (distance_squared <= radius_squared) & (
+                xp.abs(y + dy) <= length_um / 2
             )
-        line *= length_um / (line.sum(dtype=xp.float64) * spacing**3)
+        line *= length_um / (line.sum(dtype=xp.float64) * spacing_um**3)
         density += line
     return density, positions
 
@@ -268,27 +249,10 @@ def meridian_sphere(
     tube_diameter_um: float,
     meridians: int,
 ) -> xp.ndarray:
-    """Construct uniform fluorescent tubes around meridian great-circle arcs.
+    """Return unit ZYX density inside the union of fluorescent meridian tubes.
 
-    Diameter refers to the sphere traced by the tube centerlines; the outer
-    diameter includes one tube diameter. An even number of pole-to-pole arcs
-    forms meridians/2 full circles. Overlapping tubes form a union, not a sum.
-
-    Parameters
-    ----------
-    axes_zyx
-        Cartesian ZYX physical coordinate arrays, in micrometers.
-    diameter_um
-        Diameter of the meridian sphere, in micrometers.
-    tube_diameter_um
-        Diameter of each fluorescent meridian tube, in micrometers.
-    meridians
-        Number of equally spaced fluorescent meridian tubes.
-
-    Returns
-    -------
-    xp.ndarray
-        Float32 fluorescence density for the union of the meridian tubes.
+    The tube centerlines trace a sphere of diameter_um. Each great circle
+    supplies two pole-to-pole meridians. All distances are in µm.
     """
     if not 0 < tube_diameter_um < diameter_um:
         raise ValueError("Require 0 < tube diameter < sphere diameter")
@@ -297,10 +261,11 @@ def meridian_sphere(
     z, y, x = xp.meshgrid(
         *[a.astype(xp.float32) for a in axes_zyx], indexing="ij", sparse=True
     )
-    fluorescent = xp.zeros(tuple(len(a) for a in axes_zyx), dtype=bool)
+    fluorescent = xp.zeros(tuple(map(len, axes_zyx)), dtype=bool)
     for phi in xp.arange(meridians // 2) * 2 * xp.pi / meridians:
-        perpendicular = -x * xp.sin(phi) + y * xp.cos(phi)
-        in_plane = x * xp.cos(phi) + y * xp.sin(phi)
+        sine, cosine = xp.sin(phi), xp.cos(phi)
+        perpendicular = -x * sine + y * cosine
+        in_plane = x * cosine + y * sine
         distance_squared = (
             perpendicular**2 + (xp.sqrt(in_plane**2 + z**2) - diameter_um / 2) ** 2
         )
@@ -318,31 +283,33 @@ class SphereGrid:
     tube_diameter_um: float
     meridians: int
 
+    @cached_property
+    def _bounds_zyx_um(self) -> tuple[xp.ndarray, xp.ndarray]:
+        """Lower and upper ZYX limits of each sphere, including its tube radius."""
+        radius = _outer_radius_um(self.diameter_um, self.tube_diameter_um)
+        centers = self.centers_xyz_um.T[::-1]
+        return centers - radius, centers + radius
+
     def __post_init__(self) -> None:
-        """Check the global bounds before selecting partial spheres in an ROI."""
-        radius = (self.diameter_um + self.tube_diameter_um) / 2
-        for axis, centers in zip(self.axes, self.centers_xyz_um.T[::-1], strict=True):
-            if centers.min() - radius < axis[0] or centers.max() + radius > axis[-1]:
+        """Check that the laboratory grid contains every sphere."""
+        for axis, low, high in zip(self.axes, *self._bounds_zyx_um, strict=True):
+            if low.min() < axis[0] or high.max() > axis[-1]:
                 raise ValueError("Sphere extends beyond the laboratory grid")
 
     def _spheres(
         self, axes: CartesianZYX
     ) -> Iterator[tuple[tuple[slice, ...], xp.ndarray]]:
-        """Intersect the meridian tubes with a Cartesian window, including partial spheres."""
-        radius = (self.diameter_um + self.tube_diameter_um) / 2
-        centers = self.centers_xyz_um[:, ::-1]
-        bounds = [
-            axis.searchsorted(c - radius)
-            for axis, c in zip(axes, centers.T, strict=True)
-        ]
-        ends = [
-            axis.searchsorted(c + radius, side="right")
-            for axis, c in zip(axes, centers.T, strict=True)
-        ]
-        starts, stops = xp.stack(bounds, axis=1), xp.stack(ends, axis=1)
-        for i in xp.flatnonzero((starts < stops).all(axis=1)).tolist():
-            region = tuple(map(slice, starts[i].tolist(), stops[i].tolist()))
-            local = [a[s] - c for a, s, c in zip(axes, region, centers[i], strict=True)]
+        """Yield each sphere's ZYX slices and density inside the requested window."""
+        starts, stops = [], []
+        for axis, low, high in zip(axes, *self._bounds_zyx_um, strict=True):
+            starts.append(axis.searchsorted(low))
+            stops.append(axis.searchsorted(high, side="right"))
+        start = xp.column_stack(starts)
+        stop = xp.column_stack(stops)
+        for i in xp.flatnonzero((start < stop).all(axis=1)).tolist():
+            region = tuple(map(slice, start[i].tolist(), stop[i].tolist()))
+            center = self.centers_xyz_um[i, ::-1]
+            local = [a[s] - c for a, s, c in zip(axes, region, center, strict=True)]
             yield (
                 region,
                 meridian_sphere(
@@ -376,55 +343,6 @@ class SphereGrid:
         return occupied
 
 
-def meridian_spheres(
-    axes_zyx: Sequence[xp.ndarray],
-    centers_xyz_um: Sequence[Sequence[float]],
-    diameter_um: float,
-    tube_diameter_um: float,
-    meridians: int,
-) -> xp.ndarray:
-    """Rasterize all spheres on an explicitly supplied Cartesian grid."""
-    grid = SphereGrid(
-        CartesianZYX(*axes_zyx),
-        xp.asarray(centers_xyz_um),
-        diameter_um,
-        tube_diameter_um,
-        meridians,
-    )
-    return grid[:, :, :]
-
-
-def deposit_point(
-    density: xp.ndarray,
-    axes: Sequence[xp.ndarray],
-    center_xyz: Sequence[float],
-    photons: float,
-) -> None:
-    """Deposit a point conservatively with its specified mass and centroid.
-
-    Parameters
-    ----------
-    density : numpy.ndarray
-        Mutable emitted-photon density on a uniform Cartesian ZYX grid.
-    axes : sequence of numpy.ndarray
-        Physical ZYX grid axes in micrometers.
-    center_xyz : sequence of float
-        Emitter position in physical XYZ micrometers.
-    photons : float
-        Total emitted photon mass deposited into neighboring voxels.
-    """
-    spacing = float(axes[0][1] - axes[0][0])
-    location = xp.stack(
-        [(c - a[0]) / spacing for c, a in zip(center_xyz[::-1], axes, strict=True)]
-    )
-    lower = xp.floor(location).astype(int)
-    fraction = location - lower
-    for offset in xp.ndindex(2, 2, 2):
-        offset = xp.asarray(offset)
-        weight = xp.prod(xp.where(offset, fraction, 1 - fraction))
-        density[tuple(lower + offset)] += photons * weight / spacing**3
-
-
 def siemens_star(
     axes_zyx: Sequence[xp.ndarray],
     radius_um: float,
@@ -432,31 +350,10 @@ def siemens_star(
     cycles: int,
     center_radius_fraction: float,
 ) -> xp.ndarray:
-    """MATLAB's sinusoidal Siemens target as a thin fluorescent XY sheet.
+    """Return a sinusoidal Siemens star in an XY slab centered at Z = 0.
 
-    Siemens_rdnoise_plot.m uses r=256, cos(100*atan2(Y,X)), and a constant
-    half-bright center of radius 30*sqrt(2) pixels. The pattern fills its square
-    field, including the corners. Here r=256 fine samples at 0.05 um gives
-    radius_um=12.8; the center radius retains the MATLAB ratio. This function
-    returns only the fluorescent density.
-
-    Parameters
-    ----------
-    axes_zyx : sequence of numpy.ndarray
-        Cartesian ZYX grid axes in micrometers.
-    radius_um : float
-        Physical half-width used to define the target center.
-    thickness_um : float
-        Fluorescent sheet thickness in micrometers.
-    cycles : int
-        Number of angular sinusoidal cycles.
-    center_radius_fraction : float
-        Half-bright central disk radius divided by radius_um.
-
-    Returns
-    -------
-    numpy.ndarray
-        Nonnegative fluorescent-sheet density on the supplied grid.
+    The pattern fills the square field. The half-bright center has radius
+    radius_um × center_radius_fraction. Thickness and ZYX axes are in µm.
     """
     if radius_um <= 0 or thickness_um <= 0 or cycles < 1 or int(cycles) != cycles:
         raise ValueError("Require positive radius/thickness and integer cycles")

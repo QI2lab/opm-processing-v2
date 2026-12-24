@@ -66,9 +66,6 @@
     "psf_depth_um": 0.0
   },
   "specimens": {
-    "points": {
-      "features": {}
-    },
     "line-pairs": {
       "half_extent_zyx_um": [
         2.6,

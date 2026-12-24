@@ -10,22 +10,24 @@ items. Preserve the optical model, scientific tolerances and acquisition metadat
 
 ## 1. Scene construction
 
-- [ ] **High** — [`make_lab_scene()` and `specimen_density()`](src/opm_processing/simulation/lab_scene.py#L103)
-  branch repeatedly on target type. Return the density and known centers together.
-  Remove the round trip through the features dictionary for line positions.
-- [ ] **Medium** — [`line_pairs()`](src/opm_processing/simulation/lab_scene.py#L219)
-  repeats the subvoxel offset calculation for Z, Y and X. Compute the offsets once.
-- [ ] **Medium** — [`SphereGrid`](src/opm_processing/simulation/lab_scene.py#L311)
-  repeats the sphere radius and bounds calculations. Share the physical extent.
-  Keep lazy rasterization so partial spheres can be imaged one field at a time.
-- [ ] **Medium** — [`meridian_spheres()`](src/opm_processing/simulation/lab_scene.py#L379)
-  materializes the entire mosaic and has no in-repository callers. Confirm whether
-  the public wrapper is needed before removing it.
-- [ ] **Low** — Document [point deposition](src/opm_processing/simulation/lab_scene.py#L397)
-  in units of integrated fluorescence. Photon calibration happens later.
-- [ ] **Low** — Shorten the [geometry docstrings](src/opm_processing/simulation/lab_scene.py#L428).
-  State the geometry, axis order and units. Remove historical MATLAB settings
-  and NumPy-only descriptions of backend arrays.
+- [x] [`make_lab_scene()`](src/opm_processing/simulation/lab_scene.py#L120)
+  builds density and landmarks together. Removed the second dispatcher
+  `specimen_density()` and the unused empty `specimens.points` configuration.
+- [x] [`line_pairs()`](src/opm_processing/simulation/lab_scene.py#L207)
+  computes subvoxel offsets once for all axes and lines.
+- [x] [`SphereGrid`](src/opm_processing/simulation/lab_scene.py#L277)
+  shares the outer radius with placement and reuses each sphere's bounds.
+- [x] Removed the unused dense `meridian_spheres()` wrapper.
+  [Mosaic access](src/opm_processing/simulation/lab_scene.py#L320) remains lazy.
+- [x] [Point deposition](src/opm_processing/simulation/lab_scene.py#L172)
+  uses `mass` for integrated fluorescence. This replaces the `photons` keyword.
+- [x] Shortened the [geometry docstrings](src/opm_processing/simulation/lab_scene.py#L346)
+  to describe each target, its axis order and units.
+
+All five GPU geometry tests passed. Against `0a4e05c`, the grids, landmarks
+and ROI positions matched exactly for all five targets. Density matched
+voxel for voxel in the four dense scenes and in all 63 sphere regions of
+the mosaic. The mosaic's ZY occupancy also matched exactly.
 
 ## 2. Coordinates and scan planning
 
