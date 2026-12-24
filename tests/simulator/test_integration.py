@@ -2,24 +2,27 @@
 
 from dataclasses import replace
 from itertools import product
-from typing import get_args
 
 import pytest
 from tests.fixtures.optics import (
     CHANNELS_NM,
     EXPOSURES_MS,
+    PARAMETERS,
     PROFILES,
     PROJECTION_EXPOSURES_MS,
+    input_cases,
+    optical_case,
     point_roi,
     position_image,
     projection_settings,
+    scan_input,
+    scan_modes,
 )
 from yaozarrs import open_group
 
 from opm_processing.simulation import PROJECTION_STEP_UM, optics
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
-    ScanMode,
     bin_sensor_pixels,
     capture,
     capture_scan,
@@ -28,6 +31,10 @@ from opm_processing.simulation.optics import render_scan, sum_projection
 from opm_processing.simulation.saving import camera_events, save_acquisition
 
 pytestmark = pytest.mark.integration
+
+projection_exposures = pytest.mark.parametrize(
+    "exposure_ms", input_cases(ms=PROJECTION_EXPOSURES_MS), indirect=True
+)
 
 
 def test_sensor_sampling(optical_volume, camera_calibration):
@@ -104,7 +111,7 @@ def recorded_scan(
     def acquire(mode, *, detector_gain_x=None):
         gain = detector_gain_x is not None
         calibration = replace(camera_calibration, detector_gain_x=detector_gain_x)
-        variants = selected_outputs[target, optical_settings, gain]
+        variants = selected_outputs((target, optical_settings, gain), mode, exposure_ms)
 
         def capture_reference(planes, position):
             """Share one direct exposure between mirror and stage recordings."""
@@ -150,7 +157,7 @@ def recorded_scan(
     [pytest.param((PROJECTION_STEP_UM, "uniform", 488), id=f"{PROJECTION_STEP_UM}um")],
     indirect=True,
 )
-@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
+@projection_exposures
 def test_projection_correlation(
     projection_frame, cartesian_point_projections, exposure_ms
 ):
@@ -160,7 +167,8 @@ def test_projection_correlation(
     assert xp.round(pearson[0, 1], 2) >= 0.80
 
 
-@pytest.mark.parametrize("mode", get_args(ScanMode))
+@pytest.mark.simulation_input(plan=scan_input)
+@scan_modes
 def test_saved_acquisition(
     recorded_scan,
     lab_scene,
@@ -223,11 +231,12 @@ def test_saved_acquisition(
     xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), expected)
 
 
-@pytest.mark.parametrize("mode", get_args(ScanMode))
+@pytest.mark.simulation_input(plan=scan_input, gain=True)
+@scan_modes
 @point_roi
 @pytest.mark.parametrize(
     "optical_settings",
-    [pytest.param((0.4, "uniform", nm), id=f"{nm}nm") for nm in CHANNELS_NM],
+    [optical_case(0.4, "uniform", nm, label=f"{nm}nm") for nm in CHANNELS_NM],
     indirect=True,
 )
 def test_saved_column_gain(
@@ -241,7 +250,15 @@ def test_saved_column_gain(
     xp.testing.assert_array_equal(xp.asarray(stored), expected)
 
 
-@pytest.mark.parametrize("mode", get_args(ScanMode))
+def time_series_inputs(mode):
+    """Read both channels at each exposure of the point time series."""
+    step = PARAMETERS["microscope"]["scan_step_um"]
+    for nm, ms in product(CHANNELS_NM, EXPOSURES_MS):
+        yield from scan_input("points", step, "uniform", nm, ms, mode)
+
+
+@pytest.mark.simulation_input(plan=time_series_inputs)
+@scan_modes
 def test_saved_channel_time_series(
     tmp_path, saved_acquisitions, simulation_parameters, camera_calibration, mode
 ):
@@ -301,8 +318,9 @@ def test_saved_channel_time_series(
         assert event.exposure == EXPOSURES_MS[event.index["t"]]
 
 
+@pytest.mark.simulation_input(plan=scan_input, mode="projection")
 @projection_settings
-@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
+@projection_exposures
 def test_saved_projection(
     recorded_scan,
     lab_scene,
@@ -335,8 +353,11 @@ def test_saved_projection(
     xp.testing.assert_array_equal(xp.asarray(stored), expected[None])
 
 
-@pytest.mark.parametrize("profile", PROFILES)
-@pytest.mark.parametrize("exposure_ms", PROJECTION_EXPOSURES_MS, indirect=True)
+@pytest.mark.simulation_input(
+    plan=scan_input, mode="projection", target="points", step=PROJECTION_STEP_UM, nm=488
+)
+@pytest.mark.parametrize("profile", input_cases(profile=PROFILES))
+@projection_exposures
 def test_projected_point_positions(
     saved_acquisitions, cartesian_point_projections, exposure_ms, profile
 ):

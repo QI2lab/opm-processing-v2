@@ -190,6 +190,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers -p no:cacheprovider -p fakefs"
 log_level = "INFO"
 markers = [
+    "simulation_input: declare saved acquisitions needed by a parameterized case",
     "unit: isolated numerical or decision behavior with an independent expected result",
     "integration: interacting processing and storage components with independently checked outputs",
     "cpu: correctness tests using CPU execution",

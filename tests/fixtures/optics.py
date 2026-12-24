@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections import defaultdict
 from functools import cache
+from itertools import product
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -18,6 +19,7 @@ from opm_processing.simulation import (
     simulate_acquisitions,
 )
 from opm_processing.simulation.backend import xp
+from opm_processing.simulation.camera import ScanMode
 from opm_processing.simulation.lab_scene import Target, scene_layout
 from opm_processing.simulation.optics import Profile
 
@@ -47,9 +49,30 @@ SCENE_POSITIONS = {
     name: tuple(xp.ndindex(scene_layout(name, PARAMETERS)["roi_count_zyx"]))
     for name in GEOMETRIES
 }
+
+
+def roi_case(target, roi, label):
+    """All ROIs for a target share one acquisition."""
+    return pytest.param(
+        (target, roi), id=label, marks=pytest.mark.simulation_input(target=target)
+    )
+
+
+def input_cases(**axes):
+    """Use the same parameter values for each test and its acquisition plan."""
+    return [
+        pytest.param(
+            *values,
+            marks=pytest.mark.simulation_input(**dict(zip(axes, values, strict=True))),
+        )
+        for values in product(*axes.values())
+    ]
+
+
 point_roi = pytest.mark.parametrize(
-    "scene_roi", [("points", (0, 0, 0))], indirect=True, ids=["points"]
+    "scene_roi", [roi_case("points", (0, 0, 0), "points")], indirect=True
 )
+scan_modes = pytest.mark.parametrize("mode", input_cases(mode=get_args(ScanMode)))
 
 
 def acquisition_name(target, settings, exposure_ms, mode, *, gain=False):
@@ -107,41 +130,40 @@ def simulation_parameters():
     return PARAMETERS
 
 
-@pytest.fixture(scope="session")
-def selected_outputs(request):
-    """Group selected stores by optical setup and camera calibration."""
+def scan_input(target, step, profile, nm, ms, mode, *, gain=False):
+    """Declare one saved camera output for an optical setup."""
+    yield (target, (step, profile, nm), gain), (mode, ms)
+
+
+_OUTPUTS = pytest.StashKey[dict]()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Batch only the acquisition requests explicitly marked on selected cases."""
     requested = defaultdict(set)
-    for item in request.session.items:
-        if "saved_acquisitions" not in item.fixturenames:
-            continue
-        params = item.callspec.params
-        if "scene_roi" in params:
-            target, _ = params["scene_roi"]
-            settings = params["optical_settings"]
-        elif "target" in params:
-            target = params["target"]
-            settings = (
-                params.get("step", PROJECTION_STEP_UM),
-                params["profile"],
-                params["wavelength_nm"],
-            )
-        elif "mode" in params:
-            # The two-timepoint series reads both exposures of each point scan.
-            for nm in CHANNELS_NM:
-                key = (
-                    "points",
-                    (PARAMETERS["microscope"]["scan_step_um"], "uniform", nm),
-                    False,
-                )
-                requested[key].update((params["mode"], ms) for ms in EXPOSURES_MS)
-            continue
-        else:
-            continue
-        gain = "camera_gain_profile" in item.fixturenames
-        requested[target, settings, gain].add(
-            (params.get("mode", "projection"), params["exposure_ms"])
-        )
-    return requested
+    for item in items:
+        case = {}
+        for mark in item.iter_markers("simulation_input"):
+            case.update(mark.kwargs)
+        plan = case.pop("plan", None)
+        if plan is not None:
+            for key, output in plan(**case):
+                requested[key].add(output)
+    config.stash[_OUTPUTS] = {
+        key: frozenset(outputs) for key, outputs in requested.items()
+    }
+
+
+@pytest.fixture(scope="session")
+def selected_outputs(pytestconfig):
+    """Return the planned variants plus the current request, without mutating the plan."""
+    planned = pytestconfig.stash[_OUTPUTS]
+
+    def outputs(key, mode, ms):
+        return planned.get(key, frozenset()) | {(mode, ms)}
+
+    return outputs
 
 
 @pytest.fixture(scope="session")
@@ -171,12 +193,11 @@ def saved_acquisitions(
             microscope = config["microscope"]
             camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
             config = dict(config, microscope=dict(microscope, camera=camera))
-        variants = selected_outputs[key]
-        variants.add((mode, exposure_ms))
         paths = {
             (kind, ms): directory
             / acquisition_name(target, settings, ms, kind, gain=gain)
-            for kind, ms in variants
+            for kind, ms in selected_outputs(key, mode, exposure_ms)
+            if (key, kind, ms) not in saved
         }
         simulate_acquisitions(
             paths,
@@ -216,7 +237,7 @@ def lab_scene_factory(simulation_parameters):
 @pytest.fixture(
     scope="package",
     params=[
-        pytest.param((name, (z, y, x)), id=f"{name}-z{z}-y{y}-x{x}")
+        roi_case(name, (z, y, x), f"{name}-z{z}-y{y}-x{x}")
         for name in GEOMETRIES
         for z, y, x in SCENE_POSITIONS[name]
     ],
@@ -226,10 +247,19 @@ def scene_roi(request):
     return request.param
 
 
+def optical_case(step, profile, nm, *, label=None):
+    """Attach the optical settings to the same parameter used by the renderer."""
+    return pytest.param(
+        (step, profile, nm),
+        id=label or f"{step}-{profile}-{nm}",
+        marks=pytest.mark.simulation_input(step=step, profile=profile, nm=nm),
+    )
+
+
 def optical_cases(steps):
     """Pair each supported scan step with every profile and wavelength."""
     return [
-        pytest.param((step, profile, nm), id=f"{step}-{profile}-{nm}")
+        optical_case(step, profile, nm)
         for step in steps
         for profile in PROFILES
         for nm in CHANNELS_NM
@@ -247,7 +277,7 @@ def optical_settings(request):
     return request.param
 
 
-@pytest.fixture(scope="module", params=EXPOSURES_MS)
+@pytest.fixture(scope="module", params=input_cases(ms=EXPOSURES_MS))
 def exposure_ms(request):
     """Select the camera integration time."""
     return request.param

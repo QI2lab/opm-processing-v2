@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from functools import cache
-from itertools import product, repeat
+from itertools import repeat
 from shutil import copytree
 from typing import get_args
 
@@ -14,6 +14,9 @@ from tests.fixtures.optics import (
     PROFILES,
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
+    input_cases,
+    scan_input,
+    scan_modes,
 )
 
 from opm_processing.dataio.acquisition import acquisition_stem
@@ -40,7 +43,6 @@ from opm_processing.process import (
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     AcquisitionMode,
-    ScanMode,
     digitize,
 )
 from opm_processing.simulation.metrics import (
@@ -86,7 +88,7 @@ def acquisition_settings(exposures_ms, targets=GEOMETRIES):
     """Parameterize each scene, profile and wavelength at the selected exposures."""
     return pytest.mark.parametrize(
         "target, profile, wavelength_nm, exposure_ms",
-        list(product(targets, PROFILES, CHANNELS_NM, exposures_ms)),
+        input_cases(target=targets, profile=PROFILES, nm=CHANNELS_NM, ms=exposures_ms),
         scope="package",
     )
 
@@ -307,18 +309,24 @@ def cartesian_reference(
     return center_y, images
 
 
+def reconstruction_inputs(target, step, profile, nm, ms, mode):
+    """Request the measured scan, Cartesian grid reference and resolution baseline."""
+    yield from scan_input(target, step, profile, nm, ms, mode)
+    yield from scan_input(target, 0.4, profile, nm, ms, "mirror")
+    if target in ("line-pairs", "siemens-star") and step != 0.4:
+        yield from scan_input(target, 0.4, profile, nm, ms, mode)
+
+
 def reconstruction_settings(*, gpu_deskew=False):
     """Use native deskew at 0.4 µm and GPU reconstruction at every scan step."""
-    marks = pytest.mark.gpu if gpu_deskew else ()
-    return pytest.mark.parametrize(
-        "deconvolve, step",
-        [pytest.param(False, 0.4, marks=marks, id="deskew-0.4")]
-        + [
-            pytest.param(True, step, marks=pytest.mark.gpu, id=f"rlgc-{step}")
-            for step in SCAN_STEPS_UM
-        ],
-        scope="module",
-    )
+    marks = [pytest.mark.simulation_input(step=0.4)]
+    if gpu_deskew:
+        marks.append(pytest.mark.gpu)
+    cases = [pytest.param(False, 0.4, marks=marks, id="deskew-0.4")]
+    for step in SCAN_STEPS_UM:
+        marks = [pytest.mark.gpu, pytest.mark.simulation_input(step=step)]
+        cases.append(pytest.param(True, step, marks=marks, id=f"rlgc-{step}"))
+    return pytest.mark.parametrize("deconvolve, step", cases, scope="module")
 
 
 def reconstruction_grid(acquisition, state, path):
@@ -329,7 +337,8 @@ def reconstruction_grid(acquisition, state, path):
     return shape, spacing
 
 
-@pytest.mark.parametrize("mode", get_args(ScanMode))
+@pytest.mark.simulation_input(plan=reconstruction_inputs)
+@scan_modes
 @reconstruction_settings()
 @acquisition_settings(EXPOSURES_MS)
 def test_process(
@@ -426,7 +435,8 @@ def test_process(
         xp.testing.assert_allclose(peaks[0], peaks[1], rtol=0, atol=1)
 
 
-@pytest.mark.parametrize("mode", get_args(ScanMode))
+@pytest.mark.simulation_input(plan=reconstruction_inputs)
+@scan_modes
 @reconstruction_settings(gpu_deskew=True)
 @acquisition_settings(EXPOSURES_MS, targets=("spheres",))
 def test_fuse_spheres(
@@ -486,6 +496,7 @@ def test_fuse_spheres(
         )
 
 
+@pytest.mark.simulation_input(plan=scan_input, mode="projection", step=0.4)
 @pytest.mark.parametrize(
     "deconvolve",
     [
