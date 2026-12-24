@@ -538,9 +538,9 @@ def _detector_sections(
 def _scan_windows(
     y: xp.ndarray, detector_y: xp.ndarray, margin: float, widefield: bool
 ) -> list[slice]:
-    """Select every source Y that can reach the tilted detector at each step."""
+    """Select source Y per excitation, once for the entire widefield scan."""
     if widefield:
-        return [slice(None)] * len(detector_y)
+        return [slice(0, len(y))]
     starts = y.searchsorted(detector_y[:, 0] - margin)
     stops = y.searchsorted(detector_y[:, -1] + margin, side="right")
     return list(map(slice, starts.tolist(), stops.tolist()))
@@ -578,6 +578,90 @@ def sample_detector(
     return sample_cartesian(image, origin, points, pitch)
 
 
+@dataclass(frozen=True)
+class _ScanTransfer:
+    """Fixed detector coordinates and padded intensity transfer for one O3 scan."""
+
+    detector: CartesianZYX
+    pitch_um: float
+    psf_origin_um: float
+    fft_shape: tuple[int, ...]
+    otf: xp.ndarray
+    section_width: int
+    halo: int
+    photon_scale: xp.ndarray
+
+
+def _prepare_scan(
+    scene: LabScene,
+    config: Mapping,
+    grid: ObliqueSRX,
+    emission_nm: float,
+    widefield: bool,
+    dm_zernike_um: xp.ndarray | None,
+) -> _ScanTransfer:
+    """Prepare the O3 intensity OTF once for all sections and scan positions."""
+    p = config["microscope"]
+    pitch = p["fine_spacing_um"]
+    detector = detector_coordinates(grid, p["angle_deg"])
+    axis, psf, total = o3_psf(config, emission_nm, dm_zernike_um=dm_zernike_um)
+    shape, width, halo = _scan_layout(scene, detector, pitch, len(axis), widefield)
+    with _uncached_fft():
+        otf = xp.fft.rfftn(psf, s=shape)
+        del psf
+    return _ScanTransfer(
+        detector=detector,
+        pitch_um=pitch,
+        psf_origin_um=axis[0],
+        fft_shape=shape,
+        otf=otf,
+        section_width=width,
+        halo=halo,
+        photon_scale=opm_photon_scale(config, total),
+    )
+
+
+def _render_section(
+    transfer: _ScanTransfer,
+    axes: CartesianZYX,
+    density: xp.ndarray,
+    irradiance: xp.ndarray,
+    windows: list[slice],
+    widefield: bool,
+    target: slice,
+    rates: deque[xp.ndarray],
+) -> None:
+    """Fill one X section, reusing the same widefield image at every position."""
+    # The first convolution sample is the sum of the source and PSF origins.
+    z0 = axes.z[0] + transfer.psf_origin_um
+    x0 = axes.x[0] + transfer.psf_origin_um
+    for i, ys in enumerate(windows):
+        if ys.start == ys.stop:
+            continue
+        origin = CartesianZYX(z0, axes.y[ys.start] + transfer.psf_origin_um, x0)
+        image = convolve_fluorescence(
+            density[:, ys], irradiance[i, :, ys], transfer.otf, transfer.fft_shape
+        )
+        steps = range(len(rates)) if widefield else (i,)
+        for step in steps:
+            rates[step][:, target] = sample_detector(
+                image, origin, transfer.detector, step, target, transfer.pitch_um
+            )
+        del image
+
+
+def _photon_planes(
+    rates: deque[xp.ndarray], grid: ObliqueSRX, scale: xp.ndarray
+) -> Iterator[OpticalPlane]:
+    """Calibrate one detector plane at a time, releasing each float32 input."""
+    for position in grid.s:
+        rate = rates.popleft()
+        xp.maximum(rate, 0, out=rate)
+        rate = rate * scale  # Preserve the precision of the photon calibration.
+        release_buffers()
+        yield OpticalPlane(float(position), grid.r, grid.x, rate)
+
+
 def o3_scan(
     scene: LabScene,
     config: Mapping,
@@ -599,60 +683,41 @@ def o3_scan(
     Both modes use equal incident power. A scan moves the sample by minus the
     scan coordinate. Omit both grid and step for a single centered frame.
     """
-    p = config["microscope"]
-    pitch = p["fine_spacing_um"]
     if grid is None:
         grid = (
             ObliqueSRX(xp.zeros(1), *sensor_axes(config))
             if scan_step_um is None
             else scan_axes(scene, config, scan_step_um)
         )
-    scans, rows, columns = grid
-    detector = detector_coordinates(grid, p["angle_deg"])
-    radius = p["opm_response_half_extent_um"]
-    axis, psf, total = o3_psf(config, emission_nm, dm_zernike_um=dm_zernike_um)
-    shape, width, halo = _scan_layout(scene, detector, pitch, len(axis), widefield)
-    with _uncached_fft():
-        otf = xp.fft.rfftn(psf, s=shape)
-        del psf
-    scale = opm_photon_scale(config, total)
-    # The first convolution sample is the sum of the source and PSF origins.
-    psf_origin = axis[0]
-    # Independent planes let calibration release each float32 input as it goes.
+    transfer = _prepare_scan(scene, config, grid, emission_nm, widefield, dm_zernike_um)
+    radius = config["microscope"]["opm_response_half_extent_um"]
     rates = deque(
-        xp.zeros((len(rows), len(columns)), dtype=xp.float32) for _ in range(len(scans))
+        xp.zeros((len(grid.r), len(grid.x)), dtype=xp.float32)
+        for _ in range(len(grid.s))
     )
     irradiance = None
-    for target, limits in _detector_sections(columns, width, halo, pitch):
+    for target, limits in _detector_sections(
+        grid.x, transfer.section_width, transfer.halo, transfer.pitch_um
+    ):
         axes, density = apply_lateral_profile(
             scene, roi_zyx, (radius, radius), config, profile, x_limits_um=limits
         )
         if not density.size:
             continue
+        # Only X changes between sections. Excitation and Y windows are shared.
         if irradiance is None:
-            irradiance = excitation_zy(axes, config, excitation_nm, -scans, widefield)
-            windows = _scan_windows(axes.y, detector.y, halo * pitch, widefield)
-        z0, x0 = axes.z[0] + psf_origin, axes.x[0] + psf_origin
-        image = None
-        for i, ys in enumerate(windows):
-            if not widefield and ys.start == ys.stop:
-                continue
-            if image is None:
-                origin = CartesianZYX(z0, axes.y[ys][0] + psf_origin, x0)
-                image = convolve_fluorescence(
-                    density[:, ys], irradiance[i, :, ys], otf, shape
-                )
-            rates[i][:, target] = sample_detector(
-                image, origin, detector, i, target, pitch
+            irradiance = excitation_zy(axes, config, excitation_nm, -grid.s, widefield)
+            windows = _scan_windows(
+                axes.y,
+                transfer.detector.y,
+                transfer.halo * transfer.pitch_um,
+                widefield,
             )
-            if not widefield:
-                image = None
-        del density, image
-    del otf, irradiance, detector
+        _render_section(
+            transfer, axes, density, irradiance, windows, widefield, target, rates
+        )
+        del density
+    scale = transfer.photon_scale
+    del transfer, irradiance
     release_buffers()
-    for position in scans:
-        rate = rates.popleft()
-        xp.maximum(rate, 0, out=rate)
-        rate = rate * scale  # Preserve the precision of the photon calibration.
-        release_buffers()
-        yield OpticalPlane(float(position), rows, columns, rate)
+    yield from _photon_planes(rates, grid, scale)
