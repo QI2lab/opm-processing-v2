@@ -40,8 +40,6 @@ class LabScene:
 
     def occupied_zy(self) -> xp.ndarray:
         """Project the fluorescent support along X for planning the common scan."""
-        if isinstance(self.density, SphereGrid):
-            return self.density.occupied_zy()
         return self.density.any(axis=2)
 
 
@@ -361,11 +359,20 @@ class SphereGrid:
             xp.logical_or(density[block], sphere, out=density[block])
         return density.reshape(tuple(a.size for a in selected if a.ndim))
 
-    def occupied_zy(self) -> xp.ndarray:
-        """Accumulate the exact scan footprint without allocating the mosaic."""
-        occupied = xp.zeros((len(self.axes.z), len(self.axes.y)), dtype=bool)
-        for (zs, ys, _), sphere in self._spheres(self.axes):
-            occupied[zs, ys] |= sphere.any(axis=2)
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        """Return the Cartesian ZYX dimensions without allocating the mosaic."""
+        return tuple(map(len, self.axes))
+
+    def any(self, axis: int) -> xp.ndarray:
+        """Project occupancy along a Cartesian axis one sphere at a time."""
+        shape = list(self.shape)
+        del shape[axis]
+        occupied = xp.zeros(shape, dtype=bool)
+        for region, sphere in self._spheres(self.axes):
+            destination = list(region)
+            del destination[axis]
+            occupied[tuple(destination)] |= sphere.any(axis=axis)
         return occupied
 
 

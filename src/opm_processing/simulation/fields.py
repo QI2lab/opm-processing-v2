@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
+from math import prod
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -479,6 +480,30 @@ def o3_psf(
     return psf, focus.sum(dtype=xp.float64)
 
 
+def _scan_layout(
+    source_shape: tuple[int, int, int],
+    field_shape: tuple[int, int, int],
+    response_size: int,
+) -> tuple[tuple[int, ...], int, int]:
+    """Select FFT dimensions, retained X width and overlap from grid sizes.
+
+    Use the whole field when its padded transform is no larger than one
+    full-depth, quarter-width detector section. Otherwise split only X.
+    """
+    # Full response radius plus one cell for interpolation onto the detector.
+    halo = response_size // 2 + 1
+    full = tuple(
+        next_fast_len(min(source + response_size - 1, field + 2 * halo))
+        for source, field in zip(source_shape, field_shape, strict=True)
+    )
+    nz, ny, nx = field_shape
+    width = (nx + 3) // 4
+    section = tuple(next_fast_len(n + 2 * halo) for n in (nz, ny, width))
+    if prod(full) <= prod(section):
+        return full, nx, halo
+    return (*full[:2], section[2]), width, halo
+
+
 def _detector_sections(
     columns: xp.ndarray, width: int, halo: int, pitch: float
 ) -> Iterator[tuple[slice, tuple[float, float]]]:
@@ -486,6 +511,9 @@ def _detector_sections(
     # Extend the coordinate axis, never reflect the fluorescence at an edge.
     padded_width = ((len(columns) + width - 1) // width) * width
     extended = columns[0] + xp.arange(-halo, padded_width + halo) * pitch
+    if width == len(columns):
+        yield slice(None), (extended[0], extended[-1])
+        return
     for window, _, dest in Slicer(
         extended, crop_size=(width + 2 * halo,), overlap=(halo,), pad=False
     ):
@@ -540,12 +568,6 @@ def o3_scan(
     psf, total = o3_psf(config, emission_nm, (size,) * 3, dm_zernike_um)
     scale = config["optics"]["source_rate_per_ms"] * pitch**3 / total
 
-    # Overlap-save retains only samples surrounded by the full response radius
-    # plus one Cartesian cell for interpolation onto the oblique detector.
-    halo = size // 2 + 1
-    width = (len(columns) + 3) // 4
-    if len(scene.axes_zyx_um.x) <= width:
-        width = len(columns)
     row = ObliqueSRX(0.0, rows, 0.0).to_cartesian(theta)
     nz = int(xp.ceil(scene.roi_size_zyx_um[0] / pitch)) + 1
     ny = (
@@ -553,11 +575,7 @@ def o3_scan(
         if widefield
         else int(xp.ceil(xp.ptp(row.y) / pitch)) + 1
     )
-    # A compact specimen can use its entire linear convolution instead.
-    shape = tuple(
-        next_fast_len(min(len(axis) + size - 1, n + 2 * halo))
-        for axis, n in zip(scene.axes_zyx_um, (nz, ny, width), strict=True)
-    )
+    shape, width, halo = _scan_layout(scene.density.shape, (nz, ny, len(columns)), size)
     with _uncached_fft():
         otf = xp.fft.rfftn(psf, s=shape)
         del psf
