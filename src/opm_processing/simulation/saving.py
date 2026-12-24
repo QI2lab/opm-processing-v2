@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from itertools import product
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,57 +19,84 @@ if TYPE_CHECKING:
     from opm_processing.simulation.optics import Profile
 
 
-def _camera_events(
-    scene: LabScene,
-    scans: Sequence[float],
-    mode: AcquisitionMode,
-    nm: int,
-    step: float,
-    exposure_ms: float,
+def camera_events(
+    positions_xyz_um: Sequence[tuple[float, float, float]],
+    wavelengths_nm: Sequence[int],
+    exposures_ms: Sequence[float],
     camera: Camera,
-    angle: float,
+    microscope: Mapping,
+    *,
+    mode: AcquisitionMode,
+    scan_step_um: float | None,
+    planes: int = 1,
+    excess_frames: int = 0,
+    camera_center_xy: tuple[int, int] | None = None,
 ) -> list[MDAEvent]:
-    """Record stage coordinates at opm-v2's nanometer precision."""
-    from opm_v2.utils.position_tools import rounded_geometry_metadata
-    from useq import MDAEvent
+    """Plan XYZ acquisitions with one interleaved exposure per timepoint."""
+    from opm_v2.engine.setup_events import (
+        _imaging_daq_event,
+        create_opm_image_events,
+        get_channel_plan,
+    )
+    from opm_v2.utils.laser_modes import INTERLEAVED
 
-    daq = {"mode": mode, "current_channel": f"{nm}nm"}
-    if mode == "stage":
-        daq["scan_axis_step_um"] = step
-    elif mode == "mirror":
-        daq["image_mirror_step_um"] = step
+    height, width = camera.shape_yx
+    cx, cy = camera_center_xy or (width // 2, height // 2)
+    names = [f"{nm}nm" for nm in wavelengths_nm]
+    daq = {
+        "channel_states": [True] * len(names),
+        "channel_powers": [microscope["laser_powers_percent"][name] for name in names],
+        "laser_mode": INTERLEAVED,
+        "laser_blanking": True,
+    }
+    config = {
+        "OPM": {
+            "channel_ids": names,
+            "angle_deg": microscope["angle_deg"],
+            "camera_Zstage_orientation": "positive",
+            "camera_XYstage_orientation": "positive",
+            "camera_mirror_orientation": "positive",
+        },
+        "acq_config": {
+            "DAQ": daq,
+            "camera_roi": {"center_x": cx, "center_y": cy, "crop_x": width},
+            "stage_scan": {
+                "excess_start_frames": excess_frames,
+                "excess_end_frames": excess_frames,
+            },
+        },
+    }
     events = []
-    for position, (z, x) in enumerate(scene.positions):
-        for index, scan in enumerate(scans):
-            indices = {"t": 0, "p": position}
+    for t, ms in enumerate(exposures_ms):
+        daq["channel_exposures_ms"] = [ms] * len(names)
+        plan = get_channel_plan(config)
+        event = _imaging_daq_event(
+            mode,
+            config,
+            plan,
+            height,
+            interleaved=plan["interleaved"],
+            image_mirror_step_um=scan_step_um,
+        )
+        if mode == "stage":
+            # Sample motion is opposite increasing image Y.
+            event.action.data["DAQ"]["scan_axis_step_um"] = -scan_step_um
+        for p, z in product(range(len(positions_xyz_um)), range(planes)):
+            index = {"t": t, "p": p}
             if mode != "projection":
-                indices["z"] = index
-            indices["c"] = 0
-            events.append(
-                MDAEvent(
-                    index=indices,
-                    exposure=exposure_ms,
-                    metadata={
-                        "DAQ": daq,
-                        "Camera": {
-                            "exposure_ms": exposure_ms,
-                            "camera_crop_x": camera.shape_yx[1],
-                            "camera_crop_y": camera.shape_yx[0],
-                            "offset": camera.offset_adu,
-                            "e_to_ADU": camera.electrons_per_adu,
-                            "read_noise_e": camera.read_noise_e,
-                        },
-                        "OPM": {"angle_deg": angle},
-                        "Stage": rounded_geometry_metadata(
-                            {
-                                "x_pos": -float(scan) if mode == "stage" else 0.0,
-                                "y_pos": float(scene.roi_x_um[x]),
-                                "z_pos": -float(scene.roi_z_um[z]),
-                            }
-                        ),
-                    },
-                )
-            )
+                index["z"] = z
+            for frame in create_opm_image_events(
+                index=index,
+                config=config,
+                stage_position=dict(zip("xyz", positions_xyz_um[p], strict=True)),
+                daq_event=event,
+                channel_plan=plan,
+                camera_conversion=(camera.offset_adu, camera.electrons_per_adu),
+                mirror_step=scan_step_um,
+                is_excess_image=z < excess_frames or z >= planes - excess_frames,
+            ):
+                frame.metadata["Camera"]["read_noise_e"] = camera.read_noise_e
+                events.append(frame)
     return events
 
 
@@ -118,22 +146,28 @@ def simulation_writer(
 
     _validate_scan_step(mode, scan_step_um)
     sizes = {"t": 1, "p": len(scene.positions)}
-    if mode == "projection":
-        scans = (0.0,)
-    else:
-        scans = scan_axes(scene, config, scan_step_um)[0].tolist()
+    start = 0.0
+    if mode != "projection":
+        scans = scan_axes(scene, config, scan_step_um).s
         sizes["z"] = len(scans)
+        if mode == "stage":
+            start = float(scans[0])
     sizes["c"] = 1
     p = config["microscope"]
-    events = _camera_events(
-        scene,
-        scans,
-        mode,
-        wavelength_nm,
-        scan_step_um,
-        exposure_ms,
+    # Stage XYZ corresponds to specimen (-Y, X, -Z).
+    positions = [
+        (-start, float(scene.roi_x_um[x]), -float(scene.roi_z_um[z]))
+        for z, x in scene.positions
+    ]
+    events = camera_events(
+        positions,
+        [wavelength_nm],
+        [exposure_ms],
         Camera.from_config(config),
-        p["angle_deg"],
+        p,
+        mode=mode,
+        scan_step_um=scan_step_um,
+        planes=sizes.get("z", 1),
     )
     acquisition = {"opm_mode": mode}
     if len(scene.positions) > 1:
@@ -150,7 +184,6 @@ def simulation_writer(
         path,
         events=events,
         index_sizes=sizes,
-        acquisition_order=tuple(sizes),
         pixel_size_um=p["pixel_size_um"],
         acquisition_metadata=metadata,
     )
@@ -201,23 +234,13 @@ def _frame_writer(
     writer = OpmDataHandler(path=path, events=events, **options)
     pending = iter(events)
 
-    def write(frame: np.ndarray) -> None:
-        event = next(pending, None)
-        if event is None:
-            raise ValueError("More frames than planned events")
-        meta = {} if event.exposure is None else {"exposure_ms": event.exposure}
-        writer.frameReady(frame, event, meta)
-
     sequence = MDASequence()
     try:
         writer.sequenceStarted(
             sequence, {"image_infos": [{"pixel_size_um": pixel_size_um}]}
         )
-        yield write
-        if next(pending, None) is not None:
-            raise ValueError("Fewer frames than planned events")
-        writer.sequenceFinished(sequence)
-    finally:
+        yield lambda frame: writer.frameReady(frame, next(pending), {})
+    except BaseException:
         writer.close()
-    if not writer._is_finalized:
-        raise RuntimeError(f"opm-v2 did not finalize {path}")
+        raise
+    writer.sequenceFinished(sequence)

@@ -12,7 +12,6 @@ from tests.fixtures.optics import (
     PROJECTION_EXPOSURES_MS,
     projection_settings,
 )
-from useq import MDAEvent
 from yaozarrs import open_group
 
 from opm_processing.simulation import PROJECTION_STEP_UM
@@ -25,7 +24,7 @@ from opm_processing.simulation.camera import (
     capture_scan,
 )
 from opm_processing.simulation.optics import sum_projection
-from opm_processing.simulation.saving import save_acquisition
+from opm_processing.simulation.saving import camera_events, save_acquisition
 
 pytestmark = pytest.mark.integration
 
@@ -182,15 +181,19 @@ def test_saved_column_gain(
 
 @pytest.mark.parametrize("mode", get_args(ScanMode))
 def test_saved_channel_time_series(
-    tmp_path, saved_acquisitions, simulation_parameters, mode
+    tmp_path, saved_acquisitions, simulation_parameters, camera_calibration, mode
 ):
     """Store interleaved channels as TCZYX with a distinct exposure at each time."""
-    scans, records = {}, {}
+    microscope = simulation_parameters["microscope"]
+    step = microscope["scan_step_um"]
+    scans = {}
     for (t, ms), (c, nm) in product(enumerate(EXPOSURES_MS), enumerate(CHANNELS_NM)):
-        source = saved_acquisitions("points", (0.4, "uniform", nm), ms, mode)
+        source = saved_acquisitions("points", (step, "uniform", nm), ms, mode)
         image = open_group(source)
         scans[t, c] = image["0"].to_tensorstore()[0, 0].read().result()
-        records[t, c] = image.attrs["ome_writers"]["frame_metadata"]
+        if t == c == 0:
+            first = image.attrs["ome_writers"]["frame_metadata"][0]
+            stage = first["event_metadata"]["Stage"]
 
     sizes = {
         "t": len(EXPOSURES_MS),
@@ -198,23 +201,24 @@ def test_saved_channel_time_series(
         "z": len(scans[0, 0]),
         "c": len(CHANNELS_NM),
     }
-    indices = list(product(*map(range, sizes.values())))
-    events = [
-        MDAEvent(
-            index={"t": t, "p": p, "z": z, "c": c},
-            exposure=EXPOSURES_MS[t],
-            metadata=records[t, c][z]["event_metadata"],
-        )
-        for t, p, z, c in indices
-    ]
-    frames = (scans[t, c][z] for t, _, z, c in indices)
+    events = camera_events(
+        [(stage["x_pos"], stage["y_pos"], stage["z_pos"])],
+        CHANNELS_NM,
+        EXPOSURES_MS,
+        camera_calibration,
+        microscope,
+        mode=mode,
+        scan_step_um=step,
+        planes=sizes["z"],
+    )
+    frames = (scans[t, c][z] for t, _, z, c in product(*map(range, sizes.values())))
     path = save_acquisition(
         tmp_path / "series.ome.zarr",
         frames,
         events=events,
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
-        pixel_size_um=simulation_parameters["microscope"]["pixel_size_um"],
+        pixel_size_um=microscope["pixel_size_um"],
         acquisition_metadata={"acq_config": {"opm_mode": mode}},
     )
 
@@ -232,6 +236,7 @@ def test_saved_channel_time_series(
     ):
         assert record["event_index"] == dict(event.index)
         assert record["exposure_time"] == event.exposure / 1000
+        assert event.exposure == EXPOSURES_MS[event.index["t"]]
 
 
 @projection_settings
@@ -266,14 +271,15 @@ def test_saved_projection(
     assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
     assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
 
-    expected = capture(
-        sum_projection(
-            optical_volume, simulation_parameters["microscope"]["angle_deg"]
-        ),
+    summed = sum_projection(
+        optical_volume, simulation_parameters["microscope"]["angle_deg"]
+    )
+    expected = capture_scan(
+        (summed,),
         camera_calibration,
         exposure_ms=exposure_ms,
-        rng=xp.random.default_rng((round(exposure_ms * 1000), z, x)),
-    )
+        roi_zx=scene_roi[1],
+    )[0]
     stored = image["0"].to_tensorstore().read().result()
     assert stored.dtype == xp.uint16
     xp.testing.assert_array_equal(xp.asarray(stored), expected[None, None])

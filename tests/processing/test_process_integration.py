@@ -15,7 +15,6 @@ from tests.fixtures.optics import (
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
 )
-from useq import MDAEvent
 
 from opm_processing.dataio.acquisition import acquisition_stem
 from opm_processing.dataio.deconvolution import (
@@ -61,8 +60,8 @@ from opm_processing.simulation.metrics import (
     line_pair_dips,
     siemens_star_dips,
 )
-from opm_processing.simulation.optics import cartesian_scan, illumination_profile
-from opm_processing.simulation.saving import save_acquisition
+from opm_processing.simulation.optics import cartesian_scan
+from opm_processing.simulation.saving import camera_events, save_acquisition
 
 pytestmark = pytest.mark.integration
 
@@ -104,13 +103,9 @@ def acquisition_settings(exposures_ms, targets=GEOMETRIES):
 
 
 @pytest.fixture(scope="package")
-def illumination(profile, camera_calibration, simulation_parameters):
-    """Sample the known X profile at the camera pixel centers for both paths."""
-    width = camera_calibration.shape_yx[1]
-    pitch = simulation_parameters["microscope"]["pixel_size_um"]
-    x = (xp.arange(width) - (width - 1) / 2) * pitch
-    field = illumination_profile(x, width * pitch, profile, simulation_parameters)
-    return to_host(xp.broadcast_to(field, camera_calibration.shape_yx))
+def illumination(profile, illumination_fields):
+    """Provide the selected simulator field to the host processing API."""
+    return to_host(illumination_fields[profile])
 
 
 @pytest.fixture
@@ -129,31 +124,19 @@ def gain_acquisition(
     # Repeat exposures at the same detector position. Only time zero supplies the fit.
     sizes = {"t": 2, "p": 200 if mode == "projection" else 20}
     exposure_ms = PROJECTION_EXPOSURES_MS[0] if mode == "projection" else 10.0
-    daq = {"mode": mode, "current_channel": "488nm"}
     if mode != "projection":
         sizes["z"] = 10
-        daq["scan_axis_step_um" if mode == "stage" else "image_mirror_step_um"] = step
     sizes["c"] = 1
-    events = []
-    for indices in product(*map(range, sizes.values())):
-        index = dict(zip(sizes, indices, strict=True))
-        x = -index["z"] * step if mode == "stage" else 0
-        events.append(
-            MDAEvent(
-                index=index,
-                exposure=exposure_ms,
-                metadata={
-                    "DAQ": daq,
-                    "Stage": {"x_pos": x, "y_pos": 0, "z_pos": 0},
-                    "Camera": {
-                        "offset": camera.offset_adu,
-                        "e_to_ADU": camera.electrons_per_adu,
-                        "read_noise_e": camera.read_noise_e,
-                    },
-                    "OPM": {"angle_deg": microscope["angle_deg"]},
-                },
-            )
-        )
+    events = camera_events(
+        [(0, 0, 0)] * sizes["p"],
+        [488],
+        [exposure_ms] * sizes["t"],
+        camera,
+        microscope,
+        mode=mode,
+        scan_step_um=step,
+        planes=sizes.get("z", 1),
+    )
     levels = xp.linspace(24, 240, sizes["p"])
     field = xp.asarray(illumination)
     rng = xp.random.default_rng(0)

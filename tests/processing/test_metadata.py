@@ -1,9 +1,11 @@
 """Read opm-v2 acquisition plans through the metadata loader used by process."""
 
+from dataclasses import replace
 from itertools import product, repeat
 from pathlib import Path
 
-# Load the writer once before pyfakefs intercepts its imports in every case.
+# Load the event planner and writer before pyfakefs intercepts their imports.
+import opm_v2.engine.setup_events
 import opm_v2.handlers.opm_data_handler  # noqa: F401
 import pytest
 import tensorstore as ts
@@ -16,12 +18,11 @@ from tests.fixtures.optics import (
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
 )
-from useq import MDAEvent
 
 from opm_processing.dataio.acquisition import ChannelMetadata
 from opm_processing.process import load_acquisition_metadata
 from opm_processing.simulation.backend import to_host, xp
-from opm_processing.simulation.saving import save_acquisition
+from opm_processing.simulation.saving import camera_events, save_acquisition
 
 pytestmark = pytest.mark.unit
 
@@ -63,10 +64,7 @@ def acquisition_path(fs_module, monkeypatch, request, experiment):
 def acquisition_plans(scans, exposures_ms):
     """Pair each stored wavelength with each exposure, alone and in two-channel scans."""
     channels = [((nm, ms),) for nm, ms in product(CHANNELS_NM, exposures_ms)]
-    channels.extend(
-        tuple(zip(CHANNELS_NM, times, strict=True))
-        for times in product(exposures_ms, repeat=len(CHANNELS_NM))
-    )
+    channels.extend(tuple((nm, ms) for nm in CHANNELS_NM) for ms in exposures_ms)
     for (mode, step), times, positions, plan in product(
         scans, (1, 2), (1, 2), channels
     ):
@@ -120,28 +118,29 @@ def iterative_layouts():
 
 def iterative_plans():
     """Exercise every iterative layout in each imaging mode."""
-    scan_channels = tuple(zip(CHANNELS_NM, EXPOSURES_MS, strict=True))
-    projection_channels = tuple((nm, PROJECTION_EXPOSURES_MS[0]) for nm in CHANNELS_NM)
     for mode, (layout, experiment, event) in product(
         ("mirror", "stage", "projection"), iterative_layouts()
     ):
         sizes = {"t": 2, "p": 2}
         step = None
-        channels = projection_channels
+        exposures = PROJECTION_EXPOSURES_MS
         if mode != "projection":
             sizes["z"] = 3
             step = SCAN_STEPS_UM[0]
-            channels = scan_channels
-        sizes["c"] = len(channels)
-        yield pytest.param(
-            mode,
-            step,
-            sizes,
-            channels,
-            experiment,
-            event,
-            id=f"{mode}-{layout}",
-        )
+            exposures = EXPOSURES_MS
+        sizes["c"] = len(CHANNELS_NM)
+        for ms in exposures:
+            yield pytest.param(
+                mode,
+                step,
+                sizes,
+                tuple((nm, ms) for nm in CHANNELS_NM),
+                experiment,
+                event,
+                id=f"{mode}-{layout}"
+                if ms == exposures[0]
+                else f"{mode}-{layout}-{ms}ms",
+            )
 
 
 @pytest.fixture
@@ -158,50 +157,27 @@ def saved_acquisition(
     event,
 ):
     """Write a uniform frame for each exposure in acquisition order."""
-    camera = camera_calibration
     microscope = simulation_parameters["microscope"]
-    daq = {"mode": mode}
-    opm = {"angle_deg": microscope["angle_deg"], "camera_XYstage_orientation": "normal"}
-    if mode == "stage":
-        daq["scan_axis_step_um"] = step
-        opm.update(
-            excess_scan_positions=1,
-            excess_scan_start_positions=1,
-            excess_scan_end_positions=1,
-        )
-    elif mode == "mirror":
-        daq["image_mirror_step_um"] = step
+    camera = replace(camera_calibration, shape_yx=uniform_frame.shape)
+    events = camera_events(
+        [(0, y, z) for y, z in POSITIONS_YZ[: sizes["p"]]],
+        [nm for nm, _ in channels],
+        [channels[0][1]] * sizes["t"],
+        camera,
+        microscope,
+        mode=mode,
+        scan_step_um=step,
+        planes=sizes.get("z", 1),
+        excess_frames=1 if mode == "stage" else 0,
+        camera_center_xy=(24 if mode == "stage" else 16, 4),
+    )
     configuration = {}
-    event_metadata = {}
     if experiment is not None:
         configuration["iterative_experiment"] = experiment
-        event_metadata[ITERATIVE_METADATA_KEY] = event
-    events = []
-    for indices in product(*map(range, sizes.values())):
-        index = dict(zip(sizes, indices, strict=True))
-        nm, ms = channels[index["c"]]
-        y, z = POSITIONS_YZ[index["p"]]
-        x = -index["z"] * step if mode == "stage" else 0
-        events.append(
-            MDAEvent(
-                index=index,
-                exposure=ms,
-                metadata={
-                    **event_metadata,
-                    "DAQ": {**daq, "current_channel": f"{nm}nm"},
-                    "Stage": {"x_pos": x, "y_pos": y, "z_pos": z},
-                    "Camera": {
-                        "camera_id": "ORCA-Fusion BT",
-                        "camera_center_x": 16,
-                        "exposure_ms": ms,
-                        "offset": camera.offset_adu,
-                        "e_to_ADU": camera.electrons_per_adu,
-                        "read_noise_e": camera.read_noise_e,
-                    },
-                    "OPM": opm,
-                },
-            )
-        )
+    for frame in events:
+        frame.metadata["Camera"]["camera_id"] = "ORCA-Fusion BT"
+        if experiment is not None:
+            frame.metadata[ITERATIVE_METADATA_KEY] = event
     enabled = {nm for nm, _ in channels}
     config = {
         "opm_mode": mode,
@@ -283,7 +259,11 @@ def test_acquisition_metadata(
     )
     assert metadata.pixel_size_um == microscope["pixel_size_um"]
     assert metadata.angle_deg == microscope["angle_deg"]
-    assert metadata.orientation_map == {"camera_XYstage_orientation": "normal"}
+    assert metadata.orientation_map == {
+        "camera_XYstage_orientation": "positive",
+        "camera_Zstage_orientation": "positive",
+        "camera_mirror_orientation": "positive",
+    }
     assert metadata.camera_name == "ORCA-Fusion BT"
     assert metadata.camera_roi_x_start == 16
     assert metadata.camera_offset == camera.offset_adu

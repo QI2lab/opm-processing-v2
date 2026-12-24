@@ -226,7 +226,7 @@ def camera_calibration(simulation_parameters):
     return Camera.from_config(simulation_parameters)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="package")
 def illumination_fields(simulation_parameters, camera_calibration):
     """Sample each simulator profile at the detector pixel centers."""
     from opm_processing.simulation.backend import xp

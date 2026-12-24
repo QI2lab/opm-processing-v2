@@ -14,12 +14,20 @@ from opm_processing.simulation.saving import save_simulation
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(scope="module")
+def camera_ramp(camera_calibration):
+    """Distinguish the recorded coordinates of every camera frame."""
+    height, width = camera_calibration.shape_yx
+    return xp.arange(height * width, dtype=xp.uint16).reshape(height, width)
+
+
 @pytest.mark.parametrize("mode", get_args(ScanMode))
 def test_save_simulation(
     tmp_path,
     lab_scene_factory,
     simulation_parameters,
     camera_calibration,
+    camera_ramp,
     optical_settings,
     exposure_ms,
     mode,
@@ -30,8 +38,7 @@ def test_save_simulation(
     scans, _, _ = scan_axes(scene, simulation_parameters, step)
     camera = camera_calibration
     height, width = camera.shape_yx
-    ramp = xp.arange(height * width, dtype=xp.uint16).reshape(height, width)
-    frames = ramp + xp.arange(len(scans), dtype=xp.uint16)[:, None, None]
+    frames = camera_ramp + xp.arange(len(scans), dtype=xp.uint16)[:, None, None]
     path = save_simulation(
         tmp_path / "scan.ome.zarr",
         to_host(frames),
@@ -72,18 +79,28 @@ def test_save_simulation(
         assert record["storage_index"] == [0, 0, i]
         assert record["exposure_time"] == exposure_ms / 1000
         event = record["event_metadata"]
-        assert event["DAQ"][step_key] == step
+        assert event["DAQ"][step_key] == (-step if mode == "stage" else step)
         assert event["DAQ"]["current_channel"] == f"{nm}nm"
+        assert event["DAQ"]["laser_powers"] == [
+            simulation_parameters["microscope"]["laser_powers_percent"][f"{nm}nm"]
+        ]
         assert event["DAQ"]["mode"] == mode
         assert (
             event["OPM"]["angle_deg"]
             == simulation_parameters["microscope"]["angle_deg"]
         )
+        assert event["Stage"]["physical_stage_command_um"] == {
+            "x": -scan if mode == "stage" else 0,
+            "y": 0,
+            "z": 0,
+        }
         assert event["Stage"]["x_pos"] == (-scan if mode == "stage" else 0)
         assert event["Camera"] == {
             "exposure_ms": exposure_ms,
             "camera_crop_x": width,
             "camera_crop_y": height,
+            "camera_center_x": 0 if mode == "stage" else width // 2,
+            "camera_center_y": 0 if mode == "stage" else height // 2,
             "offset": camera.offset_adu,
             "e_to_ADU": camera.electrons_per_adu,
             "read_noise_e": camera.read_noise_e,
@@ -97,17 +114,16 @@ def test_save_projection(
     lab_scene_factory,
     simulation_parameters,
     camera_calibration,
+    camera_ramp,
     optical_settings,
     exposure_ms,
 ):
     """Store one calibrated YX frame without a scan axis."""
     step, profile, nm = optical_settings
     camera = camera_calibration
-    height, width = camera.shape_yx
-    frame = xp.arange(height * width, dtype=xp.uint16).reshape(height, width)
     path = save_simulation(
         tmp_path / "projection.ome.zarr",
-        [to_host(frame)],
+        [to_host(camera_ramp)],
         lab_scene_factory("points"),
         simulation_parameters,
         wavelength_nm=nm,
@@ -130,9 +146,11 @@ def test_save_projection(
     assert record["storage_index"] == [0, 0]
     assert record["exposure_time"] == exposure_ms / 1000
     event = record["event_metadata"]
-    assert event["DAQ"] == {"mode": "projection", "current_channel": f"{nm}nm"}
+    assert event["DAQ"]["mode"] == "projection"
+    assert event["DAQ"]["current_channel"] == f"{nm}nm"
+    assert event["Stage"]["physical_stage_command_um"] == {"x": 0, "y": 0, "z": 0}
     assert event["Camera"]["offset"] == camera.offset_adu
     assert event["Camera"]["read_noise_e"] == camera.read_noise_e
     assert event["Camera"]["e_to_ADU"] == camera.electrons_per_adu
     recorded = root["0"].to_tensorstore().read().result()
-    xp.testing.assert_array_equal(xp.asarray(recorded), frame[None, None])
+    xp.testing.assert_array_equal(xp.asarray(recorded), camera_ramp[None, None])
