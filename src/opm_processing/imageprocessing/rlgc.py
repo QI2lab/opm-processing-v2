@@ -35,7 +35,6 @@ import gc
 import logging
 import math
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 
@@ -1448,38 +1447,6 @@ def _is_gpu_memory_error(exc: BaseException) -> bool:
     return "out of memory" in message or "oom" in message
 
 
-@contextmanager
-def _gpu_memory_budget(gpu_id: int) -> Iterator[None]:
-    """Bound default-pool allocations to physical device memory during an attempt.
-
-    Parameters
-    ----------
-    gpu_id : int
-        CUDA device used by the solver.
-
-    Yields
-    ------
-    None
-        Device state and FFT workspaces use the available physical memory,
-        including this process's reusable allocations. Respect a caller's tighter
-        limit and restore it on success or failure. This makes
-        allocation fallback effective on systems that otherwise spill into shared
-        GPU memory instead of raising an allocation error.
-    """
-    with cp.cuda.Device(gpu_id):
-        pool = cp.get_default_memory_pool()
-        original_limit = pool.get_limit()
-        free_bytes, total_bytes = cp.cuda.runtime.memGetInfo()
-        budget = max(1, min(total_bytes, free_bytes + pool.total_bytes()))
-        if original_limit:
-            budget = min(budget, original_limit)
-        pool.set_limit(size=budget)
-        try:
-            yield
-        finally:
-            pool.set_limit(size=original_limit)
-
-
 def _chunked_rlgc_once(
     image: np.ndarray,
     psf: np.ndarray,
@@ -2027,7 +1994,7 @@ def rlgc(
                     attempted_crop_scan,
                     crop_scan,
                 )
-            with _gpu_memory_budget(gpu_id):
+            with cp.cuda.Device(gpu_id):
                 output = _chunked_rlgc_once(
                     image=image_arr,
                     psf=psf,
