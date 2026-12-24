@@ -280,20 +280,20 @@ def _sensor_axes(config: Mapping) -> tuple[xp.ndarray, xp.ndarray]:
 
 
 def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueSRX:
-    """Cover the fluorescent specimen with one centered sweep shared by all ROIs."""
+    """Plan one centered sweep for all ROIs with a margin in µm at each end."""
     p = config["microscope"]
     theta = xp.deg2rad(p["angle_deg"])
     row_um, x_um = _sensor_axes(config)
 
-    # X does not affect where the sheet crosses a voxel. Project each occupied
-    # ZY location relative to every tile center whose Cartesian field contains it.
+    # Project occupied ZY positions relative to each ROI that contains them.
     k, j = xp.nonzero(scene.occupied_zy())
     z = scene.axes_zyx_um.z[k, None, None] - scene.roi_z_um[:, None]
     y = scene.axes_zyx_um.y[j, None, None] - scene.roi_y_um
     depth, height, _ = scene.roi_size_zyx_um
     inside = (xp.abs(z) <= depth / 2) & (xp.abs(y) <= height / 2)
     crossings = CartesianZYX(z, y, 0.0).to_oblique(theta).s
-    half_scan = xp.abs(crossings[inside]).max() + p["psf_half_extent_zyx_um"][1]
+    # Add the margin before rounding outward to whole scan steps.
+    half_scan = xp.abs(crossings[inside]).max() + p["scan_margin_um"]
     scans = centered_axis(half_scan, scan_step_um)
     return ObliqueSRX(scans, row_um, x_um)
 

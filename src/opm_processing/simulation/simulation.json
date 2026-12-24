@@ -14,6 +14,7 @@
     "o3_focal_length_mm": 5.0,
     "o3_tube_lens_mm": 200.0,
     "scan_step_um": 0.4,
+    "scan_margin_um": 1.2,
     "angle_deg": 30.0,
     "laser_powers_percent": {"488nm": 10.0, "637nm": 25.0},
     "numerical_aperture": 1.35,

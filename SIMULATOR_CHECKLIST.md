@@ -35,11 +35,15 @@ Keep the [opm-v2 coordinate transforms](src/opm_processing/simulation/coordinate
 For tilt θ, the scan and detector row coordinates are
 `s = y − z cot θ` and `r = z / sin θ`. X is unchanged.
 
-- [ ] [`scan_axes()`](src/opm_processing/simulation/optics.py#L282)
-  takes its 1.2 µm scan margin from the Cartesian reference PSF's Y extent.
-  Name the scan margin independently and preserve its value. Keep the reference
-  PSF extent and the 7.85 µm OPM response half-extent distinct in
-  [the configuration](src/opm_processing/simulation/simulation.json#L20).
+- [x] [`scan_axes()`](src/opm_processing/simulation/optics.py#L282) adds
+  [`microscope.scan_margin_um`](src/opm_processing/simulation/simulation.json#L17)
+  (1.2 µm per end) before rounding outward to whole scan steps. The Cartesian
+  PSF extent and the 7.85 µm OPM response half-extent remain independent.
+
+GPU checks matched the scan, row and X axes from `d5213c8` exactly for all
+five scenes at 0.4, 0.8 and 1.2 µm. Varying either optical extent left all
+15 grids unchanged. Increasing the margin by one step added one plane per
+end to the line-pair scan at each spacing.
 
 ## 3. Illumination and optical propagation
 
