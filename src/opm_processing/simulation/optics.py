@@ -159,6 +159,43 @@ def cartesian_point_response(
     return _bin_response(planes(), len(z), config)
 
 
+def _point_voxels(axes: CartesianZYX, center_xyz_um: xp.ndarray) -> CartesianZYX:
+    """Return the two laboratory samples bracketing the emitter on each axis."""
+    return CartesianZYX(
+        *(
+            axis[axis.searchsorted(c, side="right") - 1 + xp.arange(2)]
+            for axis, c in zip(axes, center_xyz_um[::-1], strict=True)
+        )
+    )
+
+
+def _point_indices(
+    grid: ObliqueSRX,
+    support: ObliqueSRX,
+    source: CartesianZYX,
+    z_offset: ObliqueSRX,
+    pitch: float,
+) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+    """Select the shifted response and one interpolation cell on each side."""
+    scans, rows, columns = grid
+    hs, hr, hx = support
+    ds = hs[1] - hs[0]
+    # Increasing Z moves the crossing to smaller scan coordinates.
+    s_min, s_max = source.y + z_offset.s[::-1]
+    r_min, r_max = z_offset.r
+    k, i = xp.nonzero(
+        (rows >= r_min + hr[0] - pitch)
+        & (rows <= r_max + hr[-1] + pitch)
+        & (scans[:, None] >= s_min + hs[0] - ds)
+        & (scans[:, None] <= s_max + hs[-1] + ds)
+    )
+    (j,) = xp.nonzero(
+        (columns >= source.x[0] + hx[0] - pitch)
+        & (columns <= source.x[1] + hx[-1] + pitch)
+    )
+    return k, i, j
+
+
 def point_photon_rates(
     scene: LabScene,
     config: Mapping,
@@ -175,44 +212,32 @@ def point_photon_rates(
     """
     axis, psf, total = response
     p = config["microscope"]
-    hs, hr, hx = _response_axes(p, axis)
+    support = _response_axes(p, axis)
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
-    scans, rows, columns = scan_axes(scene, config, scan_step_um)
-    ds = hs[1] - hs[0]
+    grid = scan_axes(scene, config, scan_step_um)
     scale = fields.opm_photon_scale(config, total)
 
     for center in scene.centers_xyz_um:
-        z, y, x = (
-            axis[axis.searchsorted(c, side="right") - 1 + xp.arange(2)]
-            for axis, c in zip(scene.axes_zyx_um, center[::-1], strict=True)
-        )
+        source = _point_voxels(scene.axes_zyx_um, center)
+        z_offset = CartesianZYX(source.z, 0.0, 0.0).to_oblique(theta)
+        k, i, j = _point_indices(grid, support, source, z_offset, pitch)
         # Keep this emitter's mass separate even when two points share a voxel.
-        density = point_sources((z, y, x), (center,))
-        lateral = illumination_profile(x, scene.roi_size_zyx_um[2], profile, config)
-
-        # Include the full shifted response and interpolation to the adjacent zero cell.
-        origin = CartesianZYX(z, 0.0, 0.0).to_oblique(theta)
-        s_min, s_max = y + origin.s[::-1]
-        r_min, r_max = origin.r
-        k, i = xp.nonzero(
-            (rows >= r_min + hr[0] - pitch)
-            & (rows <= r_max + hr[-1] + pitch)
-            & (scans[:, None] >= s_min + hs[0] - ds)
-            & (scans[:, None] <= s_max + hs[-1] + ds)
-        )
-        (j,) = xp.nonzero(
-            (columns >= x[0] + hx[0] - pitch) & (columns <= x[1] + hx[-1] + pitch)
+        density = point_sources(source, (center,))
+        lateral = illumination_profile(
+            source.x, scene.roi_size_zyx_um[2], profile, config
         )
         rate = xp.zeros((len(k), len(j)), dtype=xp.float64)
         for a, b, c in xp.ndindex(2, 2, 2):
             offsets = ObliqueSRX(
-                scans[k, None] - y[b] - origin.s[a],
-                rows[i, None] - origin.r[a],
-                columns[j] - x[c],
+                grid.s[k, None] - source.y[b] - z_offset.s[a],
+                grid.r[i, None] - z_offset.r[a],
+                grid.x[j] - source.x[c],
             )
             blur = fields._o3_plane(psf, offsets, p)
-            image = illuminated_point(blur, y[b], z[a], scans[k], nm, config)
+            image = illuminated_point(
+                blur, source.y[b], source.z[a], grid.s[k], nm, config
+            )
             rate += density[a, b, c] * lateral[c] * image
         yield (k[:, None], i[:, None], j), rate * scale
 
