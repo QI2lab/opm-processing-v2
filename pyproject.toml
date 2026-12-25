@@ -49,15 +49,14 @@ dependencies = [
 processing = [
     "basicpy @ git+https://github.com/QI2lab/BaSiCPy.git@main",
     "cmap",
-    "imagecodecs",
+    "imagecodecs>=2026.11.11",
     "matplotlib",
     "napari[pyqt]",
     "napari-ome-zarr>=0.9.0",
     "napari-plugin-engine",
     "numba",
-    "prysm>=0.21.1,<0.22",
     "psutil",
-    "psfmodels",
+    "pyotf @ git+https://github.com/QI2lab/pyotf.git@3dad4552930e7034c5a526066694d9989d21ad38",
     "pyyaml",
     "rich",
     "ryomen",
@@ -76,6 +75,15 @@ gpu = [
     "opm-processing-v2[processing]",
     "cucim-cu12==26.6.*; sys_platform == 'linux'",
     "cupy-cuda12x[ctk]>=14.1.1",
+]
+
+simulation = [
+    "pyotf @ git+https://github.com/QI2lab/pyotf.git@3dad4552930e7034c5a526066694d9989d21ad38",
+    "ryomen",
+    "scipy",
+    "ome-writers[tensorstore] @ git+https://github.com/pymmcore-plus/ome-writers@3f4e14332a44b6970d69c5fb555325dfbb35ceb6",
+    "pymmcore-plus @ git+https://github.com/pymmcore-plus/pymmcore-plus@d811ae9f53daf5cb495b6b94a6815d201d7adfd0",
+    "useq-schema @ git+https://github.com/pymmcore-plus/useq-schema@f35fc7a5ea7c4729cda712556c271a5195b17d3d",
 ]
 
 [tool.uv.sources]
@@ -106,20 +114,26 @@ docs = [
 ]
 # Keep the GPU extra selected during ordinary sync/run on CUDA workstations.
 gpu = ["opm-processing-v2[gpu]; sys_platform == 'win32' or sys_platform == 'linux'"]
+simulator = [
+    "opm-processing-v2[simulation]",
+    "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165",
+]
+test = [{ include-group = "simulator" }]
 dev = [
-    # Runtime subset needed by opm-v2's actual acquisition writer in tests.
-    # Install opm-v2 itself without microscope-control dependencies; see tests/CONTRIBUTING.md.
-    "ome-writers[tensorstore] @ git+https://github.com/pymmcore-plus/ome-writers@bac0f391eeadc1083b70cbafb2e5efd3e7075df9",
-    "pymmcore-plus @ git+https://github.com/pymmcore-plus/pymmcore-plus@70d330d57c97d5936e4aa8efefcab6bb161c0030",
-    "useq-schema>=0.9.2",
+    { include-group = "test" },
     "ipython",
+    "numba",
     "pdbpp",  # https://github.com/pdbpp/pdbpp
+    "psutil",
     "pytest",
     "pytest-cov",
     "prek==0.5.5",
     "rich",  # https://github.com/Textualize/rich
     "ruff==0.16.6",
     "pyfakefs==6.2.0",
+    "ryomen",
+    "tifffile",
+    "tqdm",
 ]
 
 [project.urls]
@@ -177,6 +191,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers -p no:cacheprovider -p fakefs"
 log_level = "INFO"
 markers = [
+    "simulation_input: declare saved acquisitions needed by a parameterized case",
     "unit: isolated numerical or decision behavior with an independent expected result",
     "integration: interacting processing and storage components with independently checked outputs",
     "cpu: correctness tests using CPU execution",
@@ -185,6 +200,8 @@ markers = [
 filterwarnings = [
     "error",
     "ignore:CUDA path could not be detected.*:UserWarning:cupy._environment",
+    "default:cupyx.jit.rawkernel is experimental.*:FutureWarning:cupyx.jit._interface",
+    "default:Setting the shape on a NumPy array has been deprecated.*:DeprecationWarning:cupy._padding.pad",
     # cuCIM's vendored padding still assigns ndarray.shape under NumPy 2.5.
     "ignore:Setting the shape on a NumPy array has been deprecated.*:DeprecationWarning:cucim.skimage._vendored.pad",
     "ignore::pydantic.warnings.PydanticDeprecatedSince20",

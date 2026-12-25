@@ -89,7 +89,7 @@ def plan_split_stage_coordinate_repair(
     Parameters
     ----------
     root : str or pathlib.Path
-        Primary directory containing the raw acquisition and saved physical plans.
+        Primary directory containing the raw acquisition.
     additional_roots : sequence of str or pathlib.Path
         Explicit additional directories containing processed data or its journal.
 
@@ -227,7 +227,6 @@ def plan_split_stage_coordinate_repair(
         for path in (
             *directory.glob("*_fused.ome.tif"),
             *directory.glob("*_fused.ome.tiff"),
-            *directory.glob("ao_overview*"),
             directory / "roi_exports",
         )
         if path.exists()
@@ -335,10 +334,6 @@ def plan_split_stage_coordinate_repair(
     for path in sorted(source_dependencies):
         if path.is_file():
             remember(path)
-    ao_root = primary / f"{source.name.removesuffix('.zarr')}_ao_grid_results"
-    for name in ("exp_stage_positions.json", "ao_stage_positions.json"):
-        for path in sorted(ao_root.glob(f"time_*_z_*_ao_grid_results/{name}")):
-            remember(path)
     acquisition = inspect_acquisition(source)
     if (
         acquisition.mode != "stage"
@@ -395,12 +390,6 @@ def plan_split_stage_coordinate_repair(
             np.add(uniform_offset, (0.5 * (averaging - 1) * pixel, 0, 0))
         )
     )
-    physical = base._physical_plan(primary, source, positions)
-    if physical:
-        physical["physical_stage_plan_source"] = [
-            str((primary / value).resolve())
-            for value in physical["physical_stage_plan_source"]
-        ]
     coordinate_metadata = {
         "version": STAGE_COORDINATE_VERSION,
         "stage_axes": ["z", "x", "y"],
@@ -415,7 +404,6 @@ def plan_split_stage_coordinate_repair(
         "image_origin_reference": "recorded-stage-plus-local-ngff-translation",
         "camera_reference": "first-stored-detector-pixel",
         "stage_position_reference": "recorded-acquisition-frame-coordinates",
-        **physical,
     }
     t, c = acquisition.index_sizes["t"], acquisition.index_sizes["c"]
     for suffix, store in stores.items():
@@ -644,7 +632,6 @@ def plan_split_stage_coordinate_repair(
             "current fused artifacts are identified by explicit journal ownership",
             "unowned same-named duplicates are excluded from metadata writes",
             "one common translation preserves pixels and pairwise correlation measurements",
-            "planned physical stage coordinates remain distinct from normalized frame coordinates",
         ],
         files=[changes[key] for key in sorted(changes)],
         read_dependencies=[dependencies[key] for key in sorted(dependencies)],

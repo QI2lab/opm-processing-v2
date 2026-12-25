@@ -10,14 +10,31 @@ native planar acquisitions follow the planar processing path.
 uv run process "/path/to/acquisition" --deconvolve --flatfield-correction --output "/path/to/processed"
 ```
 
+To process acquisitions recursively beneath a parent folder, add `--batch`:
+
+```bash
+uv run process "/path/to/parent" --batch --deconvolve --flatfield-correction --resume
+```
+
+The same options apply to each acquisition in sorted folder order. Runs are
+sequential, and traversal skips Zarr contents and processed stores. With
+`--output`, the source folder tree is mirrored beneath the output directory;
+otherwise each acquisition uses its normal output location.
+
 Camera calibration runs before optional illumination correction and
-deconvolution. `--flatfield-correction` estimates or reuses illumination fields.
-For each channel, the correction is the pixelwise maximum of the estimated
-stage-Z fields and is shared across all depths and timepoints. This prevents
-sample-free camera regions at one depth from imposing a separate correction
-on that depth. Depths excluded by signal selection do not contribute; channels
-without selected signal use a unity field. Saved flatfields contain one field
-per channel. Cached fields from the older per-depth estimator are re-estimated.
+deconvolution. With `--flatfield-correction`, each new field runs BaSiC
+`autotune()` followed by `fit()` with the selected parameters. Processing
+replaces older fixed-smoothness calibrations and reuses matching tuned files.
+
+For multi-ROI mirror sweeps, each raw mirror position and channel uses the
+matching frame from every acquisition ROI at time zero. Each completed field
+is written in ZCYX order to a temporary TIFF. The pipeline publishes
+`<stem>_flatfield.ome.tif` once all fields succeed.
+
+Stage scans, projections and single-ROI sweeps share one field per channel
+across depths. A channel explicitly excluded by the signal mask keeps a unity
+field. Each selected fit requires at least two nonempty images. All timepoints
+use the same calibration.
 
 To launch processing before acquisition finishes without a precomputed
 illumination file, add `--live-wait` alongside `--flatfield-correction` and
@@ -25,15 +42,14 @@ pass the acquisition directory. The command waits for completion before
 estimating illumination or processing images. See the
 [live acquisition guide](live.md#wait-for-completion-before-processing).
 
-`--deconvolve` uses GPU RLGC; channel-ordered PSFs can be supplied with repeated
-`--decon-psf-paths` options. Otherwise theoretical PSFs use the qi2lab silicone
-objective defaults and channel wavelengths; recorded PSF calibration overrides
-these defaults. Combined channels such as `561 + 637` use the longest wavelength
-for their single PSF. As-acquired stores need no processing-specific PSF metadata.
-With deconvolution, camera-calibrated detector estimates retain their precision
-during splitting, and flatfield and detector-gain responses enter the solver's
-measurement model. Without deconvolution, correction still divides the
-calibrated floating-point image by these responses before deskewing.
+`--deconvolve` uses GPU RLGC. Supply measured PSFs in channel order with repeated
+`--decon-psf-paths` options. Otherwise the simulator's pyOTF relay generates
+the response at the light-sheet waist. Recorded emission wavelengths override
+the channel approximation for detection. Combined channels such as `561 + 637`
+use the longest wavelength for their single PSF. As-acquired stores need no
+processing-specific PSF metadata.
+Camera correction applies the detector gain. Illumination correction divides
+the calibrated image by the flatfield before optional RLGC and deskewing.
 
 The default saved pixels are clipped uint16 values. `--save-float32` retains
 fractional calibrated intensities. `--z-downsample-level` controls the integer

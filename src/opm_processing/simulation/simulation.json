@@ -1,0 +1,101 @@
+{
+  "microscope": {
+    "fine_spacing_um": 0.05,
+    "sensor_pixel_um": 6.5,
+    "o1_focal_length_mm": 2.0,
+    "o1_tube_lens_mm": 200.0,
+    "dm_input_lens_mm": 400.0,
+    "dm_output_lens_mm": 400.0,
+    "o2_tube_lens_mm": 357.0,
+    "o2_focal_length_mm": 5.0,
+    "o2_refractive_index": 1.0,
+    "o2_na": 0.95,
+    "o3_na": 1.0,
+    "o3_focal_length_mm": 5.0,
+    "o3_tube_lens_mm": 200.0,
+    "scan_step_um": 0.4,
+    "scan_margin_um": 1.2,
+    "angle_deg": 30.0,
+    "laser_powers_percent": {"488nm": 10.0, "637nm": 25.0},
+    "numerical_aperture": 1.35,
+    "opm_response_half_extent_um": 7.85,
+    "psf_half_extent_zyx_um": [
+      2.4,
+      1.2,
+      1.2
+    ],
+    "camera": {
+      "read_noise_e": 1.6,
+      "electrons_per_adu": 0.24,
+      "offset_adu": 100.0,
+      "bit_depth": 16
+    },
+    "refractive_index": 1.4
+  },
+  "specimens": {
+    "line-pairs": {
+      "half_extent_zyx_um": [
+        2.6,
+        2.7,
+        7.4
+      ],
+      "features": {
+        "gaps_um": [
+          0.15,
+          0.23,
+          0.35,
+          0.53,
+          0.8,
+          1.2
+        ],
+        "pair_gap_um": 1.8,
+        "length_um": 2.4,
+        "diameter_um": 0.1,
+        "voxel_samples": 3
+      }
+    },
+    "sphere": {
+      "half_extent_zyx_um": [
+        7.9,
+        6.7,
+        6.7
+      ],
+      "features": {
+        "diameter_um": 10.0,
+        "tube_diameter_um": 1.0,
+        "meridians": 12
+      }
+    },
+    "siemens-star": {
+      "half_extent_zyx_um": [
+        2.6,
+        12.8,
+        12.8
+      ],
+      "features": {
+        "radius_um": 12.8,
+        "thickness_um": 0.35,
+        "cycles": 100,
+        "center_radius_fraction": 0.16572815184059708
+      }
+    }
+  },
+  "camera_shape_yx": [
+    256,
+    1900
+  ],
+  "lab_scenes": {
+    "point_count": 32,
+    "point_seed": 51,
+    "sphere_seed": 51,
+    "roi_count_zyx": [2, 2, 4],
+    "overlap_zyx": [0.1, 0.1, 0.1]
+  },
+  "optics": {
+    "source_rate_per_ms": 10000,
+    "illumination_na": 0.3,
+    "edge_fraction": 0.25,
+    "dip_depth": 0.5,
+    "dip_fwhm_fraction": 0.2
+  }
+}

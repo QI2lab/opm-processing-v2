@@ -1,791 +1,368 @@
-"""Physical specimens and shared production optics for reconstruction."""
+"""Shared simulation settings and complete scans for each target and ROI."""
 
-import json
-from dataclasses import dataclass, replace
-from functools import lru_cache, partial
-from pathlib import Path
-from types import SimpleNamespace
+from __future__ import annotations
+
+from collections import defaultdict
+from functools import cache
+from itertools import product
+from types import MappingProxyType
+from typing import get_args
 
 import numpy as np
 import pytest
+from opm_v2.utils.metadata_serialization import json_metadata
 
-from opm_processing.imageprocessing.opmpsf import centered_sensor_axes
-from tests.simulation.forward_model import (
-    Acquisition,
-    Microscope,
-    camera_psf,
-    emission_psf,
-    forward_model,
+from opm_processing.simulation import (
+    load_config,
+    projection_step_um,
+    simulate_acquisitions,
 )
-from tests.simulation.objects import deposit_point
-from tests.simulation.scenes import OpticalScene, freeze_metadata
+from opm_processing.simulation.backend import xp
+from opm_processing.simulation.camera import Camera, ScanMode, capture_scan
+from opm_processing.simulation.lab_scene import Target, make_lab_scene, scene_layout
+from opm_processing.simulation.optics import (
+    cartesian_projection,
+    cartesian_scan,
+    render_scan,
+)
+from opm_processing.simulation.scan import (
+    Profile,
+    cartesian_reference_grid,
+    illumination_profile,
+)
+
+GEOMETRIES = get_args(Target)
+CHANNELS_NM = (488, 637)
+PROFILES = get_args(Profile)
+SCAN_STEPS_UM = (0.4, 0.8, 1.2)
+EXPOSURES_MS = (0.5, 10.0)
+PROJECTION_EXPOSURES_MS = (0.5,)
 
 
-@dataclass(frozen=True)
-class CameraObservation:
-    """One immutable optical scene and its independent detector observation."""
+def freeze_metadata(value):
+    """Protect cached physical metadata without sharing mutable lists or mappings."""
+    if isinstance(value, dict):
+        return MappingProxyType(
+            {key: freeze_metadata(item) for key, item in value.items()}
+        )
+    if isinstance(value, (tuple, list)):
+        return tuple(freeze_metadata(item) for item in value)
+    if isinstance(value, np.ndarray):
+        value.setflags(write=False)
+    return value
 
-    ground_truth: OpticalScene
-    microscope: Microscope
-    expectation: np.ndarray
-    raw: np.ndarray
+
+PARAMETERS = freeze_metadata(load_config())
+SCENE_POSITIONS = {
+    name: tuple(xp.ndindex(scene_layout(name, PARAMETERS)["roi_count_zyx"]))
+    for name in GEOMETRIES
+}
 
 
-@dataclass(frozen=True)
-class AnalyticalCameraField:
-    """Known analytical concentration on an immutable physical Cartesian grid."""
+def roi_case(target, roi, label):
+    """All ROIs for a target share one acquisition."""
+    return pytest.param(
+        (target, roi), id=label, marks=pytest.mark.simulation_input(target=target)
+    )
 
-    axes: tuple[np.ndarray, ...]
-    field: np.ndarray
-    shape: tuple[int, int, int]
-    center: tuple[float, float, float]
+
+def input_cases(**axes):
+    """Use the same parameter values for each test and its acquisition plan."""
+    return [
+        pytest.param(
+            *values,
+            marks=pytest.mark.simulation_input(**dict(zip(axes, values, strict=True))),
+        )
+        for values in product(*axes.values())
+    ]
+
+
+point_roi = pytest.mark.parametrize(
+    "scene_roi", [roi_case("points", (0, 0, 0), "points")], indirect=True
+)
+scan_modes = pytest.mark.parametrize("mode", input_cases(mode=get_args(ScanMode)))
+
+
+def acquisition_name(target, settings, exposure_ms, mode, *, gain=False):
+    """Name a simulator store consistently for generation and reuse."""
+    step, profile, nm = settings
+    suffix = "_column-gain" if gain else ""
+    return f"{target}_{profile}_{nm}nm_{step}um{suffix}_{exposure_ms}ms_{mode}.ome.zarr"
+
+
+def position_image(root, position):
+    """Open just the requested position in the recorded OME series order."""
+    count = root.attrs["opm_v2"]["index_sizes"]["p"]
+    if count == 1:
+        return root
+    series = root["OME"].ome_metadata().series
+    assert len(series) == count
+    return root[series[position]]
+
+
+def check_simulation_metadata(root, target, settings, exposure_ms, mode, config):
+    """Check the settings written by this acquisition."""
+    opm = root.attrs["opm_v2"]
+    recorded = opm["configuration"]
+    scan_step, profile, nm = settings
+    expected = json_metadata(config)
+    expected["microscope"]["scan_step_um"] = scan_step
+    assert recorded["simulation"] == expected
+    assert recorded["target"] == target
+    assert recorded["profile"] == profile
+    assert recorded["acq_config"]["opm_mode"] == mode
+    assert opm["index_sizes"]["p"] == len(SCENE_POSITIONS[target])
+    image = position_image(root, 0)
+    if mode != "projection":
+        scale = image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale
+        assert scale[2] == scan_step
+    event = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
+    assert event["DAQ"]["current_channel"] == f"{nm}nm"
+    assert event["Camera"]["exposure_ms"] == exposure_ms
 
 
 @pytest.fixture(scope="session")
 def simulation_parameters():
-    """Load the shared physical acquisition and specimen configuration."""
-    return freeze_metadata(
-        json.loads(
-            (Path(__file__).resolve().parent / "configs/simulation.json").read_text()
+    """Share the same configuration used to enumerate the mosaic positions."""
+    return PARAMETERS
+
+
+def scan_input(target, step, profile, nm, ms, mode):
+    """Group requested exposures by acquisition mode and optical setup."""
+    yield (target, (step, profile, nm), mode), ms
+
+
+_OUTPUTS = pytest.StashKey[dict]()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Batch only the acquisition requests explicitly marked on selected cases."""
+    requested = defaultdict(set)
+    for item in items:
+        case = {}
+        for mark in item.iter_markers("simulation_input"):
+            case.update(mark.kwargs)
+        plan = case.pop("plan", None)
+        if plan is not None:
+            for key, output in plan(**case):
+                requested[key].add(output)
+    config.stash[_OUTPUTS] = {
+        key: frozenset(outputs) for key, outputs in requested.items()
+    }
+
+
+@pytest.fixture(scope="session")
+def acquisition_paths(tmp_path_factory):
+    """Share only acquisitions generated in this pytest session."""
+    directory = tmp_path_factory.mktemp("simulation")
+
+    def paths(target, settings, mode, exposures, *, gain=False):
+        files = {
+            ms: directory / acquisition_name(target, settings, ms, mode, gain=gain)
+            for ms in exposures
+        }
+        missing = {key: path for key, path in files.items() if not path.exists()}
+        return files, missing
+
+    return paths
+
+
+@pytest.fixture(scope="session")
+def saved_acquisitions(
+    pytestconfig, acquisition_paths, simulation_parameters, lab_scene_factory
+):
+    """Generate the selected camera outputs once for each optical setup."""
+    planned = pytestconfig.stash[_OUTPUTS]
+
+    def acquire(target, settings, exposure_ms, mode):
+        exposures = planned.get((target, settings, mode), frozenset()) | {exposure_ms}
+        files, missing = acquisition_paths(target, settings, mode, exposures)
+        if missing:
+            step, profile, nm = settings
+            simulate_acquisitions(
+                missing,
+                lab_scene_factory(target),
+                simulation_parameters,
+                mode=mode,
+                wavelength_nm=nm,
+                profile=profile,
+                scan_step_um=step,
+            )
+        return files[exposure_ms]
+
+    return acquire
+
+
+@pytest.fixture(scope="session")
+def lab_scene_factory(simulation_parameters):
+    """Keep only the current specimen across positions and optical settings."""
+    scene = None
+
+    def create(name):
+        nonlocal scene
+        if scene is not None and scene.kind == name:
+            return scene
+        scene = None  # Release the previous density before building the next one.
+        scene = make_lab_scene(name, simulation_parameters)
+        if isinstance(scene.density, np.ndarray):
+            scene.density.setflags(write=False)
+        return scene
+
+    return create
+
+
+@pytest.fixture(
+    scope="package",
+    params=[
+        roi_case(name, (z, y, x), f"{name}-z{z}-y{y}-x{x}")
+        for name in GEOMETRIES
+        for z, y, x in SCENE_POSITIONS[name]
+    ],
+)
+def scene_roi(request):
+    """Keep one complete 3D field in memory at a time."""
+    return request.param
+
+
+def optical_case(step, profile, nm, *, label=None):
+    """Attach the optical settings to the same parameter used by the renderer."""
+    return pytest.param(
+        (step, profile, nm),
+        id=label or f"{step}-{profile}-{nm}",
+        marks=pytest.mark.simulation_input(step=step, profile=profile, nm=nm),
+    )
+
+
+def optical_cases(steps):
+    """Pair each supported scan step with every profile and wavelength."""
+    return [
+        optical_case(step, profile, nm)
+        for step in steps
+        for profile in PROFILES
+        for nm in CHANNELS_NM
+    ]
+
+
+projection_settings = pytest.mark.parametrize(
+    "optical_settings", optical_cases((projection_step_um(),)), indirect=True
+)
+
+
+@pytest.fixture(scope="session", params=optical_cases(SCAN_STEPS_UM))
+def optical_settings(request):
+    """Use one wavelength for both excitation and emission in each scan."""
+    return request.param
+
+
+@pytest.fixture(scope="module", params=input_cases(ms=EXPOSURES_MS))
+def exposure_ms(request):
+    """Select the camera integration time."""
+    return request.param
+
+
+@pytest.fixture(scope="package")
+def lab_scene(lab_scene_factory, scene_roi):
+    """Use the same specimen for the camera scan and the feature mask."""
+    return lab_scene_factory(scene_roi[0])
+
+
+@pytest.fixture(scope="package")
+def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
+    """Reuse one full fine-grid ROI across both exposures."""
+    step, profile, nm = optical_settings
+    return tuple(
+        render_scan(
+            lab_scene,
+            simulation_parameters,
+            wavelength_nm=nm,
+            profile=profile,
+            scan_step_um=step,
+            roi_zyx=scene_roi[1],
         )
+    )
+
+
+@pytest.fixture(scope="module")
+def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
+    """Digitize the complete ROI in optical plane order."""
+    return capture_scan(
+        optical_volume,
+        camera_calibration,
+        exposure_ms=exposure_ms,
+        roi_zyx=scene_roi[1],
     )
 
 
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
-    """Provide the camera calibration declared in the shared configuration."""
-    from tests.simulation.camera import Camera
-
-    return Camera(**simulation_parameters["microscope"]["camera"])
+    """Use the ORCA-Fusion BT readout calibration and sensor region."""
+    return Camera.from_config(simulation_parameters)
 
 
-@pytest.fixture(scope="session")
-def microscope_parameters(simulation_parameters, camera_calibration):
-    """Provide immutable microscope settings from the shared acquisition calibration."""
-    options = dict(simulation_parameters["microscope"], camera=camera_calibration)
-    options["psf_half_extent_zyx_um"] = tuple(options["psf_half_extent_zyx_um"])
-    return Microscope(**options)
-
-
-@pytest.fixture(scope="session")
-def independent_photon_scene_factory(microscope_parameters, simulation_parameters):
-    """Cache independent fine-grid scenes without retaining an entire parameter sweep."""
-    from tests.simulation.scenes import prepare_scene
-
-    @lru_cache(maxsize=2)
-    def build(kind="points", *, large=False, integration_scan_planes=None):
-        """Reuse physical scenes on the shared calibrated fine grid."""
-        specimen = simulation_parameters["specimens"][kind]
-        if large and kind == "line-pairs":
-            z, _, x = specimen["half_extent_zyx_um"]
-            length = simulation_parameters["large_scene"]["line_length_um"]
-            features = dict(specimen["features"])
-            if integration_scan_planes is not None:
-                integration = simulation_parameters["integration_line_pairs"]
-                z = max(
-                    z,
-                    simulation_parameters["specimens"]["points"]["half_extent_zyx_um"][
-                        0
-                    ],
-                )
-                if (
-                    integration_scan_planes
-                    == simulation_parameters["whole_scan_planes"]
-                ):
-                    # At feature Z=0, both endpoints and their full optical
-                    # support fit even the coarse camera's common scan range.
-                    length = integration["whole_line_length_um"]
-                # Two finite cylinders straddle actual X tile borders; scan
-                # subsampling cannot remove this independent border coverage.
-                x = integration["half_extent_x_um"]
-                features.update(
-                    pair_gap_um=integration["pair_gap_um"],
-                    offset_x_um=integration["offset_x_um"],
-                )
-            specimen = {
-                "half_extent_zyx_um": (
-                    z,
-                    length / 2 + microscope_parameters.psf_half_extent_zyx_um[1],
-                    x,
-                ),
-                "features": dict(features, length_um=length),
-            }
-        return prepare_scene(
-            kind,
-            microscope_parameters,
-            parameters=specimen,
-        )
-
-    return build
-
-
-@pytest.fixture(scope="session")
-def optical_camera_data(
-    microscope_parameters, simulation_parameters, independent_photon_scene_factory
-):
-    """Share immutable optical means independently of detector realizations."""
-
-    @lru_cache(maxsize=8)
-    def optical_data(
-        shape,
-        *,
-        kind="points",
-        large=False,
-        integration=False,
-        illumination_profile="uniform",
-        step=0.4,
-        geometry="oblique",
-        budget=None,
-    ):
-        """Reuse unit-exposure optics independently of electronic gain and noise."""
-        scene = independent_photon_scene_factory(
-            kind,
-            large=large,
-            integration_scan_planes=shape[0] if integration else None,
-        )
-        microscope = replace(microscope_parameters, scan_step_um=step)
-        expectation = forward_model(
-            scene.density,
-            Acquisition(
-                scene.axes,
-                shape,
-                geometry=geometry,
-                illumination_profile=illumination_profile,
-                illumination_half_width_um=scene.illumination_half_width_um,
-                camera_photon_budget=(
-                    tuple(simulation_parameters["photon_budgets"][0])
-                    if budget is None
-                    else budget
-                ),
-                output="expectation",
-            ),
-            microscope,
-        )
-        return scene, microscope, freeze_metadata(expectation)
-
-    return optical_data
-
-
-@pytest.fixture(scope="session")
-def simulated_camera(simulation_parameters, optical_camera_data):
-    """Cache native noisy fields while preserving acquired scan coordinates."""
-    from tests.simulation.camera import digitize
-
-    @lru_cache(maxsize=2)
-    def render(
-        shape=None,
-        *,
-        kind="points",
-        large=False,
-        integration=False,
-        illumination_profile="uniform",
-        step=0.4,
-        conversion=0.25,
-        geometry="oblique",
-        exposure=1.0,
-        seed=42,
-        budget=None,
-    ):
-        """Digitize the shared optical means with the requested detector seed."""
-        if not np.isfinite(exposure) or exposure < 0:
-            raise ValueError("Exposure must be finite and nonnegative")
-        if shape is None:
-            shape = (
-                simulation_parameters["whole_scan_planes"],
-                *simulation_parameters["camera_shape_yx"],
-            )
-        native_step = simulation_parameters["microscope"]["scan_step_um"]
-        if step > native_step:
-            factor = round(step / native_step)
-            if not np.isclose(step, factor * native_step, rtol=1e-6, atol=0):
-                raise ValueError(
-                    "Coarse camera sampling must select native scan planes"
-                )
-            native = render(
-                shape,
-                kind=kind,
-                large=large,
-                integration=integration,
-                illumination_profile=illumination_profile,
-                step=native_step,
-                conversion=conversion,
-                geometry=geometry,
-                exposure=exposure,
-                seed=seed,
-                budget=budget,
-            )
-            return CameraObservation(
-                ground_truth=native.ground_truth,
-                microscope=replace(native.microscope, scan_step_um=step),
-                expectation=native.expectation[::factor],
-                raw=native.raw[::factor],
-            )
-        scene, microscope, expectation = optical_camera_data(
-            shape,
-            kind=kind,
-            large=large,
-            integration=integration,
-            illumination_profile=illumination_profile,
-            step=step,
-            geometry=geometry,
-            budget=budget,
-        )
-        microscope = replace(
-            microscope,
-            camera=replace(microscope.camera, electrons_per_adu=conversion),
-        )
-        if exposure != 1:
-            expectation = freeze_metadata(expectation * exposure)
-        raw = digitize(expectation, microscope.camera, seed=seed)
-        return CameraObservation(
-            ground_truth=scene,
-            microscope=microscope,
-            expectation=expectation,
-            raw=freeze_metadata(raw),
-        )
-
-    return render
-
-
-@pytest.fixture(scope="session")
-def cartesian_registration_pair(
-    independent_photon_scene_factory, simulation_parameters
-):
-    """Observe known emitters on registration's orthogonal Cartesian ZYX grid.
-
-    Both acquisitions share one known emission dose and calibrated microscope.
-    Independent detector realizations avoid matching a reused camera-noise field.
-    """
-    from opm_processing.imageprocessing.camera import camera_correct
-    from tests.simulation.camera import digitize
-
-    @lru_cache(maxsize=4)
-    def optical_data(applied_shift):
-        """Reuse two immutable optical means at the prescribed physical shift."""
-        scene = independent_photon_scene_factory("points")
-        microscope = scene.microscope
-        shape = (
-            simulation_parameters["whole_scan_planes"],
-            *simulation_parameters["camera_shape_yx"],
-        )
-        spacing = np.array(
-            (
-                microscope.scan_step_um,
-                microscope.pixel_size_um,
-                microscope.pixel_size_um,
-            )
-        )
-        axes = centered_sensor_axes(shape, spacing)
-        dose = forward_model(
-            scene.density,
-            Acquisition(
-                scene.axes,
-                shape,
-                geometry="cartesian",
-                camera_photon_budget=(10000, 30),
-                output="object",
-            ),
-            microscope,
-        )
-        means = []
-        for displacement in (np.zeros(3), np.array(applied_shift)):
-            sensor_axes = tuple(
-                axis - shift * step
-                for axis, shift, step in zip(axes, displacement, spacing, strict=True)
-            )
-            mean = forward_model(
-                dose,
-                Acquisition(
-                    scene.axes,
-                    shape,
-                    sensor_axes=sensor_axes,
-                    geometry="cartesian",
-                    output="expectation",
-                ),
-                microscope,
-            )
-            means.append(mean)
-        return (
-            microscope.camera,
-            freeze_metadata(means),
-            freeze_metadata(-np.array(applied_shift)),
-        )
-
-    @lru_cache(maxsize=2)
-    def render(applied_shift, *, noise=True):
-        """Draw independent exposures and use production camera calibration."""
-        camera, means, expected = optical_data(applied_shift)
-        images = []
-        for index, mean in enumerate(means):
-            observed = (
-                camera_correct(
-                    digitize(mean, camera, seed=42 + index),
-                    camera.offset_adu,
-                    camera.electrons_per_adu,
-                )
-                if noise
-                else mean.astype(np.float32)
-            )
-            images.append(observed)
-        return (*freeze_metadata(images), expected)
-
-    return render
-
-
-@pytest.fixture(scope="session")
-def optical_psf(microscope_parameters):
-    """Share one immutable calibrated PSF between optical operator units."""
-    microscope = replace(
-        microscope_parameters,
-        fine_spacing_um=0.04,
-        psf_half_extent_zyx_um=(3.0, 2.0, 2.0),
-    )
-    psf, _ = camera_psf(microscope)
-    return freeze_metadata(psf.astype(np.float32))
-
-
-@pytest.fixture(scope="session")
-def ideal_photon_camera(camera_calibration):
-    """Use the shared camera digitizer for ideal, unsigned photon observations."""
-    return replace(
-        camera_calibration, read_noise_e=0, electrons_per_adu=1, offset_adu=0
-    )
-
-
-@pytest.fixture
-def camera_adc_case(
-    independent_photon_scene_factory,
-    mean,
-    noise,
-    full_model,
-    camera_calibration,
-    simulation_parameters,
-):
-    """Compare calibrated pixel draws with independent exact ADC moments."""
-    from tests.simulation.camera import digitize
-    from tests.simulation.camera_statistics import adc_moments
-
-    camera = replace(camera_calibration, read_noise_e=noise)
-    if full_model:
-        scene = independent_photon_scene_factory()
-        raw = forward_model(
-            scene.density,
-            Acquisition(
-                scene.axes,
-                (1, *simulation_parameters["camera_shape_yx"]),
-                exposure=0,
-                background_electrons=mean,
-                seed=637,
-            ),
-            replace(scene.microscope, camera=camera),
-        )
-    else:
-        raw = digitize(
-            np.full(1_000_000, float(mean)), camera, seed=637 if mean == 0 else 31
-        )
-    return SimpleNamespace(raw=raw, camera=camera, moments=adc_moments(mean, camera))
-
-
-@pytest.fixture
-def measured_psf_calibration(tmp_path, psf_format):
-    """Persist prescribed normalized calibration pixels through actual file writers."""
-    import tifffile
-
-    path = tmp_path / f"measured_psf.{psf_format}"
-    kernel = np.arange(1, 28, dtype=np.float32).reshape(3, 3, 3)
-    kernel /= kernel.sum()
-
-    write = (
-        partial(np.save, path)
-        if psf_format == "npy"
-        else partial(tifffile.imwrite, path, photometric="minisblack", metadata=None)
-    )
-    write(kernel)
-    return SimpleNamespace(path=path, kernel=kernel, write=write)
-
-
-@pytest.fixture
-def uniform_detector_scene(
-    microscope_parameters, uniform_optical_calibration, simulation_parameters
-):
-    """Form a uniform physical emitter field with the existing optical model."""
-
-    def create(projection=False):
-        """Fix the emission dose before applying detector sensitivity and noise."""
-        microscope = replace(
-            microscope_parameters,
-            fine_spacing_um=0.1,
-            scan_step_um=0.4,
-            quantum_efficiency=0.3,
-            camera=replace(microscope_parameters.camera, electrons_per_adu=0.5),
-        )
-        shape = (
-            1 if projection else simulation_parameters["whole_scan_planes"],
-            *simulation_parameters["camera_shape_yx"],
-        )
-        means = uniform_optical_calibration(
-            microscope,
-            shape,
-            geometry="cartesian" if projection else "oblique",
-            photon_budget=(12000 / microscope.quantum_efficiency, 0),
-        )
-        np.testing.assert_allclose(means, 12000, rtol=2e-5)
-        return SimpleNamespace(
-            microscope=microscope,
-            means=means,
-            shape=shape,
-        )
-
-    return create
-
-
-@pytest.fixture
-def uniform_response_case(scan_planes, detector_shape):
-    """Share prescribed constant fluorescence and an asymmetric detector response."""
-    from scipy import ndimage
-
-    response = np.broadcast_to(
-        np.tile(np.array((0.25, 0.5, 1, 2), np.float32), detector_shape[1] // 4),
-        detector_shape,
-    )
-    truth = np.full((scan_planes, *response.shape), 1200, np.float32)
-    psf = np.ones((1 if scan_planes == 1 else 3, 3, 3), np.float32)
-    psf /= psf.sum()
-    measured = ndimage.convolve(truth, psf, mode="reflect") * response
-    return SimpleNamespace(response=response, truth=truth, psf=psf, measured=measured)
-
-
-@pytest.fixture
-def uniform_detector_acquisition(
-    tmp_path,
-    opm_v2_acquisition_factory,
-    uniform_detector_scene,
-):
-    """Write a planar fluorescent acquisition with nonuniform detector sensitivity."""
-    from opm_processing.dataio.acquisition import ChannelMetadata
-    from opm_processing.process import write_flatfield
-    from tests.simulation.camera import digitize
-
-    scene = uniform_detector_scene(projection=True)
-    shape = scene.shape
-    response = np.broadcast_to(
-        np.repeat(np.array((0.25, 0.5, 1, 2), np.float32), shape[-1] // 4), shape[-2:]
-    ).copy()
-    # Detector sensitivity changes quantum efficiency after optical integration.
-    # Nominal QE .3 times the largest relative response remains below one.
-    assert scene.microscope.quantum_efficiency * response.max() < 1
-    means = scene.means * response
-    raw = digitize(means, scene.microscope.camera, seed=31)
-    assert raw.max() < np.iinfo(np.uint16).max
-    dataset = opm_v2_acquisition_factory(
-        raw[None, None, None],
-        name="uniform_detector",
-        mode="projection",
-        camera_offset=scene.microscope.camera.offset_adu,
-        camera_conversion=scene.microscope.camera.electrons_per_adu,
-        camera_read_noise_e=scene.microscope.camera.read_noise_e,
-        channels=(ChannelMetadata(0, "637", 637, 10, 10),),
-        scan_axis_step_um=scene.microscope.scan_step_um,
-        stage_positions_zxy=((0, 0, 0),),
-    )
-    write_flatfield(
-        tmp_path / "uniform_detector_flatfield.ome.tif",
-        response[None, None],
-        scene.microscope.pixel_size_um,
-    )
-    options = {
-        "deconvolve": True,
-        "flatfield_correction": True,
-        "save_float32": False,
-        "z_downsample_level": 1,
-        "max_projection": False,
-        "create_fused_max_projection": False,
-        "write_fused_max_projection_tiff": False,
-    }
-    return SimpleNamespace(
-        dataset=dataset,
-        scene=scene,
-        expectation=means,
-        options=options,
-        output=tmp_path / "uniform_detector_decon_projection.ome.zarr",
-    )
-
-
-@pytest.fixture(scope="session")
-def fine_optical_images(microscope_parameters):
-    """Blur a finite fluorescent object in physical space before sampling.
-
-    A Gaussian fluorophore density describes a smooth, finite-size bead, not
-    the optical PSF. The blur is the vectorial diffraction PSF. All three grids
-    use the same physical object, wavelength, support and photon-density units.
-    """
-    result = []
-    for spacing in (0.0575, 0.02875, 0.014375):
-        # Shared physical boundaries must also coincide across refinements;
-        # otherwise changes in zero-filled support masquerade as sampling error.
-        microscope = replace(
-            microscope_parameters,
-            fine_spacing_um=spacing,
-            psf_half_extent_zyx_um=(24 * 0.0575, 16 * 0.0575, 16 * 0.0575),
-        )
-        axes, psf = emission_psf(microscope, spacing)
-        z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-        center = (0.07, 0.11, -0.04)
-        sigma = 0.12
-        density = np.exp(
-            -sum(
-                (coord - origin) ** 2
-                for coord, origin in zip((x, y, z), center, strict=False)
-            )
-            / (2 * sigma**2)
-        ) / ((2 * np.pi) ** 1.5 * sigma**3)
-        image = forward_model(
-            density,
-            Acquisition(axes, output="irradiance"),
-            microscope,
-        )
-        result.append((axes, psf, image))
-    return freeze_metadata(result)
-
-
-@pytest.fixture(scope="session")
-def linear_camera_field():
-    """Known concentration ramp, with an even row count and shifted XYZ origin."""
-    axes = tuple(np.linspace(-5, 5, 101) for _ in range(3))
-    z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-    return AnalyticalCameraField(
-        axes=freeze_metadata(axes),
-        field=freeze_metadata(100 + 2 * x + 3 * y + 5 * z),
-        shape=(7, 12, 9),
-        center=(0.03, -0.12, 0.21),
-    )
-
-
-@pytest.fixture(scope="session")
-def quadratic_camera_field():
-    """Share a quadratic irradiance with a known trilinear interpolation bound."""
-    axes = tuple(np.arange(-40, 41) * 0.0025 for _ in range(3))
-    z, y, x = np.meshgrid(*axes, indexing="ij", sparse=True)
-    return AnalyticalCameraField(
-        axes=freeze_metadata(axes),
-        field=freeze_metadata(10 + 2 * x**2 + y**2 + z**2),
-        shape=(1, 1, 1),
-        center=(0, 0, 0),
-    )
-
-
-@pytest.fixture
-def discrete_optical_case(factor, nonuniform):
-    """Blur a prescribed positive 3D object for full and tiled operator units."""
-    from scipy import ndimage
-
-    scan, row, column = np.indices((31, 24, 26), dtype=float)
-    truth = (
-        100 + 50 * np.cos(scan / 3) ** 2 + 30 * np.sin((row + column) / 4) ** 2
-    ).astype(np.float32)
-    psf = np.arange(1, 28, dtype=np.float32).reshape(3, 3, 3)
-    psf /= psf.sum()
-    response = (
-        np.broadcast_to(np.linspace(0.3, 2, truth.shape[-1]), truth.shape[-2:])
-        if nonuniform
-        else np.ones(truth.shape[-2:])
-    )
-    boundary = "reflect" if factor is None else "constant"
-    expectation = ndimage.convolve(truth, psf, mode=boundary) * response
-    measured = expectation if factor is None else expectation[::factor]
-    return SimpleNamespace(
-        measured=measured.astype(np.float32),
-        psf=psf,
-        response=response,
-        truth=truth,
-        expectation=expectation,
-    )
-
-
-@pytest.fixture
-def production_psf_parameters(microscope_parameters):
-    """Provide explicit optical support and taper calibration for generated kernels."""
-    microscope = microscope_parameters
+@pytest.fixture(scope="package")
+def illumination_fields(simulation_parameters, camera_calibration):
+    """Sample each simulator profile at the detector pixel centers."""
+    shape = camera_calibration.shape_yx
+    width = shape[1]
+    pitch = simulation_parameters["microscope"]["pixel_size_um"]
+    x_um = (xp.arange(width) - (width - 1) / 2) * pitch
     return {
-        "lens": dict(microscope.psf_parameters, NA=microscope.numerical_aperture),
-        "skewed_depth_um": 0.0,
-        "projection_depth_um": 0.0,
-        "projection_nz": 3,
-        "projection_dz_um": microscope.fine_spacing_um,
-        "projection_nxy": 15,
-        "taper_sigma_px_3d": 4.0,
-        "taper_sigma_px_2d": 4.0,
-        "depth_scale_um": 100.0,
-        "depth_width_scale": 4.0,
-        "support_fwhms": 4.0,
-        "grid_oversampling": 2,
+        profile: xp.broadcast_to(
+            illumination_profile(x_um, width * pitch, profile, simulation_parameters),
+            shape,
+        )
+        for profile in PROFILES
     }
 
 
-@pytest.fixture(params=[(0.4, (5, 17, 17)), (1.2, (3, 17, 17))])
-def production_point_acquisition(
-    request, microscope_parameters, production_psf_parameters
-):
-    """Share production optics between fine-grid simulation and deconvolution.
-
-    Kernel probabilities are conditioned on the finite camera ROI. Unit-mass
-    normalization is fixed before sampling camera data and does not fit brightness.
-    An infinite taper width selects the untapered PSF used by this simulation.
-    """
-    from opm_processing.imageprocessing.opmpsf import generate_skewed_psf
-
-    step, shape = request.param
-    microscope = replace(
-        microscope_parameters,
-        scan_step_um=step,
-        pixel_samples=12,
-        psf_half_extent_zyx_um=(0.6, 2.2, 2.2),
+@pytest.fixture(scope="package")
+def cartesian_z_um(simulation_parameters, camera_calibration):
+    """Sample the Cartesian reference at the centers of paired Z planes."""
+    microscope = simulation_parameters["microscope"]
+    z_um, _, _ = cartesian_reference_grid(
+        (1, *camera_calibration.shape_yx),
+        microscope["pixel_size_um"],
+        microscope["scan_step_um"],
+        microscope["angle_deg"],
     )
-    expectations = []
-    for spacing in (0.02, 0.01):
-        axis = np.arange(-1, 2) * spacing
-        density = np.zeros((3, 3, 3))
-        deposit_point(density, (axis,) * 3, (0, 0, 0), 1)
-        expectations.append(
-            forward_model(
-                density,
-                Acquisition(
-                    (axis,) * 3,
-                    shape,
-                    output="expectation",
-                    camera_photon_budget=(1000, 0),
-                ),
-                replace(microscope, fine_spacing_um=spacing),
-            )
-        )
-    parameters = dict(production_psf_parameters, taper_sigma_px_3d=np.inf)
-    kernels = {}
-    for samples in (1, 2, 3):
-        kernel = generate_skewed_psf(
-            microscope.wavelength_um,
-            microscope.pixel_size_um,
-            step,
-            microscope.angle_deg,
-            parameters=dict(parameters, grid_oversampling=samples),
-        )
-        region = tuple(
-            slice((n - size) // 2, (n + size) // 2)
-            for n, size in zip(kernel.shape, shape, strict=True)
-        )
-        kernel = kernel[region]
-        kernels[samples] = kernel / kernel.sum()
-    return SimpleNamespace(
-        expectations=freeze_metadata(expectations),
-        kernels=freeze_metadata(kernels),
-    )
+    return z_um
 
 
-@pytest.fixture(scope="session")
-def noisy_scene_masks(microscope_parameters, independent_photon_scene_factory):
-    """Reuse fixed physical apertures independently of dose and illumination."""
-    from opm_processing.imageprocessing.opmpsf import (
-        camera_grid_center,
-        get_skewed_coords,
-        integrate_camera_pixels,
-    )
+@pytest.fixture(scope="package")
+def cartesian_capture(simulation_parameters, camera_calibration):
+    """Use an independent noise stream for the reference microscope."""
 
-    @lru_cache(maxsize=2)
-    def create(kind, shape, integration):
-        """Sample the original object and its finite optical support once."""
-        microscope = microscope_parameters
-        scene = independent_photon_scene_factory(
-            kind,
-            large=True,
-            integration_scan_planes=shape[0] if integration else None,
+    def capture(scene, exposure_ms, *, roi_zyx=(0, 0, 0), projection=False, **settings):
+        planes = cartesian_scan(
+            scene, simulation_parameters, roi_zyx=roi_zyx, **settings
         )
-        sensor_axes = centered_sensor_axes(
-            shape,
-            (
-                microscope.scan_step_um,
-                microscope.pixel_size_um,
-                microscope.pixel_size_um,
-            ),
+        if projection:
+            planes = (cartesian_projection(planes),)
+        return capture_scan(
+            planes, camera_calibration, exposure_ms=exposure_ms, roi_zyx=roi_zyx, seed=1
         )
-        columns = sensor_axes[2]
-        supported = (columns >= scene.axes[2][0] - microscope.pixel_size_um / 2) & (
-            columns <= scene.axes[2][-1] + microscope.pixel_size_um / 2
-        )
-        source = np.zeros(shape, bool)
-        if supported.any():
-            source[..., supported] = (
-                integrate_camera_pixels(
-                    scene.density,
-                    scene.axes,
-                    (*sensor_axes[:2], columns[supported]),
-                    pixel_size_um=microscope.pixel_size_um,
-                    theta_deg=microscope.angle_deg,
-                    samples=microscope.pixel_samples,
-                    area_integral=False,
-                )
-                > 0
-            )
-        theta = np.deg2rad(microscope.angle_deg)
-        x, y, z = get_skewed_coords(
-            shape, microscope.pixel_size_um, microscope.scan_step_um, theta
-        )
-        center = camera_grid_center(
-            shape,
-            microscope.pixel_size_um,
-            microscope.scan_step_um,
-            microscope.angle_deg,
-        )
-        dark = np.zeros(shape, bool)
-        for coordinate, gt_axis, psf_axis, half_footprint in zip(
-            (z - center[0], y - center[1], x - center[2]),
-            scene.axes,
-            scene.psf_axes,
-            microscope.pixel_size_um / 2 * np.array((np.sin(theta), np.cos(theta), 1)),
-            strict=True,
-        ):
-            dark |= (coordinate + half_footprint < gt_axis[0] + psf_axis[0]) | (
-                coordinate - half_footprint > gt_axis[-1] + psf_axis[-1]
-            )
-        assert dark.any()
-        for array in (source, dark):
-            array.setflags(write=False)
-        return source, dark
 
-    return create
+    return capture
 
 
-@pytest.fixture(scope="session")
-def noisy_extended_scene(
-    request,
-    microscope_parameters,
-    simulation_parameters,
-    simulated_camera,
-    noisy_scene_masks,
-):
-    """Observe fixed extended emitters with calibrated noisy camera exposures."""
-    config = simulation_parameters
-    kind, profile, budget, layout = request.param[:4]
-    integration = len(request.param) > 4 and request.param[4]
-    microscope = replace(
-        microscope_parameters, scan_step_um=config["microscope"]["scan_step_um"]
-    )
-    shape = (
-        config[f"{layout}_scan_planes"],
-        *config["camera_shape_yx"],
-    )
-    observation = simulated_camera(
-        shape,
-        kind=kind,
-        large=True,
-        integration=integration,
-        illumination_profile=profile,
-        step=microscope.scan_step_um,
-        conversion=microscope.camera.electrons_per_adu,
-        budget=tuple(config["photon_budgets"][budget]),
-        seed=config["camera_seed"],
-    )
-    expectation, raw = observation.expectation, observation.raw
-    source, dark = noisy_scene_masks(kind, shape, integration)
-    assert not np.any(expectation, where=dark)
-    for array in (expectation, raw):
-        array.setflags(write=False)
-    return microscope, expectation, raw, source, dark
+@pytest.fixture(scope="package")
+def cartesian_projections(lab_scene_factory, cartesian_capture, cartesian_z_um):
+    """Digitize the blurred Cartesian Z sum at the projection exposures for each ROI."""
+
+    @cache
+    def render(target, profile, wavelength_nm, roi):
+        return {
+            ms: cartesian_capture(
+                lab_scene_factory(target),
+                ms,
+                wavelength_nm=wavelength_nm,
+                z_um=cartesian_z_um,
+                profile=profile,
+                roi_zyx=roi,
+                projection=True,
+            )[0]
+            for ms in PROJECTION_EXPOSURES_MS
+        }
+
+    return render

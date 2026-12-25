@@ -3,6 +3,131 @@
 import numpy as np
 from numba import njit, prange
 
+QI2LAB_STAGE_SCAN_GAIN_SENSOR_START_X = 1297
+QI2LAB_STAGE_SCAN_GAIN_VALUES = np.asarray(
+    [
+        0.998620,
+        0.991085,
+        0.987864,
+        0.980038,
+        0.972417,
+        0.963074,
+        0.952404,
+        0.946026,
+        0.936700,
+        0.923635,
+        0.912184,
+        0.901147,
+        0.886930,
+        0.872415,
+        0.864196,
+        0.850803,
+        0.839574,
+        0.825066,
+        0.812804,
+        0.801067,
+        0.790662,
+        0.780457,
+        0.769833,
+        0.761351,
+        0.753541,
+        0.744542,
+        0.738491,
+        0.730549,
+        0.729804,
+        0.723986,
+        0.720666,
+        0.717408,
+        0.718568,
+        0.717388,
+        0.720602,
+        0.721850,
+        0.725791,
+        0.729051,
+        0.732097,
+        0.739335,
+        0.748341,
+        0.752445,
+        0.762228,
+        0.770891,
+        0.781373,
+        0.794978,
+        0.811252,
+        0.826110,
+        0.844273,
+        0.860149,
+        0.879094,
+        0.896383,
+        0.912213,
+        0.929968,
+        0.947805,
+        0.965706,
+        0.978314,
+        0.992173,
+    ],
+    dtype=np.float32,
+)
+
+
+def qi2lab_stage_scan_camera_gain(
+    detector_width: int, detector_x_offset: int
+) -> np.ndarray:
+    """Read the measured stage-camera response in absolute sensor coordinates.
+
+    Parameters
+    ----------
+    detector_width : int
+        Width of the recorded camera ROI.
+    detector_x_offset : int
+        First sensor column of the recorded camera ROI.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float32 gain with unity outside the measured sensor interval.
+    """
+    if detector_width < 1 or detector_x_offset < 0:
+        raise ValueError("Detector ROI width must be positive and origin nonnegative")
+    gain = np.ones(detector_width, dtype=np.float32)
+    start = max(0, QI2LAB_STAGE_SCAN_GAIN_SENSOR_START_X - detector_x_offset)
+    stop = min(
+        detector_width,
+        QI2LAB_STAGE_SCAN_GAIN_SENSOR_START_X
+        + QI2LAB_STAGE_SCAN_GAIN_VALUES.size
+        - detector_x_offset,
+    )
+    if start < stop:
+        source = detector_x_offset + start - QI2LAB_STAGE_SCAN_GAIN_SENSOR_START_X
+        gain[start:stop] = QI2LAB_STAGE_SCAN_GAIN_VALUES[source : source + stop - start]
+    return gain
+
+
+def estimate_detector_gain_x(raw: np.ndarray, camera_offset: float) -> np.ndarray:
+    """Estimate relative column gains from uniformly illuminated camera frames.
+
+    Brightness may vary between frames. Each frame must illuminate all
+    columns equally so that the profile measures the detector response.
+
+    Parameters
+    ----------
+    raw : numpy.ndarray
+        Raw camera ADU with axes (frame, row, column).
+    camera_offset : float
+        Electronic offset in ADU.
+
+    Returns
+    -------
+    numpy.ndarray
+        One float32 gain per recorded column, normalized to mean one.
+    """
+    if raw.ndim != 3 or not raw.size:
+        raise ValueError("Expected a nonempty stack of camera frames")
+    signal = np.subtract(raw, camera_offset, dtype=np.float32)
+    profile = signal.mean(axis=(0, 1), dtype=np.float64)
+    if not np.all(np.isfinite(profile) & (profile > 0)):
+        raise ValueError("Each detector column must average above the camera offset")
+    return (profile / profile.mean()).astype(np.float32)
+
 
 @njit(inline="always")
 def calibrated_pixel(

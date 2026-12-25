@@ -23,16 +23,16 @@ source-documented functions.
 
 ## PSFs and RLGC
 
-::: opm_processing.imageprocessing.opmpsf.integrate_camera_pixels
+::: opm_processing.simulation.optics.point_response
 
-::: opm_processing.imageprocessing.opmpsf.generate_skewed_psf
+::: opm_processing.simulation.optics.cartesian_point_response
 
-::: opm_processing.imageprocessing.opmpsf.generate_proj_psf
+::: opm_processing.imageprocessing.opmpsf.prepare_rlgc_kernel
 
 ::: opm_processing.imageprocessing.rlgc.rlgc
 
 ## Fusion
 
-::: opm_processing.imageprocessing.tilefusion.TileFusion.estimate_depth_intensity_gains
+::: opm_processing.imageprocessing.tilefusion.TileFusion.match_depth_histograms
 
 ::: opm_processing.imageprocessing.tilefusion.TileFusion.run

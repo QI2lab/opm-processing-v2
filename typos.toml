@@ -6,6 +6,8 @@ Ba = "Ba"
 iy = "iy"
 
 [default.extend-identifiers]
+# NumPy's public array-construction function uses this spelling.
+arange = "arange"
 # NumPy's public array.flags attribute uses this spelling.
 writeable = "writeable"
 # SciPy's public interpolation classes use ND for N-dimensional data.

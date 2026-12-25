@@ -45,6 +45,8 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+/cpu-*.xml
+/science.xml
 *.cover
 .hypothesis/
 .pytest_cache/
@@ -121,17 +123,33 @@ src/opm_processing/test_flatfield.py
 tests/test_symlink.py
 src/cucim-cu12/
 src/cucim
+
 # Local audit notes, experiment reports, and diagnostic outputs
 /diagnostics/
-/AUDIT_*.md
-/docs/**/*audit*.md
-# Temporary diagnostic runs and generated stitching reports
-/.tmp/
+audits/
+audit/
+*[Aa][Uu][Dd][Ii][Tt]*.md
+/SIMULATOR_CHECKLIST*.md
+/*_READABILITY_*.md
+/*_RECHECK_*.md
 /stitching_*_diagnostic.json
 /stitching_diagnostic_*.json
 /stitching_*_comparison.png
 /figures/
 /.agents/
+
+# Temporary files, editor backups and local profiling
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+*.prof
 
 uv.lock
 

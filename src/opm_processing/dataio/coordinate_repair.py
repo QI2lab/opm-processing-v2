@@ -135,38 +135,6 @@ def _shift_datasets(group: dict[str, Any], delta: np.ndarray) -> None:
         translation[-3:] = round_spatial_values(np.asarray(translation[-3:]) + delta)
 
 
-def _physical_plan(root: Path, source: Path, positions: np.ndarray) -> dict[str, Any]:
-    """Attach authoritative commanded physical positions when saved plans match."""
-    directory = root / f"{source.name.removesuffix('.zarr')}_ao_grid_results"
-    records: dict[tuple[float, ...], tuple[float, ...]] = {}
-    files = sorted(
-        directory.glob("time_*_z_*_ao_grid_results/exp_stage_positions.json")
-    )
-    for path in files:
-        for point in json.loads(path.read_bytes()):
-            if "lab_scan_um" not in point:
-                continue
-            key = round_spatial_values((point["z"], point["lab_scan_um"], point["y"]))
-            physical = round_spatial_values((point["z"], point["x"], point["y"]))
-            if key in records and records[key] != physical:
-                raise ValueError(
-                    "Saved physical stage plans have conflicting references"
-                )
-            records[key] = physical
-    if not records:
-        return {}
-    keys = [round_spatial_values(position) for position in positions]
-    if any(key not in records for key in keys):
-        raise ValueError(
-            "Saved physical plans do not identify every recorded source position"
-        )
-    return {
-        "planned_physical_stage_positions_zxy_um": [list(records[key]) for key in keys],
-        "physical_stage_plan_source": [str(path.relative_to(root)) for path in files],
-        "physical_stage_plan_kind": "saved-commanded-position-plan; not per-frame readback",
-    }
-
-
 def plan_stage_coordinate_repair(
     root: str | Path, *, additional_roots: Sequence[str | Path] = ()
 ) -> dict[str, Any]:
@@ -254,7 +222,6 @@ def plan_stage_coordinate_repair(
             str(path.relative_to(directory))
             for path in (
                 *directory.glob("*_fused.ome.tif"),
-                directory / "ao_overview",
                 directory / "roi_exports",
             )
             if path.exists()
@@ -319,7 +286,6 @@ def plan_stage_coordinate_repair(
         "image_origin_reference": "recorded-stage-plus-local-ngff-translation",
         "camera_reference": "first-stored-detector-pixel",
         "stage_position_reference": "recorded-acquisition-frame-coordinates",
-        **_physical_plan(directory, source, positions),
     }
     for store, group in zip(stores, groups[:4], strict=True):
         projection = "_max_z_" in store.name
@@ -454,17 +420,13 @@ def plan_stage_coordinate_repair(
             "positive unflipped stage scans with a common scan span",
             "uncropped processed stride pyramids",
             "one uniform translation preserves image pixels and registration deltas",
-            "recorded frame X can be depth-normalized; planned physical coordinates are separate",
-            "AO hardware correction applications are not reconstructed as measured telemetry",
+            "recorded frame X can be depth-normalized",
         ],
         files=[changes[key] for key in sorted(changes)],
     )
     dependencies = [
         *[path for store in stores for path in store.glob("*/*/zarr.json")],
         *[path for store in fused_stores for path in store.glob("*/zarr.json")],
-        *(directory / f"{source.name.removesuffix('.zarr')}_ao_grid_results").glob(
-            "time_*_z_*_ao_grid_results/exp_stage_positions.json"
-        ),
     ]
     for path in dependencies:
         if path.is_file():

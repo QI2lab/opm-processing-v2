@@ -1,4 +1,35 @@
-# Deconvolution usage
+# Simulation and deconvolution
+
+## Generate a simulated acquisition
+
+Install the simulator and the opm-v2 writer from a checkout.
+
+```bash
+uv sync --group simulator
+```
+
+Run the following with `uv run --no-sync python` to write one complete 3D scan.
+Use `"spheres"` for the 4 × 2 × 2 mosaic. Choose one mode per acquisition (`"mirror"`, `"stage"` or `"projection"`).
+
+```python
+from pathlib import Path
+from opm_processing.simulation import simulate_acquisition
+
+simulate_acquisition(
+    Path("points.ome.zarr"),
+    "points",
+    wavelength_nm=488,
+    profile="uniform",
+    scan_step_um=0.8,
+    exposure_ms=0.5,
+    mode="mirror",
+)
+```
+
+For in-memory images, use `load_config()` from `opm_processing.simulation`
+with `lab_scene.make_lab_scene`, `optics.render_scan` and `camera.capture_scan`.
+
+## Deconvolution usage
 
 The example processes an OME-Zarr using its recorded acquisition calibration:
 
@@ -22,9 +53,9 @@ process(
 
 The pipeline selects each channel, timepoint and position using the stored axes.
 Camera calibration and scan geometry come from the OME-Zarr; missing read-noise
-calibration selects the no-read-noise model. Theoretical PSFs use the processing
-defaults for the silicone objective and channel wavelengths unless optical
-calibration and emission wavelengths are recorded. Measured PSFs can be supplied
+calibration selects the no-read-noise model. Theoretical PSFs use the simulator's
+pyOTF relay with the acquired geometry and recorded emission wavelengths
+when available. Measured PSFs can be supplied
 instead with `decon_psf_paths=[Path(...), ...]`, in channel order.
 
 See [deconvolution parameters and metadata](../methods/deconvolution.md) for the
