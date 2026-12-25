@@ -6,30 +6,51 @@ import gc
 import json
 from contextlib import ExitStack
 from importlib.resources import files
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 from opm_processing.simulation import optics
 from opm_processing.simulation.backend import gpu, release_buffers, to_host, xp
-from opm_processing.simulation.camera import Camera, capture_exposures, pixel_weights
-from opm_processing.simulation.lab_scene import make_lab_scene
+from opm_processing.simulation.camera import (
+    AcquisitionMode,
+    Camera,
+    capture_exposures,
+    pixel_weights,
+)
+from opm_processing.simulation.lab_scene import Target, make_lab_scene
 from opm_processing.simulation.saving import simulation_writer
-from opm_processing.simulation.scan import projection_step_um, scan_axes
+from opm_processing.simulation.scan import Profile, projection_step_um, scan_axes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from opm_processing.simulation.camera import AcquisitionMode
-    from opm_processing.simulation.lab_scene import LabScene, Target
-    from opm_processing.simulation.scan import Profile
+    from opm_processing.simulation.lab_scene import LabScene
 
 __all__ = [
+    "acquisition_stream",
     "clear_simulation_caches",
     "load_config",
     "projection_step_um",
     "simulate_acquisition",
     "simulate_acquisitions",
 ]
+
+
+def acquisition_stream(
+    target: Target,
+    mode: AcquisitionMode,
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+) -> tuple[int, ...]:
+    """Identify a camera noise stream independently of acquisition order."""
+    return (
+        get_args(Target).index(target),
+        get_args(AcquisitionMode).index(mode),
+        wavelength_nm,
+        get_args(Profile).index(profile),
+        round(1000 * scan_step_um),
+    )
 
 
 def clear_simulation_caches() -> None:
@@ -129,6 +150,7 @@ def simulate_acquisitions(
         scan_step_um = projection_step_um(scan_step_um)
     grid = scan_axes(scene, config, scan_step_um)
     camera = Camera.from_config(config)
+    stream = acquisition_stream(scene.kind, mode, wavelength_nm, profile, scan_step_um)
     with ExitStack() as stack:
         writers = {}
         for ms, path in outputs.items():
@@ -152,5 +174,7 @@ def simulate_acquisitions(
             if mode == "projection":
                 angle = config["microscope"]["angle_deg"]
                 planes = (optics.sum_projection(planes, angle),)
-            for ms, frame in capture_exposures(planes, camera, writers, roi_zyx=roi):
+            for ms, frame in capture_exposures(
+                planes, camera, writers, roi_zyx=roi, stream=stream
+            ):
                 writers[ms](to_host(frame))

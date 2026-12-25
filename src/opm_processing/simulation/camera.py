@@ -113,12 +113,15 @@ def capture(
 
 
 def _scan_rng(
-    exposure_ms: float, roi_zyx: tuple[int, int, int], seed: int | None = None
+    exposure_ms: float,
+    roi_zyx: tuple[int, int, int],
+    stream: tuple[int, ...],
+    seed: int | None = None,
 ) -> xp.random.Generator:
-    """Keep the noise stream for each exposure and ROI independent of batch order."""
-    if seed is None:
-        seed = round(exposure_ms * 1000)
-    return xp.random.default_rng((seed, *roi_zyx))
+    """Combine the acquisition, exposure in µs and ROI unless a seed is specified."""
+    if seed is not None:
+        return xp.random.default_rng((seed, *roi_zyx))
+    return xp.random.default_rng((round(exposure_ms * 1000), *roi_zyx, *stream))
 
 
 def _capture_frames(
@@ -139,9 +142,10 @@ def capture_exposures(
     exposures_ms: Iterable[float],
     *,
     roi_zyx: tuple[int, int, int],
+    stream: tuple[int, ...] = (),
 ) -> Iterator[tuple[float, xp.ndarray]]:
     """Stream camera frames in plane order for each requested exposure."""
-    streams = {ms: _scan_rng(ms, roi_zyx) for ms in exposures_ms}
+    streams = {ms: _scan_rng(ms, roi_zyx, stream) for ms in exposures_ms}
     yield from _capture_frames(planes, camera, streams)
 
 
@@ -152,9 +156,10 @@ def capture_scan(
     exposure_ms: float,
     roi_zyx: tuple[int, int, int] = (0, 0, 0),
     seed: int | None = None,
+    stream: tuple[int, ...] = (),
 ) -> xp.ndarray:
     """Digitize a complete scan with a reproducible noise stream per ROI."""
-    rng = _scan_rng(exposure_ms, roi_zyx, seed)
+    rng = _scan_rng(exposure_ms, roi_zyx, stream, seed)
     frames = _capture_frames(planes, camera, {exposure_ms: rng})
     return xp.stack([frame for _, frame in frames])
 

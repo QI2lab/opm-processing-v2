@@ -21,7 +21,11 @@ from tests.fixtures.optics import (
 )
 from yaozarrs import open_group
 
-from opm_processing.simulation import projection_step_um, simulate_acquisitions
+from opm_processing.simulation import (
+    acquisition_stream,
+    projection_step_um,
+    simulate_acquisitions,
+)
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -192,6 +196,7 @@ def test_saved_acquisition(
     settings = step, profile, nm
     scene = lab_scene_factory(target)
     config, camera = acquisition_camera
+    stream = acquisition_stream(target, mode, nm, profile, step)
     exposures = PROJECTION_EXPOSURES_MS if mode == "projection" else EXPOSURES_MS
     paths, missing = acquisition_paths(target, settings, mode, exposures, gain=gain)
     if missing:
@@ -222,7 +227,9 @@ def test_saved_acquisition(
         if mode == "projection":
             planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
         for ms, root in stores.items():
-            frames = capture_scan(planes, camera, exposure_ms=ms, roi_zyx=roi)
+            frames = capture_scan(
+                planes, camera, exposure_ms=ms, roi_zyx=roi, stream=stream
+            )
             _check_capture_order_and_seed(planes, frames, camera, roi, ms)
             image = position_image(root, position)
             _check_frames(image, scene, position, settings, (mode, ms), scans)
