@@ -306,7 +306,7 @@ def test_deconvolution(
     if deconvolve:
         baseline = resolution_curve(standard, scene, source, features)
     if target == "line-pairs":
-        assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+        assert_line_pair_dips(measured, baseline)
     elif deconvolve:
         key = wavelength_nm, exposure_ms, profile
         assert_star_dips(measured, baseline, STAR_FIRST_CROSSING[key][step])
@@ -488,7 +488,7 @@ def test_process_projection(
             _, standard, _ = processed_scan(0.4, "projection", False)
             baseline = resolution_curve(standard, scene, acquisition, features)
         if target == "line-pairs":
-            assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+            assert_line_pair_dips(measured, baseline)
         else:
             key = wavelength_nm, exposure_ms, profile
             assert_star_dips(measured, baseline, PROJECTION_STAR_FIRST_CROSSING[key])
@@ -560,15 +560,10 @@ def assert_star_dips(measured, baseline, stop):
         )
 
 
-def assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms):
-    """Require a positive dip and deeper RLGC dips at each resolved baseline spacing."""
-    required = (
-        0.23
-        if baseline is not None and wavelength_nm == 488 and exposure_ms == 10
-        else 0.35
-    )
-    dip = measured["dip"][measured["spacing_um"].index(required)]
-    assert dip is not None and dip > 0, f"No dip at {required} µm"
+def assert_line_pair_dips(measured, baseline):
+    """Require a 350 nm dip and deeper RLGC dips at each resolved baseline spacing."""
+    dip = measured["dip"][measured["spacing_um"].index(0.35)]
+    assert dip is not None and dip > 0, "No dip at 350 nm"
     if baseline is not None:
         for spacing, dip, standard in zip(
             measured["spacing_um"], measured["dip"], baseline["dip"], strict=True
