@@ -34,7 +34,6 @@ from opm_processing.simulation.scan import (
     roi_illumination,
     sample_cartesian,
     scan_axes,
-    sensor_axes,
 )
 
 if TYPE_CHECKING:
@@ -673,50 +672,6 @@ def _render_section(
             if not transfer.widefield:
                 del image
             yield section
-
-
-def o3_scan(
-    scene: LabScene,
-    config: Mapping,
-    *,
-    excitation_nm: float,
-    emission_nm: float,
-    scan_step_um: float | None = None,
-    grid: ObliqueSRX | None = None,
-    profile: Profile = "uniform",
-    roi_zyx: tuple[int, int, int] = (0, 0, 0),
-    widefield: bool = False,
-    dm_zernike_um: xp.ndarray | None = None,
-) -> Iterator[OpticalPlane]:
-    """Yield fine-grid photon rates at the tube lens detector for camera.capture_scan.
-
-    The three objectives act coherently on each point. The resulting intensity
-    OTF acts once on the illuminated specimen. The sensor axes use the specimen
-    pixel pitch calibrated from the relay and tube lens magnifications.
-    Both modes use equal incident power. A scan moves the sample by minus the
-    scan coordinate. Omit both grid and step for a single centered frame.
-    """
-    if grid is None:
-        grid = (
-            ObliqueSRX(xp.zeros(1), *sensor_axes(config))
-            if scan_step_um is None
-            else scan_axes(scene, config, scan_step_um)
-        )
-    yield from render_roi(
-        scene,
-        config,
-        prepare_scan(
-            scene,
-            config,
-            grid,
-            emission_nm,
-            widefield=widefield,
-            dm_zernike_um=dm_zernike_um,
-        ),
-        excitation_nm=excitation_nm,
-        profile=profile,
-        roi_zyx=roi_zyx,
-    )
 
 
 def render_roi(

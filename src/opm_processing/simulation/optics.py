@@ -344,12 +344,29 @@ def render_acquisition(
     config: Mapping,
     grid: ObliqueSRX,
     *,
-    wavelength_nm: int,
-    profile: Profile,
+    wavelength_nm: float,
+    profile: Profile = "uniform",
+    emission_nm: float | None = None,
+    widefield: bool = False,
+    dm_zernike_um: xp.ndarray | None = None,
+    roi_zyx: tuple[int, int, int] | None = None,
 ) -> Iterator[tuple[tuple[int, int, int], Iterator[OpticalPlane]]]:
-    """Share one detector transfer across ROIs and stream each ROI's optical planes."""
-    transfer = fields.prepare_scan(scene, config, grid, wavelength_nm)
-    for roi in scene.positions:
+    """Stream one or all ROIs using one O3 transfer for the acquisition.
+
+    Excitation and detection use wavelength_nm unless emission_nm is supplied.
+    The DM acts on the conjugate pupil. Widefield and sheet illumination use
+    equal incident power. Sample motion is opposite the scan coordinate.
+    """
+    transfer = fields.prepare_scan(
+        scene,
+        config,
+        grid,
+        wavelength_nm if emission_nm is None else emission_nm,
+        widefield=widefield,
+        dm_zernike_um=dm_zernike_um,
+    )
+    positions = scene.positions if roi_zyx is None else (roi_zyx,)
+    for roi in positions:
         planes = fields.render_roi(
             scene,
             config,
@@ -365,20 +382,30 @@ def render_scan(
     scene: LabScene,
     config: Mapping,
     *,
-    wavelength_nm: int,
-    profile: Profile,
+    wavelength_nm: float,
     scan_step_um: float | None = None,
     grid: ObliqueSRX | None = None,
     roi_zyx: tuple[int, int, int] = (0, 0, 0),
+    **optical_settings: object,
 ) -> Iterator[OpticalPlane]:
-    """Yield one ROI's optical planes on the supplied grid or scan step."""
-    return fields.o3_scan(
+    """Render one ROI with the optical settings of render_acquisition.
+
+    Pass profile, emission_nm, widefield and dm_zernike_um as needed.
+    Omit both grid and scan step for a single centered frame.
+    """
+    if grid is None:
+        grid = (
+            ObliqueSRX(xp.zeros(1), *sensor_axes(config))
+            if scan_step_um is None
+            else scan_axes(scene, config, scan_step_um)
+        )
+    acquisition = render_acquisition(
         scene,
         config,
-        excitation_nm=wavelength_nm,
-        emission_nm=wavelength_nm,
-        profile=profile,
-        scan_step_um=scan_step_um,
-        grid=grid,
+        grid,
+        wavelength_nm=wavelength_nm,
         roi_zyx=roi_zyx,
+        **optical_settings,
     )
+    _, planes = next(acquisition)
+    yield from planes
