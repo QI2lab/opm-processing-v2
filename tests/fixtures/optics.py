@@ -117,7 +117,7 @@ def open_simulation(path, target, settings, exposure_ms, mode, config):
     event = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
     stored_mode = recorded["acq_config"]["opm_mode"]
     step = (
-        recorded["scan_step_um"]
+        recorded["simulation"]["microscope"]["scan_step_um"]
         if stored_mode == "projection"
         else image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale[2]
     )

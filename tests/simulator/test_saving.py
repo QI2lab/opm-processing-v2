@@ -125,6 +125,8 @@ def test_save_simulation(
         assert record["exposure_time"] == exposure_ms / 1000
         event = record["event_metadata"]
         assert event["DAQ"][step_key] == (-step if mode == "stage" else step)
+        if mode == "mirror":
+            assert event["DAQ"]["image_mirror_range_um"] == len(scans) * step
         assert event["DAQ"]["current_channel"] == f"{nm}nm"
         assert event["DAQ"]["laser_powers"] == [
             simulation_parameters["microscope"]["laser_powers_percent"][f"{nm}nm"]
@@ -182,7 +184,7 @@ def test_save_projection(
     opm = root.attrs["opm_v2"]
     assert opm["index_sizes"] == {"t": 1, "p": 1, "c": 1}
     assert opm["acquisition_order"] == ["t", "p", "c"]
-    assert opm["configuration"]["scan_step_um"] == step
+    assert opm["configuration"]["simulation"]["microscope"]["scan_step_um"] == step
     pixel = simulation_parameters["microscope"]["pixel_size_um"]
     scale = root.ome_metadata().multiscales[0].datasets[0].scale_transform.scale
     assert tuple(scale) == (1, 1, pixel, pixel)
@@ -192,6 +194,8 @@ def test_save_projection(
     assert record["exposure_time"] == exposure_ms / 1000
     event = record["event_metadata"]
     assert event["DAQ"]["mode"] == "projection"
+    assert event["DAQ"]["image_mirror_range_um"] == camera.shape_yx[0] * pixel
+    assert event["DAQ"]["image_mirror_step_um"] is None
     assert event["DAQ"]["current_channel"] == f"{nm}nm"
     assert event["Stage"]["physical_stage_command_um"] == {"x": 0, "y": 0, "z": 0}
     assert event["Camera"]["offset"] == camera.offset_adu

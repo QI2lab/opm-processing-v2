@@ -90,6 +90,13 @@ def camera_events(
         for x, y, z in positions_xyz_um
     ]
     conversion = (camera.offset_adu, camera.electrons_per_adu)
+    # opm-v2 counts mirror planes as range / step. Projection sweeps continuously.
+    mirror_step = scan_step_um if mode == "mirror" else None
+    mirror_range = None
+    if mode == "mirror":
+        mirror_range = planes * scan_step_um
+    elif mode == "projection":
+        mirror_range = camera.shape_yx[0] * microscope["pixel_size_um"]
     events = []
     for t, ms in enumerate(exposures_ms):
         config["acq_config"]["DAQ"]["channel_exposures_ms"] = [ms] * len(wavelengths_nm)
@@ -100,7 +107,8 @@ def camera_events(
             plan,
             camera.shape_yx[0],
             interleaved=plan["interleaved"],
-            image_mirror_step_um=scan_step_um,
+            image_mirror_range_um=mirror_range,
+            image_mirror_step_um=mirror_step,
         )
         if mode == "stage":
             # Sample motion is opposite increasing image Y.
@@ -116,7 +124,7 @@ def camera_events(
                 daq_event=event,
                 channel_plan=plan,
                 camera_conversion=conversion,
-                mirror_step=scan_step_um,
+                mirror_step=mirror_step,
                 is_excess_image=z < excess_frames or z >= planes - excess_frames,
             ):
                 frame.metadata["Camera"]["read_noise_e"] = camera.read_noise_e
@@ -198,16 +206,12 @@ def _simulation_metadata(
         microscope["camera"] = dict(
             microscope["camera"], detector_gain_x=camera.detector_gain_x.tolist()
         )
-    metadata = {
+    return {
         "acq_config": acquisition,
         "target": scene.kind,
         "profile": profile,
         "simulation": dict(config, microscope=microscope),
     }
-    if mode == "projection":
-        # The simulated sweep has a step, but the recorded image has no Z axis.
-        metadata["scan_step_um"] = scan_step_um
-    return metadata
 
 
 def simulation_writer(
