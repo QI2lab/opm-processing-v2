@@ -9,22 +9,28 @@ pytestmark = pytest.mark.unit
 
 
 def test_poisson_log_ratio_moments(exposure_ms):
-    """Mean and variance scale linearly with the common exposure time."""
+    """Check each rate assignment and their joint result at both exposures."""
     rates = xp.asarray([24, 240], dtype=xp.float64)
-    alternative = rates[::-1]
-    baseline = xp.asarray(poisson_log_ratio_moments(rates, alternative))
-    assert xp.all(baseline > 0)
-    # Swapping the rates makes the log ratio proportional to the count difference.
     low, high = rates
+    difference = high - low
     log_ratio = xp.log(high / low)
-    xp.testing.assert_allclose(
-        baseline,
-        xp.stack(((high - low) * log_ratio, (high + low) * log_ratio**2)),
-        rtol=xp.finfo(rates.dtype).resolution,
-    )
-    moments = poisson_log_ratio_moments(rates * exposure_ms, alternative * exposure_ms)
-    xp.testing.assert_allclose(
-        xp.asarray(moments),
-        exposure_ms * baseline,
-        rtol=xp.finfo(rates.dtype).resolution,
-    )
+    precision = xp.finfo(rates.dtype).resolution
+
+    # The additive rate difference cancels only for the two pixels together.
+    forward = (difference - low * log_ratio, low * log_ratio**2)
+    reverse = (high * log_ratio - difference, high * log_ratio**2)
+    combined = (difference * log_ratio, (high + low) * log_ratio**2)
+    for truth, prediction, expected in (
+        (low, high, forward),
+        (high, low, reverse),
+        (rates, rates[::-1], combined),
+    ):
+        baseline = xp.asarray(poisson_log_ratio_moments(truth, prediction))
+        assert xp.all(baseline > 0)
+        xp.testing.assert_allclose(baseline, xp.stack(expected), rtol=precision)
+        measured = poisson_log_ratio_moments(
+            truth * exposure_ms, prediction * exposure_ms
+        )
+        xp.testing.assert_allclose(
+            xp.asarray(measured), baseline * exposure_ms, rtol=precision
+        )
