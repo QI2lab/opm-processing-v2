@@ -560,10 +560,13 @@ def convolve_fluorescence(
     irradiance_zy: xp.ndarray,
     otf: xp.ndarray,
     shape: tuple[int, ...],
+    *,
+    lateral: xp.ndarray | float = 1.0,
 ) -> xp.ndarray:
-    """Convolve the X-weighted density times I(z, y) with the OPM intensity response."""
+    """Convolve density times L(x) and I(z, y) with the OPM intensity response."""
     with _uncached_fft():
-        source = density * irradiance_zy[..., None]
+        source = density * lateral
+        source *= irradiance_zy[..., None]
         spectrum = xp.fft.rfftn(source, s=shape)
         del source
         spectrum *= otf
@@ -656,10 +659,11 @@ def _render_section(
             continue
         origin = CartesianZYX(z0, axes.y[ys.start] + transfer.psf_origin_um, x0)
         image = convolve_fluorescence(
-            density[:, ys] * lateral,
+            density[:, ys],
             irradiance[i, :, ys],
             transfer.otf,
             transfer.fft_shape,
+            lateral=lateral,
         )
         steps = range(len(transfer.grid.s)) if transfer.widefield else (i,)
         for step in steps:
