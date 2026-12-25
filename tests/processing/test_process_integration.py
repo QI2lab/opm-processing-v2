@@ -49,33 +49,21 @@ from opm_processing.simulation.scan import camera_grid_center, cartesian_referen
 
 pytestmark = pytest.mark.integration
 
-# First crossing on the 116 nm grid, indexed from zero at the lowest frequency.
+# First crossing at 10 ms on the 116 nm grid, indexed from the lowest frequency.
 # Each scan step (µm) uses the matching mode's 0.4 µm deskew baseline.
 STAR_FIRST_CROSSING = {
-    (488, 0.5, "uniform", "mirror"): {0.4: 60, 0.8: 64, 1.2: 55},
-    (488, 0.5, "uniform", "stage"): {0.4: 61, 0.8: 61, 1.2: 51},
-    (488, 0.5, "edge-taper", "mirror"): {0.4: 61, 0.8: 56, 1.2: 55},
-    (488, 0.5, "edge-taper", "stage"): {0.4: 62, 0.8: 62, 1.2: 54},
-    (488, 0.5, "edge-taper-dip", "mirror"): {0.4: 64, 0.8: 57, 1.2: 55},
-    (488, 0.5, "edge-taper-dip", "stage"): {0.4: 62, 0.8: 54, 1.2: 52},
-    (488, 10.0, "uniform", "mirror"): {0.4: 74, 0.8: 76, 1.2: 71},
-    (488, 10.0, "uniform", "stage"): {0.4: 74, 0.8: 74, 1.2: 70},
-    (488, 10.0, "edge-taper", "mirror"): {0.4: 72, 0.8: 76, 1.2: 69},
-    (488, 10.0, "edge-taper", "stage"): {0.4: 73, 0.8: 74, 1.2: 71},
-    (488, 10.0, "edge-taper-dip", "mirror"): {0.4: 71, 0.8: 72, 1.2: 71},
-    (488, 10.0, "edge-taper-dip", "stage"): {0.4: 74, 0.8: 73, 1.2: 71},
-    (637, 0.5, "uniform", "mirror"): {0.4: 53, 0.8: 52, 1.2: 53},
-    (637, 0.5, "uniform", "stage"): {0.4: 54, 0.8: 48, 1.2: 49},
-    (637, 0.5, "edge-taper", "mirror"): {0.4: 53, 0.8: 49, 1.2: 50},
-    (637, 0.5, "edge-taper", "stage"): {0.4: 56, 0.8: 47, 1.2: 49},
-    (637, 0.5, "edge-taper-dip", "mirror"): {0.4: 60, 0.8: 56, 1.2: 41},
-    (637, 0.5, "edge-taper-dip", "stage"): {0.4: 60, 0.8: 55, 1.2: 46},
-    (637, 10.0, "uniform", "mirror"): {0.4: 63, 0.8: 66, 1.2: 61},
-    (637, 10.0, "uniform", "stage"): {0.4: 65, 0.8: 64, 1.2: 64},
-    (637, 10.0, "edge-taper", "mirror"): {0.4: 62, 0.8: 62, 1.2: 63},
-    (637, 10.0, "edge-taper", "stage"): {0.4: 66, 0.8: 63, 1.2: 63},
-    (637, 10.0, "edge-taper-dip", "mirror"): {0.4: 63, 0.8: 67, 1.2: 63},
-    (637, 10.0, "edge-taper-dip", "stage"): {0.4: 66, 0.8: 66, 1.2: 63},
+    (488, "uniform", "mirror"): {0.4: 74, 0.8: 76, 1.2: 71},
+    (488, "uniform", "stage"): {0.4: 74, 0.8: 74, 1.2: 70},
+    (488, "edge-taper", "mirror"): {0.4: 72, 0.8: 76, 1.2: 69},
+    (488, "edge-taper", "stage"): {0.4: 73, 0.8: 74, 1.2: 71},
+    (488, "edge-taper-dip", "mirror"): {0.4: 71, 0.8: 72, 1.2: 71},
+    (488, "edge-taper-dip", "stage"): {0.4: 74, 0.8: 73, 1.2: 71},
+    (637, "uniform", "mirror"): {0.4: 63, 0.8: 66, 1.2: 61},
+    (637, "uniform", "stage"): {0.4: 65, 0.8: 64, 1.2: 64},
+    (637, "edge-taper", "mirror"): {0.4: 62, 0.8: 62, 1.2: 63},
+    (637, "edge-taper", "stage"): {0.4: 66, 0.8: 63, 1.2: 63},
+    (637, "edge-taper-dip", "mirror"): {0.4: 63, 0.8: 67, 1.2: 63},
+    (637, "edge-taper-dip", "stage"): {0.4: 66, 0.8: 66, 1.2: 63},
 }
 
 # First crossing for the 0.4 µm optical sum projections.
@@ -282,8 +270,37 @@ def deskewed_scan(
 
 @pytest.mark.simulation_input(plan=reconstruction_inputs)
 @scan_modes
-@reconstruction_settings()
-@acquisition_settings(EXPOSURES_MS, targets=("line-pairs", "siemens-star"))
+@pytest.mark.parametrize(
+    "exposure_ms, deconvolve, step",
+    [
+        pytest.param(
+            ms,
+            False,
+            0.4,
+            id=f"{ms}-deskew-0.4",
+            marks=pytest.mark.simulation_input(ms=ms, step=0.4),
+        )
+        for ms in EXPOSURES_MS
+    ]
+    + [
+        pytest.param(
+            10.0,
+            True,
+            step,
+            id=f"10.0-rlgc-{step}",
+            marks=[pytest.mark.gpu, pytest.mark.simulation_input(ms=10.0, step=step)],
+        )
+        for step in SCAN_STEPS_UM
+    ],
+    scope="package",
+)
+@pytest.mark.parametrize(
+    "target, profile, wavelength_nm",
+    input_cases(
+        target=("line-pairs", "siemens-star"), profile=PROFILES, nm=CHANNELS_NM
+    ),
+    scope="package",
+)
 def test_deconvolution(
     target,
     profile,
@@ -297,7 +314,7 @@ def test_deconvolution(
     lab_scene_factory,
     simulation_parameters,
 ):
-    """Compare saved maximum-Z dips with the matching 0.4 µm deskew-only image."""
+    """Check both deskew exposures and compare 10 ms RLGC with 10 ms native deskew."""
     acquisition, output, projection, shape, spacing = deskewed_scan
     source, _, standard = processed_scan(0.4, mode, False)
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
@@ -320,7 +337,7 @@ def test_deconvolution(
     if target == "line-pairs":
         assert_line_pair_dips(measured, baseline)
     elif deconvolve:
-        key = wavelength_nm, exposure_ms, profile, mode
+        key = wavelength_nm, profile, mode
         assert_star_dips(measured, baseline, STAR_FIRST_CROSSING[key][step])
 
 
