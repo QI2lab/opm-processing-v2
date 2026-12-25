@@ -8,7 +8,7 @@ from copy import copy
 from dataclasses import dataclass
 from fractions import Fraction
 from math import prod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from pyotf.otf import HanserPSF
@@ -453,13 +453,21 @@ def _o3_focal_grid(axis: xp.ndarray, p: Mapping) -> ObliqueSRX:
     return ObliqueSRX(0.0, r[:, None], axis)
 
 
+class O3Response(NamedTuple):
+    """O3 intensity on a cubic specimen grid and its full tilted focal-plane sum."""
+
+    axis_um: xp.ndarray
+    intensity_zyx: xp.ndarray
+    focal_sum: xp.ndarray
+
+
 def o3_psf(
     config: Mapping,
     emission_nm: float,
     *,
     dm_zernike_um: xp.ndarray | None = None,
-) -> tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
-    """Return the common specimen axis in µm, O3 intensity cube and focal sum."""
+) -> O3Response:
+    """Propagate a point through the pupil relay and form intensity after O3."""
     p = config["microscope"]
     axis = response_axis(p)
     size = len(axis)
@@ -478,7 +486,7 @@ def o3_psf(
     z_um = (xp.arange(size) - size // 2) * o2.res
     psf = cartesian_psf(o2, o3_channels, z_um).astype(xp.float32)
     focus = _o3_plane(psf, _o3_focal_grid(axis, p), p)
-    return axis, psf, focus.sum(dtype=xp.float64)
+    return O3Response(axis, psf, focus.sum(dtype=xp.float64))
 
 
 def opm_photon_scale(config: Mapping, focal_sum: xp.ndarray) -> xp.ndarray:
@@ -605,11 +613,13 @@ def _prepare_scan(
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     detector = detector_coordinates(grid, p["angle_deg"])
-    axis, psf, total = o3_psf(config, emission_nm, dm_zernike_um=dm_zernike_um)
+    response = o3_psf(config, emission_nm, dm_zernike_um=dm_zernike_um)
+    axis = response.axis_um
+    focal_sum = response.focal_sum
     shape, width, halo = _scan_layout(scene, detector, pitch, len(axis), widefield)
     with _uncached_fft():
-        otf = xp.fft.rfftn(psf, s=shape)
-        del psf
+        otf = xp.fft.rfftn(response.intensity_zyx, s=shape)
+        del response
     return _ScanTransfer(
         detector=detector,
         pitch_um=pitch,
@@ -618,7 +628,7 @@ def _prepare_scan(
         otf=otf,
         section_width=width,
         halo=halo,
-        photon_scale=opm_photon_scale(config, total),
+        photon_scale=opm_photon_scale(config, focal_sum),
     )
 
 

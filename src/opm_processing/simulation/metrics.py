@@ -116,14 +116,17 @@ def point_response_geometry(
     p = config["microscope"]
     theta = xp.deg2rad(p["angle_deg"])
     pitch = p["fine_spacing_um"]
-    axis, psf, _ = o3_psf(config, wavelength_nm)
+    response = o3_psf(config, wavelength_nm)
+    axis = response.axis_um
     offsets = CartesianZYX(axis[:, None], axis, axis).to_oblique(theta)
     x, y, z = centers_xyz_um.T
     positions = xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
     support = xp.zeros(3)
     for yi, zi, si in zip(y, z, positions[:, 0], strict=True):
-        response = illuminated_point(psf, yi, zi, si + offsets.s, wavelength_nm, config)
-        k, i, j = xp.nonzero(response >= 1e-3 * response.max())
+        illuminated = illuminated_point(
+            response.intensity_zyx, yi, zi, si + offsets.s, wavelength_nm, config
+        )
+        k, i, j = xp.nonzero(illuminated >= 1e-3 * illuminated.max())
         contour = xp.stack((offsets.s[k, i], offsets.r[k, 0], offsets.x[j]))
         support = xp.maximum(support, xp.abs(contour).max(axis=1))
 

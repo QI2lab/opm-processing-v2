@@ -116,22 +116,28 @@ def test_moving_light_sheet(simulation_parameters, nm, scan_um):
 def point_psf(request, simulation_parameters):
     """Use the full oblique point support at both channel wavelengths."""
     p = simulation_parameters["microscope"]
-    axis, volume, total = o3_psf(simulation_parameters, request.param)
-    grid = _response_axes(p, axis)
-    focus = _o3_focal_grid(axis, p)
-    return grid, volume, total, _o3_plane(volume, focus, p) / total
+    response = o3_psf(simulation_parameters, request.param)
+    grid = _response_axes(p, response.axis_um)
+    focus = _o3_focal_grid(response.axis_um, p)
+    image = _o3_plane(response.intensity_zyx, focus, p) / response.focal_sum
+    return grid, response, image
 
 
 def test_oblique_psf_is_centered(simulation_parameters, point_psf):
     """The relay peaks at the origin and its full in-focus O3 image sums to one."""
     p = simulation_parameters["microscope"]
-    axes, volume, total, focus = point_psf
+    axes, response, focus = point_psf
     scans, rows, columns = axes
     psf = (
         xp.stack(
-            [_o3_plane(volume, ObliqueSRX(s, rows[:, None], columns), p) for s in scans]
+            [
+                _o3_plane(
+                    response.intensity_zyx, ObliqueSRX(s, rows[:, None], columns), p
+                )
+                for s in scans
+            ]
         )
-        / total
+        / response.focal_sum
     )
     peak = xp.unravel_index(xp.argmax(psf), psf.shape)
     for axis, index in zip(axes, peak, strict=True):
@@ -144,9 +150,10 @@ def test_oblique_psf_is_centered(simulation_parameters, point_psf):
 def test_psf_normalization_independent_of_width(simulation_parameters, point_psf):
     """Cropping the O3 image at focus collects less light at the same peak."""
     p = simulation_parameters["microscope"]
-    grid, volume, total, large = point_psf
+    grid, response, large = point_psf
     focus = _o3_focal_grid(grid.x, p)
-    small = _o3_plane(volume, focus._replace(x=focus.x[1:-1]), p) / total
+    cropped = focus._replace(x=focus.x[1:-1])
+    small = _o3_plane(response.intensity_zyx, cropped, p) / response.focal_sum
     xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
     assert small.sum() < large.sum()
 
@@ -175,7 +182,7 @@ def _point_scan(scene, config, optical_settings):
         response = o3_psf(parameters, emission_nm, dm_zernike_um=dm_zernike_um)
         p = config["microscope"]
         axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
-        assert response[1].shape == (len(axis),) * 3
+        assert response.intensity_zyx.shape == (len(axis),) * 3
         return response
 
     with pytest.MonkeyPatch.context() as patch:
@@ -191,7 +198,7 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     _, profile, nm = optical_settings
     config = simulation_parameters
     p = config["microscope"]
-    scan, (_, psf, total) = _point_scan(centered_point, config, optical_settings)
+    scan, response = _point_scan(centered_point, config, optical_settings)
     peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
     focus = scan[int(xp.argmax(peaks))]
     assert focus.scan_um == 0
@@ -205,7 +212,7 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
 
     # Sample the point response directly, independently of the specimen FFT.
     grid = ObliqueSRX(0.0, focus.row_um[rows, None], focus.x_um[cols])
-    peak = _o3_plane(psf, grid, p) / total
+    peak = _o3_plane(response.intensity_zyx, grid, p) / response.focal_sum
     optics = config["optics"]
     power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
     expected = optics["source_rate_per_ms"] * power * peak
@@ -215,8 +222,8 @@ def test_centered_point_image(centered_point, simulation_parameters, optical_set
     for plane in scan:
         grid = ObliqueSRX(plane.scan_um, plane.row_um[:, None], plane.x_um)
         sheet = light_sheet(0.0, 0.0, plane.scan_um, nm, config)
-        reference = _o3_plane(psf, grid, p) * (
-            sheet * power * optics["source_rate_per_ms"] / total
+        reference = _o3_plane(response.intensity_zyx, grid, p) * (
+            sheet * power * optics["source_rate_per_ms"] / response.focal_sum
         )
         errors.append(xp.abs(plane.photons_per_ms - reference).max())
 

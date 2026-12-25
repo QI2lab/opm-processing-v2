@@ -113,8 +113,8 @@ def point_response(
     Projection shears and sums these illuminated planes before pixel integration.
     """
     p = config["microscope"]
-    axis, psf, total = fields.o3_psf(config, emission_nm)
-    s = _response_axes(p, axis).s
+    response = fields.o3_psf(config, emission_nm)
+    s = _response_axes(p, response.axis_um).s
     scans = centered_axis(s[-1], scan_step_um)
     rows, columns = point_sensor_axes(config, projection=projection)
     grid = ObliqueSRX(scans, rows, columns)
@@ -124,10 +124,15 @@ def point_response(
         """Sample the sheet-weighted response before camera integration."""
         for i, scan in enumerate(scans):
             blur = fields.sample_detector(
-                psf, None, detector, i, slice(None), p["fine_spacing_um"]
+                response.intensity_zyx,
+                None,
+                detector,
+                i,
+                slice(None),
+                p["fine_spacing_um"],
             )
             image = illuminated_point(blur, 0.0, 0.0, scan, excitation_nm, config)
-            yield OpticalPlane(float(scan), rows, columns, image / total)
+            yield OpticalPlane(float(scan), rows, columns, image / response.focal_sum)
 
     if projection:
         image = sum_projection(planes(), p["angle_deg"])
@@ -203,20 +208,19 @@ def point_photon_rates(
     profile: Profile,
     nm: float,
     *,
-    response: tuple[xp.ndarray, xp.ndarray, xp.ndarray],
+    response: fields.O3Response,
 ) -> Iterator[tuple[tuple[xp.ndarray, xp.ndarray, xp.ndarray], xp.ndarray]]:
     """Yield sampled indices and photon rates for each known point.
 
     Sample the fixed O3 response relative to each of the emitter's
     Cartesian voxels, independently of the image convolution.
     """
-    axis, psf, total = response
     p = config["microscope"]
-    support = _response_axes(p, axis)
+    support = _response_axes(p, response.axis_um)
     pitch = p["fine_spacing_um"]
     theta = xp.deg2rad(p["angle_deg"])
     grid = scan_axes(scene, config, scan_step_um)
-    scale = fields.opm_photon_scale(config, total)
+    scale = fields.opm_photon_scale(config, response.focal_sum)
 
     for center in scene.centers_xyz_um:
         source = _point_voxels(scene.axes_zyx_um, center)
@@ -234,7 +238,7 @@ def point_photon_rates(
                 grid.r[i, None] - z_offset.r[a],
                 grid.x[j] - source.x[c],
             )
-            blur = fields._o3_plane(psf, offsets, p)
+            blur = fields._o3_plane(response.intensity_zyx, offsets, p)
             image = illuminated_point(
                 blur, source.y[b], source.z[a], grid.s[k], nm, config
             )
