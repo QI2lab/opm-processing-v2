@@ -338,6 +338,28 @@ def sum_projection(planes: Iterable[OpticalPlane], angle_deg: float) -> Cartesia
     return CartesianPlane(None, first.row_um, first.x_um, rates)
 
 
+def render_acquisition(
+    scene: LabScene,
+    config: Mapping,
+    grid: ObliqueSRX,
+    *,
+    wavelength_nm: int,
+    profile: Profile,
+) -> Iterator[tuple[tuple[int, int, int], tuple[OpticalPlane, ...]]]:
+    """Render one field at a time with the same detector and O3 transfer."""
+    transfer = fields.prepare_scan(scene, config, grid, wavelength_nm)
+    for roi in scene.positions:
+        planes = fields.render_roi(
+            scene,
+            config,
+            transfer,
+            excitation_nm=wavelength_nm,
+            profile=profile,
+            roi_zyx=roi,
+        )
+        yield roi, tuple(planes)
+
+
 def render_scan(
     scene: LabScene,
     config: Mapping,

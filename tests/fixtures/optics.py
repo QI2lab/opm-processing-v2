@@ -138,9 +138,9 @@ def simulation_parameters():
     return PARAMETERS
 
 
-def scan_input(target, step, profile, nm, ms, mode, *, gain=False):
+def scan_input(target, step, profile, nm, ms, mode):
     """Declare one saved camera output for an optical setup."""
-    yield (target, (step, profile, nm), gain), (mode, ms)
+    yield (target, (step, profile, nm)), (mode, ms)
 
 
 _OUTPUTS = pytest.StashKey[dict]()
@@ -164,60 +164,51 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="session")
-def selected_outputs(pytestconfig):
-    """Return the planned variants plus the current request, without mutating the plan."""
-    planned = pytestconfig.stash[_OUTPUTS]
+def acquisition_paths(tmp_path_factory, simulation_parameters):
+    """Share the output directory and validate external stores before reuse."""
+    existing = os.environ.get("OPM_SIMULATION_DIR")
+    directory = tmp_path_factory.mktemp("simulation")
 
-    def outputs(key, mode, ms):
-        return planned.get(key, frozenset()) | {(mode, ms)}
+    @cache
+    def store(target, settings, mode, ms, gain):
+        name = acquisition_name(target, settings, ms, mode, gain=gain)
+        if existing and not gain:
+            path = Path(existing) / name
+            open_simulation(path, target, settings, ms, mode, simulation_parameters)
+            return path
+        return directory / name
 
-    return outputs
+    def paths(target, settings, outputs, *, gain=False):
+        files = {
+            (mode, ms): store(target, settings, mode, ms, gain) for mode, ms in outputs
+        }
+        missing = {key: path for key, path in files.items() if not path.exists()}
+        return files, missing
+
+    return paths
 
 
 @pytest.fixture(scope="session")
 def saved_acquisitions(
-    selected_outputs, tmp_path_factory, simulation_parameters, lab_scene_factory
+    pytestconfig, acquisition_paths, simulation_parameters, lab_scene_factory
 ):
-    """Share new OME-Zarr scans or reuse those in OPM_SIMULATION_DIR when set."""
-    existing = os.environ.get("OPM_SIMULATION_DIR")
-    directory = tmp_path_factory.mktemp("simulation")
-    saved = {}
+    """Generate the selected camera outputs once for each optical setup."""
+    planned = pytestconfig.stash[_OUTPUTS]
 
-    def acquire(target, settings, exposure_ms, mode, *, detector_gain_x=None):
-        step, profile, nm = settings
-        gain = detector_gain_x is not None
-        key = target, settings, gain
-        if (key, mode, exposure_ms) in saved:
-            return saved[key, mode, exposure_ms]
-        config = simulation_parameters
-        if existing and not gain:
-            path = Path(existing) / acquisition_name(
-                target, settings, exposure_ms, mode
+    def acquire(target, settings, exposure_ms, mode):
+        outputs = planned.get((target, settings), frozenset()) | {(mode, exposure_ms)}
+        files, missing = acquisition_paths(target, settings, outputs)
+        if missing:
+            step, profile, nm = settings
+            simulate_acquisitions(
+                missing,
+                lab_scene_factory(target),
+                simulation_parameters,
+                wavelength_nm=nm,
+                profile=profile,
+                scan_step_um=step,
             )
-            open_simulation(path, target, settings, exposure_ms, mode, config)
-            saved[key, mode, exposure_ms] = path
-            return path
-        if gain:
-            microscope = config["microscope"]
-            camera = dict(microscope["camera"], detector_gain_x=detector_gain_x)
-            config = dict(config, microscope=dict(microscope, camera=camera))
-        paths = {
-            (kind, ms): directory
-            / acquisition_name(target, settings, ms, kind, gain=gain)
-            for kind, ms in selected_outputs(key, mode, exposure_ms)
-            if (key, kind, ms) not in saved
-        }
-        simulate_acquisitions(
-            paths,
-            lab_scene_factory(target),
-            config,
-            wavelength_nm=nm,
-            profile=profile,
-            scan_step_um=step,
-        )
-        for (kind, ms), path in paths.items():
-            saved[key, kind, ms] = path
-        return saved[key, mode, exposure_ms]
+        return files[mode, exposure_ms]
 
     return acquire
 

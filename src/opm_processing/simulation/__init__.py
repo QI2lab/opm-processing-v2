@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -16,18 +16,20 @@ from opm_processing.simulation.saving import simulation_writer
 from opm_processing.simulation.scan import projection_step_um, scan_axes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     import numpy as np
 
     from opm_processing.simulation.camera import AcquisitionMode, SensorPlane
     from opm_processing.simulation.lab_scene import LabScene, Target
-    from opm_processing.simulation.scan import Profile
+    from opm_processing.simulation.scan import OpticalPlane, Profile
 
     WritersByExposure = dict[float, list[Callable[[np.ndarray], None]]]
+    WriteROI = Callable[[tuple[int, int, int], tuple[OpticalPlane, ...]], None]
 
 __all__ = [
+    "acquisition_writer",
     "clear_simulation_caches",
     "load_config",
     "projection_step_um",
@@ -140,10 +142,38 @@ def simulate_acquisitions(
     Mirror and stage scans share camera frames at a given exposure. Projection
     integrates the fine optical sweep before its separate camera exposure.
     """
+    grid = scan_axes(scene, config, scan_step_um)
+    with acquisition_writer(
+        outputs,
+        scene,
+        config,
+        scans=grid.s,
+        wavelength_nm=wavelength_nm,
+        profile=profile,
+        scan_step_um=scan_step_um,
+    ) as write:
+        for roi, planes in optics.render_acquisition(
+            scene, config, grid, wavelength_nm=wavelength_nm, profile=profile
+        ):
+            write(roi, planes)
+            del planes
+
+
+@contextmanager
+def acquisition_writer(
+    outputs: Mapping[tuple[AcquisitionMode, float], Path],
+    scene: LabScene,
+    config: Mapping,
+    *,
+    scans: Sequence[float],
+    wavelength_nm: int,
+    profile: Profile,
+    scan_step_um: float,
+) -> Iterator[WriteROI]:
+    """Digitize optical ROIs in acquisition order and close all stores together."""
     if any(mode == "projection" for mode, _ in outputs):
         scan_step_um = projection_step_um(scan_step_um)
     camera = Camera.from_config(config)
-    grid = scan_axes(scene, config, scan_step_um)
     angle = config["microscope"]["angle_deg"]
 
     volume_writers: WritersByExposure = {}
@@ -155,7 +185,7 @@ def simulate_acquisitions(
                 scene,
                 config,
                 camera=camera,
-                scans=grid.s,
+                scans=scans,
                 wavelength_nm=wavelength_nm,
                 profile=profile,
                 scan_step_um=scan_step_um,
@@ -165,15 +195,7 @@ def simulate_acquisitions(
             writers = projection_writers if mode == "projection" else volume_writers
             writers.setdefault(ms, []).append(stack.enter_context(writer))
 
-        for roi in scene.positions:
-            planes = optics.render_scan(
-                scene,
-                config,
-                wavelength_nm=wavelength_nm,
-                profile=profile,
-                grid=grid,
-                roi_zyx=roi,
-            )
+        def write(roi: tuple[int, int, int], planes: tuple[OpticalPlane, ...]) -> None:
             if volume_writers:
                 _write_exposures(planes, camera, volume_writers, roi)
             if projection_writers:
@@ -183,4 +205,5 @@ def simulate_acquisitions(
                     projection_writers,
                     roi,
                 )
-            del planes
+
+        yield write

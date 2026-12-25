@@ -2,33 +2,36 @@
 
 from dataclasses import replace
 from itertools import product
+from typing import get_args
 
 import pytest
 from tests.fixtures.optics import (
     CHANNELS_NM,
     EXPOSURES_MS,
+    GEOMETRIES,
     PARAMETERS,
     PROFILES,
     PROJECTION_EXPOSURES_MS,
+    SCAN_STEPS_UM,
     input_cases,
-    optical_case,
-    point_roi,
+    open_simulation,
     position_image,
-    projection_settings,
     scan_input,
     scan_modes,
 )
 from yaozarrs import open_group
 
-from opm_processing.simulation import optics, projection_step_um
+from opm_processing.simulation import acquisition_writer, projection_step_um
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
+    ScanMode,
     bin_sensor_pixels,
     capture,
     capture_scan,
 )
-from opm_processing.simulation.optics import render_scan, sum_projection
+from opm_processing.simulation.optics import render_acquisition, sum_projection
 from opm_processing.simulation.saving import camera_events, save_acquisition
+from opm_processing.simulation.scan import scan_axes
 
 pytestmark = pytest.mark.integration
 
@@ -37,7 +40,7 @@ projection_exposures = pytest.mark.parametrize(
 )
 
 
-def test_sensor_sampling(optical_volume, camera_calibration):
+def _check_sensor_sampling(optical_volume, camera_calibration):
     """Conserve photon rate on every plane, including fractional sensor bins."""
     center = len(optical_volume) // 2
     for index, plane in enumerate(optical_volume):
@@ -54,11 +57,10 @@ def test_sensor_sampling(optical_volume, camera_calibration):
     )
 
 
-def test_capture_order_and_seed(
-    optical_volume, camera_volume, camera_calibration, scene_roi, exposure_ms
+def _check_capture_order_and_seed(
+    optical_volume, camera_volume, camera_calibration, roi, exposure_ms
 ):
-    """A seeded scan must reproduce consecutive exposures in optical plane order."""
-    _, roi = scene_roi
+    """Reproduce each seeded frame in optical plane order."""
     repeat = capture_scan(
         optical_volume,
         camera_calibration,
@@ -73,185 +75,158 @@ def test_capture_order_and_seed(
         xp.testing.assert_array_equal(frame, expected)
 
 
-@pytest.fixture
-def projection_frame(
-    optical_volume, simulation_parameters, camera_calibration, exposure_ms, scene_roi
-):
-    """Expose the sheared optical sum once at the selected ROI."""
-    angle = simulation_parameters["microscope"]["angle_deg"]
-    summed = sum_projection(optical_volume, angle)
-    return capture_scan(
-        (summed,), camera_calibration, exposure_ms=exposure_ms, roi_zyx=scene_roi[1]
-    )[0]
-
-
-@pytest.fixture(scope="module")
-def camera_references(optical_settings):
-    """Share host-side camera frames across modes within one optical setting."""
-    return {}
-
-
-@pytest.fixture
-def recorded_scan(
-    request,
-    monkeypatch,
-    saved_acquisitions,
-    selected_outputs,
-    camera_references,
-    scene_roi,
-    optical_settings,
-    exposure_ms,
-    camera_calibration,
-    simulation_parameters,
-):
-    """Pair each store with a separate camera exposure of the same optical input."""
-    target, roi = scene_roi
-    angle = simulation_parameters["microscope"]["angle_deg"]
-
-    def acquire(mode, *, detector_gain_x=None):
-        gain = detector_gain_x is not None
-        calibration = replace(camera_calibration, detector_gain_x=detector_gain_x)
-        variants = selected_outputs((target, optical_settings, gain), mode, exposure_ms)
-
-        def capture_reference(planes, position):
-            """Share one direct exposure between mirror and stage recordings."""
-            scans = tuple(p.scan_um for p in planes)
-            for kind, ms in variants:
-                project = kind == "projection"
-                key = target, position, ms, project, gain
-                if key in camera_references:
-                    continue
-                images = (sum_projection(planes, angle),) if project else planes
-                frames = capture_scan(
-                    images, calibration, exposure_ms=ms, roi_zyx=position
-                )
-                camera_references[key] = scans, to_host(frames)
-
-        def render(*args, roi_zyx, **kwargs):
-            planes = render_scan(*args, roi_zyx=roi_zyx, **kwargs)
-            capture_reference(planes, roi_zyx)
-            return planes
-
-        with monkeypatch.context() as patch:
-            patch.setattr(optics, "render_scan", render)
-            path = saved_acquisitions(
-                target,
-                optical_settings,
-                exposure_ms,
-                mode,
-                detector_gain_x=detector_gain_x,
-            )
-        key = target, roi, exposure_ms, mode == "projection", gain
-        if key not in camera_references:
-            # Reused stores require a fresh optical reference for this ROI.
-            capture_reference(request.getfixturevalue("optical_volume"), roi)
-        scans, expected = camera_references[key]
-        return path, scans, xp.asarray(expected)
-
-    return acquire
-
-
-@point_roi
-@pytest.mark.parametrize(
-    "optical_settings",
-    [
-        pytest.param(
-            (projection_step_um(), "uniform", 488), id=f"{projection_step_um()}um"
-        )
-    ],
-    indirect=True,
-)
-@projection_exposures
-def test_projection_correlation(
-    projection_frame, cartesian_point_projections, exposure_ms
-):
-    """Compare the full camera image to the independent Cartesian Z sum."""
-    reference = cartesian_point_projections[exposure_ms]
-    pearson = xp.corrcoef(projection_frame.ravel(), reference.ravel())
-    assert xp.round(pearson[0, 1], 2) >= 0.80
-
-
-@pytest.mark.simulation_input(plan=scan_input)
-@scan_modes
-def test_saved_acquisition(
-    recorded_scan,
-    lab_scene,
-    scene_roi,
-    optical_settings,
-    simulation_parameters,
-    exposure_ms,
-    mode,
-):
-    """Reopen each ROI and match its recorded planes to the in-memory camera scan."""
-    target, (z, y, x) = scene_roi
-    step, profile, nm = optical_settings
-    path, scans, expected = recorded_scan(mode)
-    root = open_group(path)
+def _check_layout(root, scene, config, mode):
+    """Verify the recorded position count and mosaic overlaps once per store."""
     opm = root.attrs["opm_v2"]
-    config = opm["configuration"]
-    assert config["target"] == target
-    assert config["profile"] == profile
-    assert config["acq_config"]["opm_mode"] == mode
-
-    position = lab_scene.positions.index(scene_roi[1])
-    assert len(lab_scene.positions) == opm["index_sizes"]["p"]
-    if len(lab_scene.positions) > 1:
-        layout = simulation_parameters["lab_scenes"]
-        depth, scan_overlap, lateral = layout["overlap_zyx"]
-        overlaps = config["acq_config"]["Positions"]
+    assert opm["index_sizes"]["p"] == len(scene.positions)
+    if mode == "projection":
+        assert opm["index_sizes"] == {"t": 1, "p": len(scene.positions), "c": 1}
+    elif len(scene.positions) > 1:
+        depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
+        overlaps = opm["configuration"]["acq_config"]["Positions"]
         assert overlaps["z_axis_overlap"] == depth
-        assert overlaps["scan_axis_overlap"] == scan_overlap
-        if mode == "stage":
-            assert (
-                overlaps["scan_axis_overlap_um"]
-                == lab_scene.roi_size_zyx_um[1] * scan_overlap
-            )
+        assert overlaps["scan_axis_overlap"] == scan
         assert overlaps["tile_axis_overlap"] == lateral
+        if mode == "stage":
+            assert overlaps["scan_axis_overlap_um"] == scene.roi_size_zyx_um[1] * scan
 
-    image = position_image(root, position)
-    metadata = image.ome_metadata()
-    assert metadata.omero.channels[0].label == f"{nm}nm"
-    assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
+
+def _check_frames(image, scene, position, settings, output, scans):
+    """Check every frame against its physical stage coordinates and acquisition order."""
+    step, _, nm = settings
+    mode, ms = output
+    z, y, x = scene.positions[position]
     records = image.attrs["ome_writers"]["frame_metadata"]
-    scans = xp.asarray(scans).round(3).tolist()
-    scan_center = float(lab_scene.roi_y_um[y])
-    y_pos = float(lab_scene.roi_x_um[x].round(3))
-    z_pos = -float(lab_scene.roi_z_um[z].round(3))
+    if mode == "projection":
+        scans = [0.0]
+    else:
+        metadata = image.ome_metadata()
+        assert metadata.omero.channels[0].label == f"{nm}nm"
+        assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
+    scan_center = float(scene.roi_y_um[y])
+    y_pos = float(scene.roi_x_um[x].round(3))
+    z_pos = -float(scene.roi_z_um[z].round(3))
     for i, (scan, record) in enumerate(zip(scans, records, strict=True)):
-        assert record["event_index"] == {"t": 0, "p": position, "z": i, "c": 0}
-        assert record["exposure_time"] == exposure_ms / 1000
+        index = {"t": 0, "p": position, "c": 0}
+        if mode != "projection":
+            index["z"] = i
+            assert record["exposure_time"] == ms / 1000
+        assert record["event_index"] == index
         stage = record["event_metadata"]["Stage"]
-        assert stage["x_pos"] == round(
-            -scan_center - (scan if mode == "stage" else 0), 3
-        )
+        if mode == "projection":
+            assert stage["x_pos"] == -float(scene.roi_y_um[y].round(3))
+        else:
+            assert stage["x_pos"] == round(
+                -scan_center - (scan if mode == "stage" else 0), 3
+            )
         assert stage["y_pos"] == y_pos
         assert stage["z_pos"] == z_pos
         assert stage["laboratory_scan_um"]["z"] == -z_pos
 
-    stored = image["0"].to_tensorstore().read().result()
-    sensor_shape = simulation_parameters["camera_shape_yx"]
-    assert stored.shape == (1, 1, len(scans), *sensor_shape)
-    assert stored.dtype == xp.uint16
-    xp.testing.assert_array_equal(xp.asarray(stored[0, 0]), expected)
+
+def _check_images(root, scene, settings, output, references, sensor_shape):
+    """Reopen each position and compare every recorded camera code."""
+    mode, ms = output
+    for position, roi in enumerate(scene.positions):
+        image = position_image(root, position)
+        scans, images = references[roi]
+        _check_frames(image, scene, position, settings, output, scans)
+        stored = image["0"].to_tensorstore().read().result()
+        assert stored.dtype == xp.uint16
+        if mode == "projection":
+            expected = images[mode, ms][None]
+        else:
+            assert stored.shape == (1, 1, len(scans), *sensor_shape)
+            expected = images[ms][None, None]
+        xp.testing.assert_array_equal(xp.asarray(stored), xp.asarray(expected))
 
 
-@pytest.mark.simulation_input(plan=scan_input, gain=True)
-@scan_modes
-@point_roi
-@pytest.mark.parametrize(
-    "optical_settings",
-    [optical_case(0.4, "uniform", nm, label=f"{nm}nm") for nm in CHANNELS_NM],
-    indirect=True,
-)
-def test_saved_column_gain(
-    recorded_scan,
-    camera_gain_profile,
-    mode,
+def _camera_images(planes, camera, roi, angle, project):
+    """Check the fine scan and keep only digitized references for store readback."""
+    _check_sensor_sampling(planes, camera)
+    images = {}
+    for ms in EXPOSURES_MS:
+        frames = capture_scan(planes, camera, exposure_ms=ms, roi_zyx=roi)
+        _check_capture_order_and_seed(planes, frames, camera, roi, ms)
+        images[ms] = to_host(frames)
+    if project:
+        summed = sum_projection(planes, angle)
+        for ms in PROJECTION_EXPOSURES_MS:
+            frames = capture_scan((summed,), camera, exposure_ms=ms, roi_zyx=roi)
+            images["projection", ms] = to_host(frames)
+    return images
+
+
+@pytest.fixture
+def acquisition_camera(
+    gain, simulation_parameters, camera_calibration, camera_gain_profile
 ):
-    """Preserve the detector response in every plane of a complete point scan."""
-    path, _, expected = recorded_scan(mode, detector_gain_x=camera_gain_profile)
-    stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
-    xp.testing.assert_array_equal(xp.asarray(stored), expected)
+    """Supply matching simulation settings and an independent camera calibration."""
+    if not gain:
+        return simulation_parameters, camera_calibration
+    microscope = simulation_parameters["microscope"]
+    calibration = dict(
+        microscope["camera"], detector_gain_x=to_host(camera_gain_profile)
+    )
+    config = dict(
+        simulation_parameters, microscope=dict(microscope, camera=calibration)
+    )
+    return config, replace(camera_calibration, detector_gain_x=camera_gain_profile)
+
+
+@pytest.mark.parametrize(
+    "target, step, profile, nm, gain",
+    [
+        *product(GEOMETRIES, SCAN_STEPS_UM, PROFILES, CHANNELS_NM, (False,)),
+        *(("points", 0.4, "uniform", nm, True) for nm in CHANNELS_NM),
+    ],
+)
+def test_saved_acquisition(
+    target,
+    step,
+    profile,
+    nm,
+    gain,
+    lab_scene_factory,
+    acquisition_camera,
+    acquisition_paths,
+):
+    """Render once, check the camera on each ROI, then compare all completed stores."""
+    settings = step, profile, nm
+    scene = lab_scene_factory(target)
+    config, camera = acquisition_camera
+    outputs = list(product(get_args(ScanMode), EXPOSURES_MS))
+    project = step == projection_step_um() and not gain
+    if project:
+        outputs.extend(("projection", ms) for ms in PROJECTION_EXPOSURES_MS)
+    paths, missing = acquisition_paths(target, settings, outputs, gain=gain)
+
+    grid = scan_axes(scene, config, step)
+    references = {}
+    with acquisition_writer(
+        missing,
+        scene,
+        config,
+        scans=grid.s,
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+    ) as write:
+        for roi, planes in render_acquisition(
+            scene, config, grid, wavelength_nm=nm, profile=profile
+        ):
+            write(roi, planes)
+            scans = xp.asarray([plane.scan_um for plane in planes]).round(3).tolist()
+            images = _camera_images(
+                planes, camera, roi, config["microscope"]["angle_deg"], project
+            )
+            references[roi] = scans, images
+            del planes
+
+    for (mode, ms), path in paths.items():
+        root = open_simulation(path, target, settings, ms, mode, config)
+        _check_layout(root, scene, config, mode)
+        _check_images(root, scene, settings, (mode, ms), references, camera.shape_yx)
 
 
 def time_series_inputs(mode):
@@ -322,60 +297,47 @@ def test_saved_channel_time_series(
         assert event.exposure == EXPOSURES_MS[event.index["t"]]
 
 
-@pytest.mark.simulation_input(plan=scan_input, mode="projection")
-@projection_settings
-@projection_exposures
-def test_saved_projection(
-    recorded_scan,
-    lab_scene,
-    scene_roi,
-    optical_settings,
-    exposure_ms,
-):
-    """Match every stored projection to one exposure of the full optical sum."""
-    target, (z, y, x) = scene_roi
-    path, _, expected = recorded_scan("projection")
-    root = open_group(path)
-    opm = root.attrs["opm_v2"]
-    assert opm["configuration"]["target"] == target
-    assert opm["configuration"]["scan_step_um"] == optical_settings[0]
-    assert opm["configuration"]["profile"] == optical_settings[1]
-    assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
-    assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
-    position = lab_scene.positions.index(scene_roi[1])
-    image = position_image(root, position)
-    (record,) = image.attrs["ome_writers"]["frame_metadata"]
-    assert record["event_index"] == {"t": 0, "p": position, "c": 0}
-    stage = record["event_metadata"]["Stage"]
-    assert stage["x_pos"] == -float(lab_scene.roi_y_um[y].round(3))
-    assert stage["y_pos"] == float(lab_scene.roi_x_um[x].round(3))
-    assert stage["z_pos"] == -float(lab_scene.roi_z_um[z].round(3))
-    assert stage["laboratory_scan_um"]["z"] == float(lab_scene.roi_z_um[z].round(3))
-
-    stored = image["0"].to_tensorstore().read().result()
-    assert stored.dtype == xp.uint16
-    xp.testing.assert_array_equal(xp.asarray(stored), expected[None])
-
-
-@pytest.mark.simulation_input(
+point_projection = pytest.mark.simulation_input(
     plan=scan_input,
     mode="projection",
     target="points",
     step=projection_step_um(),
     nm=488,
 )
-@pytest.mark.parametrize("profile", input_cases(profile=PROFILES))
-@projection_exposures
-def test_projected_point_positions(
-    saved_acquisitions, cartesian_point_projections, exposure_ms, profile
-):
-    """Require zero YX displacement between the saved OPM image and Cartesian sum."""
+
+
+@pytest.fixture
+def projected_points(saved_acquisitions, exposure_ms, profile):
+    """Read the stored 488 nm point projection for the requested lateral profile."""
     path = saved_acquisitions(
         "points", (projection_step_um(), profile, 488), exposure_ms, "projection"
     )
     stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
-    observed = xp.asarray(stored, dtype=xp.float64)
+    return xp.asarray(stored, dtype=xp.float64)
+
+
+@point_projection
+@pytest.mark.parametrize("profile", input_cases(profile=("uniform",)))
+@projection_exposures
+def test_projection_correlation(
+    projected_points, cartesian_point_projections, exposure_ms
+):
+    """Compare the full camera image to the independent Cartesian Z sum."""
     reference = cartesian_point_projections[exposure_ms]
-    correlation = signal.correlate(observed, reference, mode="full", method="fft")
+    pearson = xp.corrcoef(projected_points.ravel(), reference.ravel())
+    assert xp.round(pearson[0, 1], 2) >= 0.80
+
+
+@point_projection
+@pytest.mark.parametrize("profile", input_cases(profile=PROFILES))
+@projection_exposures
+def test_projected_point_positions(
+    projected_points, cartesian_point_projections, exposure_ms
+):
+    """Require zero YX displacement between the saved OPM image and Cartesian sum."""
+    reference = cartesian_point_projections[exposure_ms]
+    correlation = signal.correlate(
+        projected_points, reference, mode="full", method="fft"
+    )
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
     assert tuple(map(int, peak)) == tuple(size - 1 for size in reference.shape)

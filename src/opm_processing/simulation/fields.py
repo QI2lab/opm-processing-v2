@@ -588,9 +588,11 @@ def sample_detector(
 
 
 @dataclass(frozen=True)
-class _ScanTransfer:
-    """Fixed detector coordinates and padded intensity transfer for one O3 scan."""
+class ScanTransfer:
+    """Detector coordinates and intensity transfer shared by one acquisition's ROIs."""
 
+    grid: ObliqueSRX
+    widefield: bool
     detector: CartesianZYX
     pitch_um: float
     psf_origin_um: float
@@ -601,15 +603,16 @@ class _ScanTransfer:
     photon_scale: xp.ndarray
 
 
-def _prepare_scan(
+def prepare_scan(
     scene: LabScene,
     config: Mapping,
     grid: ObliqueSRX,
     emission_nm: float,
-    widefield: bool,
-    dm_zernike_um: xp.ndarray | None,
-) -> _ScanTransfer:
-    """Prepare the O3 intensity OTF once for all sections and scan positions."""
+    *,
+    widefield: bool = False,
+    dm_zernike_um: xp.ndarray | None = None,
+) -> ScanTransfer:
+    """Prepare the O3 intensity OTF once for a scene, detector grid and pupil."""
     p = config["microscope"]
     pitch = p["fine_spacing_um"]
     detector = detector_coordinates(grid, p["angle_deg"])
@@ -620,7 +623,9 @@ def _prepare_scan(
     with _uncached_fft():
         otf = xp.fft.rfftn(response.intensity_zyx, s=shape)
         del response
-    return _ScanTransfer(
+    return ScanTransfer(
+        grid=grid,
+        widefield=widefield,
         detector=detector,
         pitch_um=pitch,
         psf_origin_um=axis[0],
@@ -633,12 +638,11 @@ def _prepare_scan(
 
 
 def _render_section(
-    transfer: _ScanTransfer,
+    transfer: ScanTransfer,
     axes: CartesianZYX,
     density: xp.ndarray,
     irradiance: xp.ndarray,
     windows: list[slice],
-    widefield: bool,
     target: slice,
     rates: deque[xp.ndarray],
 ) -> None:
@@ -653,7 +657,7 @@ def _render_section(
         image = convolve_fluorescence(
             density[:, ys], irradiance[i, :, ys], transfer.otf, transfer.fft_shape
         )
-        steps = range(len(rates)) if widefield else (i,)
+        steps = range(len(rates)) if transfer.widefield else (i,)
         for step in steps:
             rates[step][:, target] = sample_detector(
                 image, origin, transfer.detector, step, target, transfer.pitch_um
@@ -700,7 +704,35 @@ def o3_scan(
             if scan_step_um is None
             else scan_axes(scene, config, scan_step_um)
         )
-    transfer = _prepare_scan(scene, config, grid, emission_nm, widefield, dm_zernike_um)
+    yield from render_roi(
+        scene,
+        config,
+        prepare_scan(
+            scene,
+            config,
+            grid,
+            emission_nm,
+            widefield=widefield,
+            dm_zernike_um=dm_zernike_um,
+        ),
+        excitation_nm=excitation_nm,
+        profile=profile,
+        roi_zyx=roi_zyx,
+    )
+
+
+def render_roi(
+    scene: LabScene,
+    config: Mapping,
+    transfer: ScanTransfer,
+    *,
+    excitation_nm: float,
+    profile: Profile,
+    roi_zyx: tuple[int, int, int],
+) -> Iterator[OpticalPlane]:
+    """Illuminate and image one ROI using the acquisition's fixed O3 transfer."""
+    grid = transfer.grid
+    widefield = transfer.widefield
     radius = config["microscope"]["opm_response_half_extent_um"]
     rates = deque(
         xp.zeros((len(grid.r), len(grid.x)), dtype=xp.float32)
@@ -724,9 +756,7 @@ def o3_scan(
                 transfer.halo * transfer.pitch_um,
                 widefield,
             )
-        _render_section(
-            transfer, axes, density, irradiance, windows, widefield, target, rates
-        )
+        _render_section(transfer, axes, density, irradiance, windows, target, rates)
         del density
     scale = transfer.photon_scale
     del transfer, irradiance
