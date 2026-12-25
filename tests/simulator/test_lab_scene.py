@@ -1,4 +1,4 @@
-"""Geometry and fluorescence of the Cartesian specimens before imaging."""
+"""Physical dimensions, positions and fluorescence of the simulator's five scenes."""
 
 import pytest
 
@@ -9,177 +9,171 @@ pytestmark = pytest.mark.unit
 
 
 def _density_at(scene, x, y, z):
-    """Read the voxel nearest a physical XYZ landmark in micrometers."""
-    zz, yy, xx = scene.axes_zyx_um
-    return scene.density[
-        xp.argmin(abs(zz - z)), xp.argmin(abs(yy - y)), xp.argmin(abs(xx - x))
-    ]
+    """Read the nearest Cartesian sample at a known XYZ landmark in µm."""
+    indices = tuple(
+        xp.argmin(abs(axis - position))
+        for axis, position in zip(scene.axes_zyx_um, (z, y, x), strict=True)
+    )
+    return scene.density[indices]
+
+
+def _fluorescent_voxels(scene):
+    """Read XYZ coordinates and integrated fluorescence of nonzero voxels."""
+    z, y, x = scene.axes_zyx_um
+    density = xp.asarray(scene.density)
+    k, j, i = xp.nonzero(density)
+    volume = (x[1] - x[0]) * (y[1] - y[0]) * (z[1] - z[0])
+    return xp.column_stack((x[i], y[j], z[k])), density[k, j, i].astype(float) * volume
 
 
 def test_distributed_points_preserve_positions_and_mass(
     simulation_parameters, lab_scene_factory
 ):
-    """Each off-grid emitter has the prescribed centroid and unit integral."""
+    """Each deposited point has unit mass and its original subvoxel centroid."""
     scene = lab_scene_factory("points")
-    spacing = simulation_parameters["microscope"]["fine_spacing_um"]
-    for axis in scene.axes_zyx_um:
-        xp.testing.assert_allclose(xp.diff(axis), spacing)
-    z, y, x = scene.axes_zyx_um
-    density = xp.asarray(scene.density)
-    k, j, i = xp.nonzero(density)
-    xyz = xp.column_stack((x[i], y[j], z[k]))
-    mass = density[k, j, i].astype(float) * spacing**3
-    # The stored voxel weights have float32 precision.
-    eps = xp.finfo(scene.density.dtype).eps
+    pitch = simulation_parameters["microscope"]["fine_spacing_um"]
     centers = scene.centers_xyz_um
     assert len(centers) == simulation_parameters["lab_scenes"]["point_count"]
-    xp.testing.assert_allclose(mass.sum(), len(centers), rtol=eps)
+    for axis in scene.axes_zyx_um:
+        xp.testing.assert_allclose(xp.diff(axis), pitch)
+
+    xyz, mass = _fluorescent_voxels(scene)
+    precision = xp.finfo(scene.density.dtype).eps
+    xp.testing.assert_allclose(mass.sum(), len(centers), rtol=precision)
     for center in centers:
-        nearby = xp.all(xp.abs(xyz - center) < spacing, axis=1)
-        xp.testing.assert_allclose(mass[nearby].sum(), 1, rtol=eps)
-        centroid = xp.average(xyz[nearby], axis=0, weights=mass[nearby])
-        xp.testing.assert_allclose(centroid, center, atol=spacing * eps, rtol=0)
+        neighbors = xp.all(abs(xyz - center) < pitch, axis=1)
+        weights = mass[neighbors]
+        xp.testing.assert_allclose(weights.sum(), 1, rtol=precision)
+        measured = xp.average(xyz[neighbors], axis=0, weights=weights)
+        xp.testing.assert_allclose(measured, center, rtol=0, atol=pitch * precision)
 
 
 def test_meridian_sphere(lab_scene_factory, simulation_parameters):
-    """Check the hollow center, poles, meridian count and tube boundaries."""
+    """Trace a tube across the equator and check both poles and the hollow core."""
     scene = lab_scene_factory("sphere")
-    features = simulation_parameters["specimens"]["sphere"]["features"]
-    radius = features["diameter_um"] / 2
-    tube = features["tube_diameter_um"] / 2
+    sphere = simulation_parameters["specimens"]["sphere"]["features"]
+    radius = sphere["diameter_um"] / 2
+    tube = sphere["tube_diameter_um"] / 2
     margin = 2 * simulation_parameters["microscope"]["fine_spacing_um"]
-    inside, outside = tube - margin, tube + margin
     xp.testing.assert_array_equal(scene.centers_xyz_um, [[0, 0, 0]])
-    equator = scene.density[xp.argmin(abs(scene.axes_zyx_um[0]))]
-    assert ndimage.label(equator)[1] == features["meridians"]
     assert _density_at(scene, 0, 0, 0) == 0
-    assert _density_at(scene, 0, 0, -radius) == 1
-    assert _density_at(scene, 0, 0, radius) == 1
+    for pole in (-radius, radius):
+        assert _density_at(scene, 0, 0, pole) == 1
+
+    equator = scene.density[xp.argmin(abs(scene.axes_zyx_um.z))]
+    assert ndimage.label(equator)[1] == sphere["meridians"]
+    gap_angle = xp.pi / sphere["meridians"]
+    gap_x = radius * xp.cos(gap_angle)
+    gap_y = radius * xp.sin(gap_angle)
+    assert _density_at(scene, gap_x, gap_y, 0) == 0
+
     assert _density_at(scene, radius, 0, 0) == 1
-    assert _density_at(scene, radius + inside, 0, 0) == 1
-    assert _density_at(scene, radius + outside, 0, 0) == 0
-    assert _density_at(scene, radius - outside, 0, 0) == 0
-    assert _density_at(scene, radius, inside, 0) == 1
-    assert _density_at(scene, radius, outside, 0) == 0
-    gap = xp.pi / features["meridians"]
-    assert _density_at(scene, radius * xp.cos(gap), radius * xp.sin(gap), 0) == 0
+    for distance, expected in ((tube - margin, 1), (tube + margin, 0)):
+        assert _density_at(scene, radius + distance, 0, 0) == expected
+        assert _density_at(scene, radius - distance, 0, 0) == expected
+        assert _density_at(scene, radius, distance, 0) == expected
 
 
 def test_spheres_cover_rois_and_overlaps(lab_scene_factory, simulation_parameters):
-    """Check the meridians in every interior, shared face, edge and corner."""
+    """Each ROI contains a complete sphere and each shared region has one center."""
     scene = lab_scene_factory("spheres")
-    p = simulation_parameters["microscope"]
-    rows, columns = simulation_parameters["camera_shape_yx"]
     layout = simulation_parameters["lab_scenes"]
-    nz, ny, nx = layout["roi_count_zyx"]
-    overlap_z, overlap_y, overlap_x = layout["overlap_zyx"]
-    sphere = simulation_parameters["specimens"]["sphere"]["features"]
-    outer = (sphere["diameter_um"] + sphere["tube_diameter_um"]) / 2
+    microscope = simulation_parameters["microscope"]
+    rows, columns = simulation_parameters["camera_shape_yx"]
+    pitch = microscope["pixel_size_um"]
+    height = rows * pitch
+    depth = height * float(xp.sin(xp.deg2rad(microscope["angle_deg"])))
+    assert scene.roi_size_zyx_um == pytest.approx((depth, height, columns * pitch))
 
-    pitch = p["pixel_size_um"]
-    depth, height, width = scene.roi_size_zyx_um
-    assert depth == pytest.approx(
-        rows * pitch * float(xp.sin(xp.deg2rad(p["angle_deg"])))
-    )
-    assert height == pytest.approx(rows * pitch)
-    assert width == pytest.approx(columns * pitch)
-    z, y, x = scene.roi_z_um, scene.roi_y_um, scene.roi_x_um
-    assert (len(z), len(y), len(x)) == (nz, ny, nx)
-    xp.testing.assert_allclose(xp.diff(x), width * (1 - overlap_x))
-    xp.testing.assert_allclose(xp.diff(y), height * (1 - overlap_y))
-    xp.testing.assert_allclose(xp.diff(z), depth * (1 - overlap_z))
+    axes = scene.roi_z_um, scene.roi_y_um, scene.roi_x_um
+    sizes = scene.roi_size_zyx_um
+    counts = layout["roi_count_zyx"]
+    assert tuple(map(len, axes)) == tuple(counts)
+    # Sorted tile edges alternate between interiors and shared regions.
+    edges = []
+    for axis, size, overlap in zip(axes, sizes, layout["overlap_zyx"], strict=True):
+        xp.testing.assert_allclose(xp.diff(axis), size * (1 - overlap))
+        edges.append(xp.sort(xp.r_[axis - size / 2, axis + size / 2]))
+
     centers = scene.centers_xyz_um
+    nz, ny, nx = counts
     assert len(centers) == (2 * nz - 1) * (2 * ny - 1) * (2 * nx - 1)
+    occupancy, _ = xp.histogramdd(centers, edges[::-1])
+    xp.testing.assert_array_equal(occupancy, 1)
     assert len(xp.unique(centers[:, :2], axis=0)) == len(centers)
-    i, j = xp.triu_indices(len(centers), k=1)
-    assert xp.linalg.norm(centers[i] - centers[j], axis=1).min() > 2 * outer
+
+    sphere = simulation_parameters["specimens"]["sphere"]["features"]
     radius = sphere["diameter_um"] / 2
+    outer = radius + sphere["tube_diameter_um"] / 2
+    i, j = xp.triu_indices(len(centers), k=1)
+    assert xp.all(xp.linalg.norm(centers[i] - centers[j], axis=1) > 2 * outer)
     for cx, cy, cz in centers:
-        assert _density_at(scene, cx + radius, cy, cz) == 1
-        assert _density_at(scene, cx - radius, cy, cz) == 1
-
-    # Sorted ROI edges alternate between exclusive and shared regions.
-    z_edges = xp.sort(xp.r_[z - depth / 2, z + depth / 2])
-    y_edges = xp.sort(xp.r_[y - height / 2, y + height / 2])
-    x_edges = xp.sort(xp.r_[x - width / 2, x + width / 2])
-    counts, _ = xp.histogramdd(centers, (x_edges, y_edges, z_edges))
-    xp.testing.assert_array_equal(counts, 1)
-
-    # Each internal X boundary passes between opposite fluorescent meridians.
-    for edge in x_edges[1:-1]:
+        for x in (cx - radius, cx + radius):
+            assert _density_at(scene, x, cy, cz) == 1
+    for edge in edges[2][1:-1]:
         assert xp.any(abs(centers[:, 0] - edge) < radius)
 
-    # An interior sphere must fit in full, including the tube radius.
-    for z_idx, y_idx, x_idx in scene.positions:
-        fits_z = abs(centers[:, 2] - z[z_idx]) + outer <= depth / 2
-        fits_y = abs(centers[:, 1] - y[y_idx]) + outer <= height / 2
-        fits_x = abs(centers[:, 0] - x[x_idx]) + outer <= width / 2
-        assert xp.any(fits_z & fits_y & fits_x)
+    for roi in scene.positions:
+        origin = xp.stack([axis[i] for axis, i in zip(axes, roi, strict=True)])
+        extent = abs(centers[:, ::-1] - origin) + outer
+        assert xp.any(xp.all(extent <= xp.asarray(sizes) / 2, axis=1))
 
 
-def test_siemens_target_matches_matlab_angular_pattern(
-    simulation_parameters, lab_scene_factory
-):
-    """Check the half-bright core, angular extrema and finite sheet thickness."""
+def test_siemens_star(lab_scene_factory, simulation_parameters):
+    """Sample the core, one angular cycle and the full fluorescent Z extent."""
     scene = lab_scene_factory("siemens-star")
-    features = simulation_parameters["specimens"]["siemens-star"]["features"]
-    spacing = simulation_parameters["microscope"]["fine_spacing_um"]
-    radius = features["radius_um"] * (1 + features["center_radius_fraction"]) / 2
-    outside = int(xp.ceil(features["thickness_um"] / (2 * spacing)))
+    star = simulation_parameters["specimens"]["siemens-star"]["features"]
+    pitch = simulation_parameters["microscope"]["fine_spacing_um"]
+    radius = star["radius_um"] * (1 + star["center_radius_fraction"]) / 2
     assert _density_at(scene, 0, 0, 0).item() == pytest.approx(0.5, abs=2e-7)
     assert _density_at(scene, radius, 0, 0).item() == pytest.approx(1, abs=2e-7)
-    z = scene.axes_zyx_um[0]
-    occupied = scene.density.any(axis=(1, 2))
-    xp.testing.assert_array_equal(
-        z[occupied], xp.arange(1 - outside, outside) * spacing
-    )
-    assert _density_at(scene, radius, 0, outside * spacing).item() == pytest.approx(
+
+    # Evaluate the exact angles, which generally fall between Cartesian samples.
+    for fraction, value in ((0.25, 0.5), (0.5, 0), (0.75, 0.5), (1, 1)):
+        angle = fraction * 2 * xp.pi / star["cycles"]
+        x, y = radius * xp.cos(angle), radius * xp.sin(angle)
+        axes = tuple(xp.atleast_1d(v) for v in (0, y, x))
+        assert siemens_star(axes, **star).item() == pytest.approx(value, abs=2e-7)
+
+    first_dark = int(xp.ceil(star["thickness_um"] / (2 * pitch)))
+    depths = scene.axes_zyx_um.z[scene.density.any(axis=(1, 2))]
+    xp.testing.assert_array_equal(depths, xp.arange(1 - first_dark, first_dark) * pitch)
+    assert _density_at(scene, radius, 0, first_dark * pitch).item() == pytest.approx(
         0, abs=2e-7
     )
 
-    # The exact angular minimum and midpoint fall between Cartesian voxels.
-    half_cycle = xp.pi / features["cycles"]
-    for phase, expected in ((half_cycle, 0), (half_cycle / 2, 0.5)):
-        axes = tuple(
-            xp.asarray(v).reshape(1)
-            for v in (0, radius * xp.sin(phase), radius * xp.cos(phase))
-        )
-        assert siemens_star(axes, **features).item() == pytest.approx(
-            expected, abs=2e-7
-        )
-
 
 def test_line_pairs(simulation_parameters, lab_scene_factory):
-    """Resolve the prescribed pair spacings and integrated line lengths."""
+    """Verify the spacing, physical dimensions and integrated length of the cylinders."""
     scene = lab_scene_factory("line-pairs")
-    features = simulation_parameters["specimens"]["line-pairs"]["features"]
-    spacing = simulation_parameters["microscope"]["fine_spacing_um"]
-    z, y, x = scene.axes_zyx_um
-    profile = scene.density.sum(axis=(0, 1), dtype=float)
-    occupied = x[profile > 0]
-    pairs = scene.centers_xyz_um[:, 0].reshape(-1, 2)
+    lines = simulation_parameters["specimens"]["line-pairs"]["features"]
+    pitch = simulation_parameters["microscope"]["fine_spacing_um"]
+    centers = scene.centers_xyz_um
+    pairs = centers[:, 0].reshape(-1, 2)
     xp.testing.assert_allclose(
-        pairs[:, 1] - pairs[:, 0],
-        xp.asarray(features["gaps_um"]),
-        rtol=0,
-        atol=2e-15,
+        pairs[:, 1] - pairs[:, 0], xp.asarray(lines["gaps_um"]), rtol=0, atol=2e-15
     )
     xp.testing.assert_allclose(
-        pairs[1:, 0] - pairs[:-1, 1], features["pair_gap_um"], atol=2e-15
+        pairs[1:, 0] - pairs[:-1, 1], lines["pair_gap_um"], atol=2e-15
     )
-    for center in pairs.ravel():
-        assert xp.min(abs(occupied - center)) <= spacing / 2
-    voxel_volume = xp.prod(xp.stack([axis[1] - axis[0] for axis in (z, y, x)]))
-    boundaries = (pairs[:-1, 1] + pairs[1:, 0]) / 2
-    masses = xp.stack(
-        [
-            part.sum() * voxel_volume
-            for part in xp.split(profile, xp.searchsorted(x, boundaries).tolist())
-        ]
-    )
-    xp.testing.assert_allclose(masses, 2 * features["length_um"], rtol=1e-6)
+
+    xyz, mass = _fluorescent_voxels(scene)
+    distance = abs(xyz[:, 0, None] - centers[:, 0])
+    assert xp.all(distance.min(axis=0) <= pitch / 2)
+    nearest = distance.argmin(axis=1)
+    length, diameter = lines["length_um"], lines["diameter_um"]
+    half_size = xp.asarray([diameter, length, diameter]) / 2
+    # A boundary lies within half a voxel plus half a subvoxel of its end sample.
+    subpitch = pitch / lines["voxel_samples"]
+    for i, center in enumerate(centers):
+        points = xyz[nearest == i] - center
+        ends = xp.stack((points.min(axis=0), points.max(axis=0)))
+        xp.testing.assert_allclose(
+            ends, xp.stack((-half_size, half_size)), rtol=0, atol=(pitch + subpitch) / 2
+        )
+
+    pair_mass = xp.bincount(nearest // 2, weights=mass, minlength=len(pairs))
+    xp.testing.assert_allclose(pair_mass, 2 * length, rtol=1e-6)
     xp.testing.assert_allclose(
-        profile.sum() * voxel_volume,
-        pairs.size * features["length_um"],
-        rtol=xp.finfo(scene.density.dtype).eps,
+        mass.sum(), len(centers) * length, rtol=xp.finfo(scene.density.dtype).eps
     )
