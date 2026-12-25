@@ -20,8 +20,8 @@ from tests.fixtures.optics import (
 )
 
 from opm_processing.simulation import (
-    PROJECTION_STEP_UM,
     clear_simulation_caches,
+    projection_step_um,
     simulate_acquisition,
 )
 from opm_processing.simulation.backend import xp
@@ -47,7 +47,7 @@ def output_directory():
     "step, ms, mode",
     [
         *product(SCAN_STEPS_UM, EXPOSURES_MS, get_args(ScanMode)),
-        *((PROJECTION_STEP_UM, ms, "projection") for ms in PROJECTION_EXPOSURES_MS),
+        *((projection_step_um(), ms, "projection") for ms in PROJECTION_EXPOSURES_MS),
     ],
 )
 def test_generate_acquisition(

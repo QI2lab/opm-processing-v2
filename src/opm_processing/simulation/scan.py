@@ -12,11 +12,9 @@ from opm_processing.simulation.lab_scene import centered_axis
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import LabScene
 
 Profile = Literal["uniform", "edge-taper", "edge-taper-dip"]
-PROJECTION_STEP_UM = 0.4
 
 
 @dataclass(frozen=True)
@@ -29,12 +27,12 @@ class OpticalPlane:
     photons_per_ms: xp.ndarray
 
 
-def validate_scan_step(mode: AcquisitionMode, scan_step_um: float) -> None:
-    """Keep the simulated projection sweep and its recorded spacing consistent."""
-    if mode == "projection" and scan_step_um != PROJECTION_STEP_UM:
-        raise ValueError(
-            f"Projection mode requires a {PROJECTION_STEP_UM} µm scan step"
-        )
+def projection_step_um(requested_um: float | None = None) -> float:
+    """Return the projection sweep spacing and reject incompatible scan steps."""
+    step_um = 0.4
+    if requested_um is not None and requested_um != step_um:
+        raise ValueError(f"Projection mode requires a {step_um} µm scan step")
+    return step_um
 
 
 def camera_grid_center(

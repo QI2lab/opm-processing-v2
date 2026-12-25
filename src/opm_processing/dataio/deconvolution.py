@@ -259,7 +259,7 @@ def load_deconvolution_psfs(
             for path in tqdm(measured_paths, desc="PSFs", unit="PSF")
         ], None
     from opm_processing.imageprocessing.opmpsf import prepare_rlgc_kernel
-    from opm_processing.simulation import PROJECTION_STEP_UM, load_config
+    from opm_processing.simulation import load_config, projection_step_um
     from opm_processing.simulation.optics import point_response
 
     config = load_config()
@@ -267,7 +267,7 @@ def load_deconvolution_psfs(
     config["camera_shape_yx"] = [sizes["y"], sizes["x"]]
     p = config["microscope"]
     p.update(pixel_size_um=acquisition.pixel_size_um, angle_deg=acquisition.angle_deg)
-    step = PROJECTION_STEP_UM if projection else reconstruction_step_um
+    step = projection_step_um() if projection else reconstruction_step_um
     if step is None:
         step = acquisition.scan_axis_step_um
     emissions = emission_wavelengths_from_metadata(acquisition)

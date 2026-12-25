@@ -20,7 +20,7 @@ from tests.fixtures.optics import (
 )
 from yaozarrs import open_group
 
-from opm_processing.simulation import PROJECTION_STEP_UM, optics
+from opm_processing.simulation import optics, projection_step_um
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     bin_sensor_pixels,
@@ -154,7 +154,11 @@ def recorded_scan(
 @point_roi
 @pytest.mark.parametrize(
     "optical_settings",
-    [pytest.param((PROJECTION_STEP_UM, "uniform", 488), id=f"{PROJECTION_STEP_UM}um")],
+    [
+        pytest.param(
+            (projection_step_um(), "uniform", 488), id=f"{projection_step_um()}um"
+        )
+    ],
     indirect=True,
 )
 @projection_exposures
@@ -334,7 +338,7 @@ def test_saved_projection(
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     assert opm["configuration"]["target"] == target
-    assert opm["configuration"]["scan_step_um"] == PROJECTION_STEP_UM
+    assert opm["configuration"]["scan_step_um"] == optical_settings[0]
     assert opm["configuration"]["profile"] == optical_settings[1]
     assert opm["configuration"]["acq_config"]["opm_mode"] == "projection"
     assert opm["index_sizes"] == {"t": 1, "p": len(lab_scene.positions), "c": 1}
@@ -354,7 +358,11 @@ def test_saved_projection(
 
 
 @pytest.mark.simulation_input(
-    plan=scan_input, mode="projection", target="points", step=PROJECTION_STEP_UM, nm=488
+    plan=scan_input,
+    mode="projection",
+    target="points",
+    step=projection_step_um(),
+    nm=488,
 )
 @pytest.mark.parametrize("profile", input_cases(profile=PROFILES))
 @projection_exposures
@@ -363,7 +371,7 @@ def test_projected_point_positions(
 ):
     """Require zero YX displacement between the saved OPM image and Cartesian sum."""
     path = saved_acquisitions(
-        "points", (PROJECTION_STEP_UM, profile, 488), exposure_ms, "projection"
+        "points", (projection_step_um(), profile, 488), exposure_ms, "projection"
     )
     stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
     observed = xp.asarray(stored, dtype=xp.float64)

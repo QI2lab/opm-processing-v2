@@ -7,7 +7,7 @@ from itertools import product
 from typing import TYPE_CHECKING
 
 from opm_processing.simulation.camera import Camera
-from opm_processing.simulation.scan import scan_axes, validate_scan_step
+from opm_processing.simulation.scan import projection_step_um, scan_axes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -138,7 +138,8 @@ def save_simulation(
     scans: Sequence[float] | None = None,
 ) -> Path:
     """Save precomputed frames using the original scan positions in µm when supplied."""
-    validate_scan_step(mode, scan_step_um)
+    if mode == "projection":
+        scan_step_um = projection_step_um(scan_step_um)
     if scans is None:
         scans = () if mode == "projection" else scan_axes(scene, config, scan_step_um).s
     writer = simulation_writer(

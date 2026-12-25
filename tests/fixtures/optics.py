@@ -16,8 +16,8 @@ from opm_v2.utils.metadata_serialization import json_metadata
 from yaozarrs import open_group
 
 from opm_processing.simulation import (
-    PROJECTION_STEP_UM,
     load_config,
+    projection_step_um,
     simulate_acquisitions,
 )
 from opm_processing.simulation.backend import xp
@@ -273,7 +273,7 @@ def optical_cases(steps):
 
 
 projection_settings = pytest.mark.parametrize(
-    "optical_settings", optical_cases((PROJECTION_STEP_UM,)), indirect=True
+    "optical_settings", optical_cases((projection_step_um(),)), indirect=True
 )
 
 

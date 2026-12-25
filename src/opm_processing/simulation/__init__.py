@@ -13,11 +13,7 @@ from opm_processing.simulation.backend import gpu, release_buffers, to_host, xp
 from opm_processing.simulation.camera import Camera, capture_exposures, pixel_weights
 from opm_processing.simulation.lab_scene import make_lab_scene
 from opm_processing.simulation.saving import simulation_writer
-from opm_processing.simulation.scan import (
-    PROJECTION_STEP_UM,
-    scan_axes,
-    validate_scan_step,
-)
+from opm_processing.simulation.scan import projection_step_um, scan_axes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -32,9 +28,9 @@ if TYPE_CHECKING:
     WritersByExposure = dict[float, list[Callable[[np.ndarray], None]]]
 
 __all__ = [
-    "PROJECTION_STEP_UM",
     "clear_simulation_caches",
     "load_config",
+    "projection_step_um",
     "simulate_acquisition",
     "simulate_acquisitions",
 ]
@@ -144,8 +140,8 @@ def simulate_acquisitions(
     Mirror and stage scans share camera frames at a given exposure. Projection
     integrates the fine optical sweep before its separate camera exposure.
     """
-    for mode, _ in outputs:
-        validate_scan_step(mode, scan_step_um)
+    if any(mode == "projection" for mode, _ in outputs):
+        scan_step_um = projection_step_um(scan_step_um)
     camera = Camera.from_config(config)
     grid = scan_axes(scene, config, scan_step_um)
     angle = config["microscope"]["angle_deg"]
