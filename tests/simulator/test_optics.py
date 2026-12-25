@@ -11,18 +11,15 @@ from tests.fixtures.optics import (
     projection_settings,
 )
 
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
-from opm_processing.simulation.fields import (
-    _o3_focal_grid,
-    _o3_plane,
-    o3_psf,
-)
+from opm_processing.simulation.fields import _o3_plane, o3_psf
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.optics import (
     _response_axes,
     cartesian_scan,
     detection_psf,
+    illuminated_point,
     point_photon_rates,
     render_scan,
     sum_projection,
@@ -32,6 +29,7 @@ from opm_processing.simulation.scan import (
     illumination_profile,
     light_sheet,
     sample_cartesian,
+    scan_axes,
     sheet_geometry,
 )
 
@@ -40,208 +38,190 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_lateral_illumination(simulation_parameters, illumination_fields, profile):
-    """Check the field center, half-depth of the dip, quarter width and edge."""
+    """Check symmetry and the configured taper and dip at their physical landmarks."""
     config = simulation_parameters
     width = config["camera_shape_yx"][1] * config["microscope"]["pixel_size_um"]
     optics = config["optics"]
-    x = width * xp.asarray([0, optics["dip_fwhm_fraction"] / 2, 0.25, 0.5])
-    power = illumination_profile(x, width, profile, config)
-    xp.testing.assert_array_equal(
-        power, illumination_profile(-x, width, profile, config)
-    )
-
-    if profile == "uniform":
-        xp.testing.assert_array_equal(power, 1)
-    elif profile == "edge-taper":
-        edge = optics["edge_fraction"]
-        xp.testing.assert_allclose(power[[0, 2, 3]], [1, (1 + edge) / 2, edge])
-    else:
-        taper = illumination_profile(x, width, "edge-taper", config)
-        depth = optics["dip_depth"]
-        xp.testing.assert_allclose(power[:2] / taper[:2], [1 - depth, 1 - depth / 2])
+    half_dip = optics["dip_fwhm_fraction"] / 2
+    x = width * xp.asarray([0, half_dip, 0.25, 0.5])
+    left, right = illumination_profile(xp.stack((-x, x)), width, profile, config)
+    xp.testing.assert_array_equal(left, right)
 
     field = illumination_fields[profile]
     if profile == "uniform":
+        xp.testing.assert_array_equal(right, 1)
         xp.testing.assert_array_equal(field, 1)
+        return
+
+    assert xp.all(field[:, [0, -1]] < field.max())
+    if profile == "edge-taper":
+        edge = optics["edge_fraction"]
+        xp.testing.assert_allclose(right[[0, 2, 3]], [1, (1 + edge) / 2, edge])
     else:
-        assert xp.all(field[:, [0, -1]] < field.max())
-    if profile == "edge-taper-dip":
+        taper = illumination_profile(x[:2], width, "edge-taper", config)
+        depth = optics["dip_depth"]
+        xp.testing.assert_allclose(right[:2] / taper, [1 - depth, 1 - depth / 2])
         assert xp.all(field[:, field.shape[1] // 2] < field.max())
 
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_illumination_application(lab_scene_factory, simulation_parameters, profile):
-    """Check the illuminated point density before sheet excitation and blur."""
+    """Each Cartesian voxel receives the profile at its own X coordinate."""
     scene = lab_scene_factory("points")
-    p = simulation_parameters["microscope"]
-    radius_zx = (p["opm_response_half_extent_um"],) * 2
-    z, y, x = scene.axes_zyx_um
-    illuminated = xp.zeros(scene.density.shape, dtype=scene.density.dtype)
-    (bz, by, bx), volume = apply_lateral_profile(
-        scene, (0, 0, 0), radius_zx, simulation_parameters, profile
+    radius = simulation_parameters["microscope"]["opm_response_half_extent_um"]
+    axes, illuminated = apply_lateral_profile(
+        scene, (0, 0, 0), (radius, radius), simulation_parameters, profile
     )
-    indices = xp.ix_(z.searchsorted(bz), y.searchsorted(by), x.searchsorted(bx))
-    illuminated[indices] = volume
-
-    field = illumination_profile(
-        x, scene.roi_size_zyx_um[2], profile, simulation_parameters
+    for actual, expected in zip(axes, scene.axes_zyx_um, strict=True):
+        xp.testing.assert_array_equal(actual, expected)
+    lateral = illumination_profile(
+        axes.x, scene.roi_size_zyx_um[2], profile, simulation_parameters
     )
-    xp.testing.assert_array_equal(illuminated, xp.asarray(scene.density) * field)
+    xp.testing.assert_array_equal(illuminated, xp.asarray(scene.density) * lateral)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
 @pytest.mark.parametrize("scan_um", SCAN_STEPS_UM)
 def test_moving_light_sheet(simulation_parameters, nm, scan_um):
-    """Check the axis and local 1/e² radius at the waist and one Rayleigh length."""
+    """Evaluate the beam axis and one local radius at the waist and Rayleigh length."""
     p = simulation_parameters["microscope"]
     wavelength = nm / 1000
     waist = wavelength / (xp.pi * simulation_parameters["optics"]["illumination_na"])
-    index = p["refractive_index"]
-    rayleigh = xp.pi * index * waist**2 / wavelength
-    theta = xp.deg2rad(p["angle_deg"])
-    sine, cosine = xp.sin(theta), xp.cos(theta)
-    root_two = float(xp.sqrt(2))
-    along = xp.asarray([0, 0, rayleigh, rayleigh])
-    across = xp.asarray([0, waist, 0, waist * root_two])
-    y = scan_um + along * cosine - across * sine
-    z = along * sine + across * cosine
-    power = light_sheet(y, z, scan_um, nm, simulation_parameters)
-    edge = float(xp.exp(-2))
-    expected = [1, edge, 1 / root_two, edge / root_two]
-    xp.testing.assert_allclose(power, expected)
-    # Moving the sample by -scan_um through a fixed sheet gives the same excitation.
-    fixed = light_sheet(y - scan_um, z, 0, nm, simulation_parameters)
+    rayleigh = xp.pi * p["refractive_index"] * waist**2 / wavelength
+
+    # Rows select propagation distance. Columns select the axis and 1/e² radius.
+    expansion = xp.sqrt(xp.asarray([1.0, 2.0]))[:, None]
+    along = xp.asarray([0.0, rayleigh])[:, None]
+    normal = expansion * xp.asarray([0.0, waist])
+    angle = xp.deg2rad(p["angle_deg"])
+    y = along * xp.cos(angle) - normal * xp.sin(angle)
+    z = along * xp.sin(angle) + normal * xp.cos(angle)
+    expected = xp.exp(xp.asarray([0.0, -2.0])) / expansion
+    moving = light_sheet(y + scan_um, z, scan_um, nm, simulation_parameters)
+    fixed = light_sheet(y, z, 0.0, nm, simulation_parameters)
+    xp.testing.assert_allclose(moving, expected)
     xp.testing.assert_allclose(fixed, expected)
-
-
-@pytest.fixture(scope="module", params=CHANNELS_NM)
-def point_psf(request, simulation_parameters):
-    """Use the full oblique point support at both channel wavelengths."""
-    p = simulation_parameters["microscope"]
-    response = o3_psf(simulation_parameters, request.param)
-    grid = _response_axes(p, response.axis_um)
-    focus = _o3_focal_grid(response.axis_um, p)
-    image = _o3_plane(response.intensity_zyx, focus, p) / response.focal_sum
-    return grid, response, image
-
-
-def test_oblique_psf_is_centered(simulation_parameters, point_psf):
-    """The relay peaks at the origin and its full in-focus O3 image sums to one."""
-    p = simulation_parameters["microscope"]
-    axes, response, focus = point_psf
-    scans, rows, columns = axes
-    psf = (
-        xp.stack(
-            [
-                _o3_plane(
-                    response.intensity_zyx, ObliqueSRX(s, rows[:, None], columns), p
-                )
-                for s in scans
-            ]
-        )
-        / response.focal_sum
-    )
-    peak = xp.unravel_index(xp.argmax(psf), psf.shape)
-    for axis, index in zip(axes, peak, strict=True):
-        assert len(axis) == 2 * index + 1
-        assert axis[index] == 0
-    assert xp.allclose(psf, psf[..., ::-1], rtol=1e-7, atol=1e-5 * psf.max())
-    xp.testing.assert_allclose(focus.sum(), 1, rtol=1e-6)
-
-
-def test_psf_normalization_independent_of_width(simulation_parameters, point_psf):
-    """Cropping the O3 image at focus collects less light at the same peak."""
-    p = simulation_parameters["microscope"]
-    grid, response, large = point_psf
-    focus = _o3_focal_grid(grid.x, p)
-    cropped = focus._replace(x=focus.x[1:-1])
-    small = _o3_plane(response.intensity_zyx, cropped, p) / response.focal_sum
-    xp.testing.assert_allclose(small.max(), large.max(), rtol=1e-6)
-    assert small.sum() < large.sum()
 
 
 @pytest.fixture(scope="module")
 def centered_point(lab_scene_factory):
-    """Place one unit-mass point at the origin of the existing laboratory grid."""
+    """Deposit one unit of fluorescence at the origin of the point scene."""
     scene = lab_scene_factory("points")
     origin = xp.zeros((1, 3))
-    return replace(
-        scene,
-        centers_xyz_um=origin,
-        density=point_sources(scene.axes_zyx_um, origin),
-    )
+    density = point_sources(scene.axes_zyx_um, origin)
+    return replace(scene, centers_xyz_um=origin, density=to_host(density))
 
 
-def _point_scan(scene, config, optical_settings):
-    """Render the scene and generate a separate flat-mirror PSF for comparison."""
-    step, profile, nm = optical_settings
-    scan = tuple(
-        render_scan(scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step)
-    )
-    response = o3_psf(config, emission_nm=nm, dm_zernike_um=None)
-    p = config["microscope"]
+@pytest.mark.parametrize("nm", CHANNELS_NM)
+def test_oblique_psf_is_centered(simulation_parameters, nm):
+    """Check the flat-mirror response on the complete tilted grid."""
+    p = simulation_parameters["microscope"]
+    response = o3_psf(simulation_parameters, nm)
     axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
     assert response.intensity_zyx.shape == (len(axis),) * 3
-    return scan, response
+    grid = _response_axes(p, response.axis_um)
+    psf = (
+        xp.stack(
+            [
+                _o3_plane(
+                    response.intensity_zyx, ObliqueSRX(s, grid.r[:, None], grid.x), p
+                )
+                for s in grid.s
+            ]
+        )
+        / response.focal_sum
+    )
+
+    peak = xp.unravel_index(psf.argmax(), psf.shape)
+    for coordinates, i in zip(grid, peak, strict=True):
+        assert len(coordinates) == 2 * i + 1
+        assert coordinates[i] == 0
+    assert xp.allclose(psf, psf[..., ::-1], rtol=1e-7, atol=1e-5 * psf.max())
+    focus = psf[len(grid.s) // 2]
+    xp.testing.assert_allclose(focus.sum(dtype=xp.float64), 1, rtol=1e-6)
+
+
+@pytest.mark.parametrize("nm", CHANNELS_NM)
+def test_psf_normalization_independent_of_width(
+    centered_point, simulation_parameters, nm
+):
+    """A narrower detector collects less fluorescence at the same peak rate."""
+    p = simulation_parameters["microscope"]
+    height, width = simulation_parameters["camera_shape_yx"]
+    # The narrow detector spans one response radius, centered on the same point.
+    narrow = round(p["opm_response_half_extent_um"] / p["pixel_size_um"])
+    images = []
+    for columns in (narrow, width):
+        config = dict(simulation_parameters, camera_shape_yx=(height, columns))
+        (focus,) = render_scan(centered_point, config, wavelength_nm=nm)
+        images.append(focus.photons_per_ms)
+
+    small, full = images
+    xp.testing.assert_allclose(small.max(), full.max(), rtol=1e-6)
+    assert small.sum(dtype=xp.float64) < full.sum(dtype=xp.float64)
 
 
 def test_centered_point_image(centered_point, simulation_parameters, optical_settings):
-    """Check oblique point placement, symmetry and the full 3D photon response."""
-    _, profile, nm = optical_settings
+    """Compare the entire OPM scan to a directly sampled, illuminated O3 response."""
+    step, profile, nm = optical_settings
     config = simulation_parameters
     p = config["microscope"]
-    scan, response = _point_scan(centered_point, config, optical_settings)
-    peaks = xp.stack([plane.photons_per_ms.max() for plane in scan])
-    focus = scan[int(xp.argmax(peaks))]
-    assert focus.scan_um == 0
-    # An even-length axis has two samples equidistant from the origin.
+    grid = scan_axes(centered_point, config, step)
+    scan = render_scan(
+        centered_point, config, wavelength_nm=nm, profile=profile, grid=grid
+    )
+    response = o3_psf(config, nm)
+    power = illumination_profile(
+        xp.asarray(0.0), centered_point.roi_size_zyx_um[2], profile, config
+    )
+    scale = config["optics"]["source_rate_per_ms"] * power / response.focal_sum
+
+    scans, peaks, errors = [], [], []
+    for s, plane in zip(grid.s, scan, strict=True):
+        samples = ObliqueSRX(s, grid.r[:, None], grid.x)
+        blur = _o3_plane(response.intensity_zyx, samples, p)
+        expected = scale * illuminated_point(blur, 0.0, 0.0, s, nm, config)
+        measured = plane.photons_per_ms
+        scans.append(plane.scan_um)
+        peaks.append(measured.max())
+        errors.append(xp.abs(measured - expected).max())
+        if s == 0:
+            focus = plane
+            reference = expected
+
+    # An even detector has two equally close samples on each axis.
+    peaks = xp.stack(peaks)
+    assert scans[int(peaks.argmax())] == 0
     rows = abs(focus.row_um) == abs(focus.row_um).min()
     cols = abs(focus.x_um) == abs(focus.x_um).min()
     lines = focus.photons_per_ms[rows]
-    central = lines[:, cols]
-    assert central.max() == peaks.max()
+    center = lines[:, cols]
+    expected_center = reference[rows][:, cols]
+    assert center.max() == peaks.max()
     xp.testing.assert_allclose(lines, lines[:, ::-1], atol=1e-5 * float(peaks.max()))
-
-    # Sample the point response directly, independently of the specimen FFT.
-    grid = ObliqueSRX(0.0, focus.row_um[rows, None], focus.x_um[cols])
-    peak = _o3_plane(response.intensity_zyx, grid, p) / response.focal_sum
-    optics = config["optics"]
-    power = 1 - optics["dip_depth"] if profile == "edge-taper-dip" else 1
-    expected = optics["source_rate_per_ms"] * power * peak
-    xp.testing.assert_allclose(central, expected, rtol=1e-3)
-
-    errors = []
-    for plane in scan:
-        grid = ObliqueSRX(plane.scan_um, plane.row_um[:, None], plane.x_um)
-        sheet = light_sheet(0.0, 0.0, plane.scan_um, nm, config)
-        reference = _o3_plane(response.intensity_zyx, grid, p) * (
-            sheet * power * optics["source_rate_per_ms"] / response.focal_sum
-        )
-        errors.append(xp.abs(plane.photons_per_ms - reference).max())
-
-    assert xp.stack(errors).max() < 1e-3 * expected.max()
+    xp.testing.assert_allclose(center, expected_center, rtol=1e-3)
+    assert xp.stack(errors).max() < 1e-3 * expected_center.max()
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)
 def test_cartesian_point_image(
     centered_point, simulation_parameters, cartesian_z_um, nm
 ):
-    """Compare the full Cartesian scan to the PSF weighted by the sheet at its waist."""
-    config = simulation_parameters
-    pitch = config["microscope"]["fine_spacing_um"]
-    optics = config["optics"]
-    waist = (nm / 1000) / (xp.pi * optics["illumination_na"])
-    axes, psf = detection_psf(config, nm)
-    origin = CartesianZYX(*(axis[0] for axis in axes))
+    """Compare every Cartesian sample to the untilted O1 point and its XY sheet."""
+    p = simulation_parameters["microscope"]
+    config = dict(simulation_parameters, microscope=dict(p, angle_deg=0.0))
+    pitch = p["fine_spacing_um"]
+    scale = config["optics"]["source_rate_per_ms"] * pitch**2
+    _, psf = detection_psf(config, nm)
     psf = psf.astype(xp.float64)
-    scan = cartesian_scan(centered_point, config, wavelength_nm=nm, z_um=cartesian_z_um)
-
+    scan = cartesian_scan(
+        centered_point, simulation_parameters, wavelength_nm=nm, z_um=cartesian_z_um
+    )
     peaks, errors = [], []
-    for z, plane in zip(cartesian_z_um, scan, strict=True):
-        points = CartesianZYX(z, plane.y_um[:, None], plane.x_um)
-        response = sample_cartesian(psf, origin, points, pitch)
-        sheet = xp.exp(-2 * (z / waist) ** 2)
-        expected = optics["source_rate_per_ms"] * pitch**2 * sheet * response
+    for depth, plane in zip(cartesian_z_um, scan, strict=True):
+        samples = CartesianZYX(depth, plane.y_um[:, None], plane.x_um)
+        blur = sample_cartesian(psf, None, samples, pitch)
+        expected = scale * illuminated_point(blur, 0.0, -depth, 0.0, nm, config)
         peaks.append(expected.max())
         errors.append(xp.abs(plane.photons_per_ms - expected).max())
 
@@ -250,93 +230,89 @@ def test_cartesian_point_image(
 
 @pytest.fixture(scope="module")
 def emitter_positions(lab_scene, simulation_parameters):
-    """Project the known emitter coordinates independently of the rendered image."""
+    """Project the recorded Cartesian centers onto the oblique axes."""
     x, y, z = lab_scene.centers_xyz_um.T
     theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
-    return xp.column_stack(CartesianZYX(z, y, x).to_oblique(theta))
-
-
-@pytest.fixture(scope="module")
-def distributed_scan(lab_scene, simulation_parameters, optical_settings):
-    """Share the distributed point scan and its response across the point checks."""
-    return _point_scan(lab_scene, simulation_parameters, optical_settings)
-
-
-@pytest.fixture
-def emitter_peaks(lab_scene, simulation_parameters, optical_settings, distributed_scan):
-    """Locate isolated peaks before stacking the scan on the GPU."""
-    _, response = distributed_scan
-    rates = point_photon_rates(
-        lab_scene, simulation_parameters, *optical_settings, response=response
-    )
-    return [(indices, rate.argmax()) for indices, rate in rates]
+    return CartesianZYX(z, y, x).to_oblique(theta)
 
 
 @point_roi
 class TestDistributedPoints:
-    """Check the recorded grid and each sampled point in the same scan."""
+    """Measure the original emitters in one optical scan for each setting."""
 
     @projection_settings
-    def test_sum_projection(self, distributed_scan, simulation_parameters):
-        """Shearing along Y must preserve each X column's total photon rate."""
-        optical_volume, _ = distributed_scan
+    def test_sum_projection(self, optical_volume, simulation_parameters):
+        """Allow the whole shear and conserve the photon rate in every X column."""
         angle = simulation_parameters["microscope"]["angle_deg"]
-        # Y = r cos(theta) + s. Allow the full scan displacement on both sides.
         rows = optical_volume[0].row_um
         pitch = rows[1] - rows[0]
+        # Lab Y = r cos(θ) + s. Leave room for the largest scan displacement.
         pad = int(xp.ceil(optical_volume[-1].scan_um / pitch))
-        extended_rows = rows[0] + xp.arange(-pad, len(rows) + pad) * pitch
-        padded = [
+        extended = rows[0] + xp.arange(-pad, len(rows) + pad) * pitch
+        padded = (
             replace(
                 plane,
-                row_um=extended_rows,
+                row_um=extended,
                 photons_per_ms=xp.pad(plane.photons_per_ms, ((pad, pad), (0, 0))),
             )
             for plane in optical_volume
-        ]
+        )
         projection = sum_projection(padded, angle)
         columns = xp.stack(
-            [p.photons_per_ms.sum(axis=0, dtype=xp.float64) for p in optical_volume]
+            [
+                plane.photons_per_ms.sum(axis=0, dtype=xp.float64)
+                for plane in optical_volume
+            ]
         )
         xp.testing.assert_allclose(
-            projection.photons_per_ms.sum(axis=0),
-            columns.sum(axis=0),
-            rtol=1e-8,
+            projection.photons_per_ms.sum(axis=0), columns.sum(axis=0), rtol=1e-8
         )
 
     def test_oblique_geometry(
         self,
         emitter_positions,
         lab_scene,
-        distributed_scan,
+        optical_volume,
         optical_settings,
         simulation_parameters,
     ):
-        """The sheet crosses each point at s = y − z cot θ."""
-        optical_volume, _ = distributed_scan
+        """Measure the normal distance to each emitter from its known crossing."""
         step, _, nm = optical_settings
+        p = simulation_parameters["microscope"]
         scans = xp.asarray([plane.scan_um for plane in optical_volume])
-        rows, x = optical_volume[0].row_um, optical_volume[0].x_um
-        pitch = simulation_parameters["microscope"]["fine_spacing_um"]
-        for axis, spacing in ((scans, step), (rows, pitch), (x, pitch)):
+        rows, columns = optical_volume[0].row_um, optical_volume[0].x_um
+        for axis, spacing in zip(
+            (scans, rows, columns),
+            (step, p["fine_spacing_um"], p["fine_spacing_um"]),
+            strict=True,
+        ):
             xp.testing.assert_allclose(xp.diff(axis), spacing)
             xp.testing.assert_array_equal(axis, -axis[::-1])
 
         _, y, z = lab_scene.centers_xyz_um.T
         distance, _, _ = sheet_geometry(y, z, scans[:, None], nm, simulation_parameters)
-        theta = xp.deg2rad(simulation_parameters["microscope"]["angle_deg"])
-        xp.testing.assert_allclose(
-            distance, (scans[:, None] - emitter_positions[:, 0]) * xp.sin(theta)
+        expected = (scans[:, None] - emitter_positions.s) * xp.sin(
+            xp.deg2rad(p["angle_deg"])
         )
+        xp.testing.assert_allclose(distance, expected)
 
     def test_sampled_emitter_positions(
-        self, emitter_positions, emitter_peaks, distributed_scan
+        self,
+        emitter_positions,
+        lab_scene,
+        optical_volume,
+        optical_settings,
+        simulation_parameters,
     ):
-        """Locate each emitter in its own PSF window on the recorded grid."""
-        optical_volume, _ = distributed_scan
-        volume = xp.stack([plane.photons_per_ms for plane in optical_volume])
+        """Compare each recorded peak to that emitter's sampled O3 response."""
+        response = o3_psf(simulation_parameters, optical_settings[2])
+        rates = point_photon_rates(
+            lab_scene, simulation_parameters, *optical_settings, response=response
+        )
+        measured = xp.stack([plane.photons_per_ms for plane in optical_volume])
         for center, (indices, expected) in zip(
-            emitter_positions, emitter_peaks, strict=True
+            xp.column_stack(emitter_positions), rates, strict=True
         ):
-            observed = volume[indices]
-            assert observed.argmax() == expected, f"Emitter at {center} µm"
+            assert measured[indices].argmax() == expected.argmax(), (
+                f"Emitter at {center} µm"
+            )
