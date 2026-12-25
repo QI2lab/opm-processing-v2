@@ -164,6 +164,11 @@ def illumination_profile(
     return power.astype(xp.float32)
 
 
+def axis_slice(axis: xp.ndarray, lower: float, upper: float) -> slice:
+    """Select samples between two physical coordinates, including both endpoints."""
+    return slice(axis.searchsorted(lower), axis.searchsorted(upper, side="right"))
+
+
 def roi_illumination(
     scene: LabScene,
     roi_zyx: tuple[int, int, int],
@@ -186,9 +191,8 @@ def roi_illumination(
     if x_limits_um is None:
         x_max = width / 2 + dx + pitch
         x_limits_um = (-x_max, x_max)
-    zs = slice(z.searchsorted(-z_max), z.searchsorted(z_max, side="right"))
-    lo, hi = x_limits_um
-    xs = slice(x.searchsorted(lo), x.searchsorted(hi, side="right"))
+    zs = axis_slice(z, -z_max, z_max)
+    xs = axis_slice(x, *x_limits_um)
     volume = scene.density[zs, :, xs]
     axes = CartesianZYX(z[zs], y, x[xs])
     return axes, volume, illumination_profile(axes.x, width, profile, config)

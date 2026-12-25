@@ -27,6 +27,7 @@ from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis
 from opm_processing.simulation.scan import (
     OpticalPlane,
+    axis_slice,
     cartesian_psf_grid,
     detector_coordinates,
     excitation_zy,
@@ -726,28 +727,42 @@ def render_roi(
     """Illuminate and image one ROI using the acquisition's fixed O3 transfer."""
     grid = transfer.grid
     radius = config["microscope"]["opm_response_half_extent_um"]
-    sections = []
-    for target, limits in _detector_sections(
-        grid.x, transfer.section_width, transfer.halo, transfer.pitch_um
-    ):
-        axes, density, lateral = roi_illumination(
-            scene, roi_zyx, (radius, radius), config, profile, x_limits_um=limits
+    columns = list(
+        _detector_sections(
+            grid.x, transfer.section_width, transfer.halo, transfer.pitch_um
         )
-        if not density.size:
+    )
+    # Rasterize the union once. Adjacent sections share their overlapping sources.
+    first, last = columns[0][1], columns[-1][1]
+    axes, density, lateral = roi_illumination(
+        scene,
+        roi_zyx,
+        (radius, radius),
+        config,
+        profile,
+        x_limits_um=(first[0], last[1]),
+    )
+    irradiance = excitation_zy(axes, config, excitation_nm, -grid.s, transfer.widefield)
+    windows = _scan_windows(
+        axes.y,
+        transfer.detector.y,
+        transfer.halo * transfer.pitch_um,
+        transfer.widefield,
+    )
+    sections = []
+    for target, limits in columns:
+        xs = axis_slice(axes.x, *limits)
+        source = density[..., xs]
+        if not source.size:
             continue
-        # Only X changes between sections. Excitation and Y windows are shared.
-        if not sections:
-            irradiance = excitation_zy(
-                axes, config, excitation_nm, -grid.s, transfer.widefield
-            )
-            windows = _scan_windows(
-                axes.y,
-                transfer.detector.y,
-                transfer.halo * transfer.pitch_um,
-                transfer.widefield,
-            )
         samples = _render_section(
-            transfer, axes, density, lateral, irradiance, windows, target
+            transfer,
+            axes._replace(x=axes.x[xs]),
+            source,
+            lateral[xs],
+            irradiance,
+            windows,
+            target,
         )
         sections.append((target, samples))
 
