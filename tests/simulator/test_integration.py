@@ -265,18 +265,18 @@ def time_series_inputs(mode):
 def test_saved_channel_time_series(
     tmp_path, saved_acquisitions, simulation_parameters, camera_calibration, mode
 ):
-    """Store interleaved channels as TCZYX with a distinct exposure at each time."""
+    """Preserve the pixels and trajectory of each scan when interleaving channels."""
     microscope = simulation_parameters["microscope"]
     step = microscope["scan_step_um"]
     scans = {}
+    source_records = {}
     for (t, ms), (c, nm) in product(enumerate(EXPOSURES_MS), enumerate(CHANNELS_NM)):
         source = saved_acquisitions("points", (step, "uniform", nm), ms, mode)
         image = open_group(source)
         scans[t, c] = image["0"].to_tensorstore()[0, 0].read().result()
-        if t == c == 0:
-            first = image.attrs["ome_writers"]["frame_metadata"][0]
-            stage = first["event_metadata"]["Stage"]
+        source_records[t, c] = image.attrs["ome_writers"]["frame_metadata"]
 
+    stage = source_records[0, 0][0]["event_metadata"]["Stage"]
     sizes = {
         "t": len(EXPOSURES_MS),
         "p": 1,
@@ -293,10 +293,10 @@ def test_saved_channel_time_series(
         scan_step_um=step,
         planes=sizes["z"],
     )
-    frames = (scans[t, c][z] for t, _, z, c in product(*map(range, sizes.values())))
+    indices = list(product(*map(range, sizes.values())))
     path = save_acquisition(
         tmp_path / "series.ome.zarr",
-        frames,
+        (scans[t, c][z] for t, _, z, c in indices),
         events=events,
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
@@ -305,7 +305,9 @@ def test_saved_channel_time_series(
     )
 
     image = open_group(path)
-    labels = [channel.label for channel in image.ome_metadata().omero.channels]
+    metadata = image.ome_metadata()
+    assert [axis.name for axis in metadata.multiscales[0].axes] == list("tczyx")
+    labels = [channel.label for channel in metadata.omero.channels]
     assert labels == [f"{nm}nm" for nm in CHANNELS_NM]
     stored = image["0"].to_tensorstore()
     assert stored.shape == (sizes["t"], sizes["c"], *scans[0, 0].shape)
@@ -313,12 +315,24 @@ def test_saved_channel_time_series(
         xp.testing.assert_array_equal(
             xp.asarray(stored[t, c].read().result()), xp.asarray(scan)
         )
-    for record, event in zip(
-        image.attrs["ome_writers"]["frame_metadata"], events, strict=True
-    ):
+    records = image.attrs["ome_writers"]["frame_metadata"]
+    for (t, p, z, c), record, event in zip(indices, records, events, strict=True):
+        source = source_records[t, c][z]
+        original = source["event_metadata"]
+        saved = record["event_metadata"]
+        assert record["event_index"] == {"t": t, "p": p, "z": z, "c": c}
         assert record["event_index"] == dict(event.index)
-        assert record["exposure_time"] == event.exposure / 1000
-        assert event.exposure == EXPOSURES_MS[event.index["t"]]
+        assert record["storage_index"] == [t, c, z]
+        assert (
+            record["exposure_time"] == source["exposure_time"] == event.exposure / 1000
+        )
+        assert event.exposure == EXPOSURES_MS[t]
+        assert saved["Camera"]["exposure_ms"] == original["Camera"]["exposure_ms"]
+        assert saved["DAQ"]["current_channel"] == original["DAQ"]["current_channel"]
+        assert (
+            saved["Stage"]["physical_stage_command_um"]
+            == original["Stage"]["physical_stage_command_um"]
+        )
 
 
 point_projection = pytest.mark.simulation_input(
