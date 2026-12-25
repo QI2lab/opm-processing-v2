@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
@@ -28,10 +27,10 @@ from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis
 from opm_processing.simulation.scan import (
     OpticalPlane,
-    apply_lateral_profile,
     cartesian_psf_grid,
     detector_coordinates,
     excitation_zy,
+    roi_illumination,
     sample_cartesian,
     scan_axes,
     sensor_axes,
@@ -641,40 +640,34 @@ def _render_section(
     transfer: ScanTransfer,
     axes: CartesianZYX,
     density: xp.ndarray,
+    lateral: xp.ndarray,
     irradiance: xp.ndarray,
     windows: list[slice],
     target: slice,
-    rates: deque[xp.ndarray],
-) -> None:
-    """Fill one X section, reusing the same widefield image at every position."""
+) -> Iterator[xp.ndarray | None]:
+    """Yield one detector section per step, reusing a single image for widefield."""
     # The first convolution sample is the sum of the source and PSF origins.
     z0 = axes.z[0] + transfer.psf_origin_um
     x0 = axes.x[0] + transfer.psf_origin_um
     for i, ys in enumerate(windows):
         if ys.start == ys.stop:
+            yield None
             continue
         origin = CartesianZYX(z0, axes.y[ys.start] + transfer.psf_origin_um, x0)
         image = convolve_fluorescence(
-            density[:, ys], irradiance[i, :, ys], transfer.otf, transfer.fft_shape
+            density[:, ys] * lateral,
+            irradiance[i, :, ys],
+            transfer.otf,
+            transfer.fft_shape,
         )
-        steps = range(len(rates)) if transfer.widefield else (i,)
+        steps = range(len(transfer.grid.s)) if transfer.widefield else (i,)
         for step in steps:
-            rates[step][:, target] = sample_detector(
+            section = sample_detector(
                 image, origin, transfer.detector, step, target, transfer.pitch_um
             )
-        del image
-
-
-def _photon_planes(
-    rates: deque[xp.ndarray], grid: ObliqueSRX, scale: xp.ndarray
-) -> Iterator[OpticalPlane]:
-    """Calibrate one detector plane at a time, releasing each float32 input."""
-    for position in grid.s:
-        rate = rates.popleft()
-        xp.maximum(rate, 0, out=rate)
-        rate = rate * scale  # Preserve the precision of the photon calibration.
-        release_buffers()
-        yield OpticalPlane(float(position), grid.r, grid.x, rate)
+            if not transfer.widefield:
+                del image
+            yield section
 
 
 def o3_scan(
@@ -732,33 +725,39 @@ def render_roi(
 ) -> Iterator[OpticalPlane]:
     """Illuminate and image one ROI using the acquisition's fixed O3 transfer."""
     grid = transfer.grid
-    widefield = transfer.widefield
     radius = config["microscope"]["opm_response_half_extent_um"]
-    rates = deque(
-        xp.zeros((len(grid.r), len(grid.x)), dtype=xp.float32)
-        for _ in range(len(grid.s))
-    )
-    irradiance = None
+    sections = []
     for target, limits in _detector_sections(
         grid.x, transfer.section_width, transfer.halo, transfer.pitch_um
     ):
-        axes, density = apply_lateral_profile(
+        axes, density, lateral = roi_illumination(
             scene, roi_zyx, (radius, radius), config, profile, x_limits_um=limits
         )
         if not density.size:
             continue
         # Only X changes between sections. Excitation and Y windows are shared.
-        if irradiance is None:
-            irradiance = excitation_zy(axes, config, excitation_nm, -grid.s, widefield)
+        if not sections:
+            irradiance = excitation_zy(
+                axes, config, excitation_nm, -grid.s, transfer.widefield
+            )
             windows = _scan_windows(
                 axes.y,
                 transfer.detector.y,
                 transfer.halo * transfer.pitch_um,
-                widefield,
+                transfer.widefield,
             )
-        _render_section(transfer, axes, density, irradiance, windows, target, rates)
-        del density
-    scale = transfer.photon_scale
-    del transfer, irradiance
-    release_buffers()
-    yield from _photon_planes(rates, grid, scale)
+        samples = _render_section(
+            transfer, axes, density, lateral, irradiance, windows, target
+        )
+        sections.append((target, samples))
+
+    for position in grid.s:
+        rate = xp.zeros((len(grid.r), len(grid.x)), dtype=xp.float32)
+        for target, samples in sections:
+            section = next(samples)
+            if section is not None:
+                rate[:, target] = section
+        xp.maximum(rate, 0, out=rate)
+        rate = rate * transfer.photon_scale
+        release_buffers()
+        yield OpticalPlane(float(position), grid.r, grid.x, rate)

@@ -130,10 +130,8 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
     p = config["microscope"]
     layout = scene_layout(kind, config)
     spacing = p["fine_spacing_um"]
-    if not 0 < spacing < min(p["pixel_size_um"], p["scan_step_um"]):
-        raise ValueError(
-            "The laboratory pitch must be finer than both camera and scan sampling"
-        )
+    if not 0 < spacing < p["pixel_size_um"]:
+        raise ValueError("The laboratory pitch must be finer than the camera sampling")
     rows, columns = config["camera_shape_yx"]
     theta = xp.deg2rad(p["angle_deg"])
     height = rows * p["pixel_size_um"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gc
 import json
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -16,20 +16,14 @@ from opm_processing.simulation.saving import simulation_writer
 from opm_processing.simulation.scan import projection_step_um, scan_axes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Mapping
     from pathlib import Path
 
-    import numpy as np
-
-    from opm_processing.simulation.camera import AcquisitionMode, SensorPlane
+    from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import LabScene, Target
-    from opm_processing.simulation.scan import OpticalPlane, Profile
-
-    WritersByExposure = dict[float, list[Callable[[np.ndarray], None]]]
-    WriteROI = Callable[[tuple[int, int, int], tuple[OpticalPlane, ...]], None]
+    from opm_processing.simulation.scan import Profile
 
 __all__ = [
-    "acquisition_writer",
     "clear_simulation_caches",
     "load_config",
     "projection_step_um",
@@ -105,9 +99,10 @@ def simulate_acquisition(
     if config is None:
         config = load_config()
     simulate_acquisitions(
-        {(mode, exposure_ms): path},
+        {exposure_ms: path},
         make_lab_scene(target, config),
         config,
+        mode=mode,
         wavelength_nm=wavelength_nm,
         profile=profile,
         scan_step_um=scan_step_um,
@@ -115,95 +110,47 @@ def simulate_acquisition(
     return path
 
 
-def _write_exposures(
-    planes: Iterable[SensorPlane],
-    camera: Camera,
-    writers: WritersByExposure,
-    roi_zyx: tuple[int, int, int],
-) -> None:
-    """Capture each exposure once and send its frames to all matching writers."""
-    for ms, frame in capture_exposures(planes, camera, writers.keys(), roi_zyx=roi_zyx):
-        raw = to_host(frame)
-        for write in writers[ms]:
-            write(raw)
-
-
 def simulate_acquisitions(
-    outputs: Mapping[tuple[AcquisitionMode, float], Path],
+    outputs: Mapping[float, Path],
     scene: LabScene,
     config: Mapping,
     *,
+    mode: AcquisitionMode,
     wavelength_nm: int,
     profile: Profile,
     scan_step_um: float,
 ) -> None:
-    """Render each ROI once for the requested (mode, exposure in ms) paths.
+    """Save one acquisition mode to a path per exposure time in milliseconds.
 
-    Mirror and stage scans share camera frames at a given exposure. Projection
-    integrates the fine optical sweep before its separate camera exposure.
+    Mirror and stage scans send each finished plane directly to the camera.
+    Projection integrates the full optical sweep before the camera reads out.
     """
-    grid = scan_axes(scene, config, scan_step_um)
-    with acquisition_writer(
-        outputs,
-        scene,
-        config,
-        scans=grid.s,
-        wavelength_nm=wavelength_nm,
-        profile=profile,
-        scan_step_um=scan_step_um,
-    ) as write:
-        for roi, planes in optics.render_acquisition(
-            scene, config, grid, wavelength_nm=wavelength_nm, profile=profile
-        ):
-            write(roi, planes)
-            del planes
-
-
-@contextmanager
-def acquisition_writer(
-    outputs: Mapping[tuple[AcquisitionMode, float], Path],
-    scene: LabScene,
-    config: Mapping,
-    *,
-    scans: Sequence[float],
-    wavelength_nm: int,
-    profile: Profile,
-    scan_step_um: float,
-) -> Iterator[WriteROI]:
-    """Digitize optical ROIs in acquisition order and close all stores together."""
-    if any(mode == "projection" for mode, _ in outputs):
+    if mode == "projection":
         scan_step_um = projection_step_um(scan_step_um)
+    grid = scan_axes(scene, config, scan_step_um)
     camera = Camera.from_config(config)
-    angle = config["microscope"]["angle_deg"]
-
-    volume_writers: WritersByExposure = {}
-    projection_writers: WritersByExposure = {}
     with ExitStack() as stack:
-        for (mode, ms), path in outputs.items():
+        writers = {}
+        for ms, path in outputs.items():
             writer = simulation_writer(
                 path,
                 scene,
                 config,
                 camera=camera,
-                scans=scans,
+                scans=grid.s,
                 wavelength_nm=wavelength_nm,
                 profile=profile,
                 scan_step_um=scan_step_um,
                 exposure_ms=ms,
                 mode=mode,
             )
-            writers = projection_writers if mode == "projection" else volume_writers
-            writers.setdefault(ms, []).append(stack.enter_context(writer))
+            writers[ms] = stack.enter_context(writer)
 
-        def write(roi: tuple[int, int, int], planes: tuple[OpticalPlane, ...]) -> None:
-            if volume_writers:
-                _write_exposures(planes, camera, volume_writers, roi)
-            if projection_writers:
-                _write_exposures(
-                    (optics.sum_projection(planes, angle),),
-                    camera,
-                    projection_writers,
-                    roi,
-                )
-
-        yield write
+        for roi, planes in optics.render_acquisition(
+            scene, config, grid, wavelength_nm=wavelength_nm, profile=profile
+        ):
+            if mode == "projection":
+                angle = config["microscope"]["angle_deg"]
+                planes = (optics.sum_projection(tuple(planes), angle),)
+            for ms, frame in capture_exposures(planes, camera, writers, roi_zyx=roi):
+                writers[ms](to_host(frame))

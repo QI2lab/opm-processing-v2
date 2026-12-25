@@ -5,11 +5,11 @@
 Install the simulator and the opm-v2 writer from a checkout.
 
 ```bash
-uv sync --group test
+uv sync --group simulator
 ```
 
 Run the following with `uv run --no-sync python` to write one complete 3D scan.
-Use `"spheres"` for the 4 × 4 mosaic and `"stage"` for a stage acquisition.
+Use `"spheres"` for the 4 × 2 × 2 mosaic. Choose one mode per acquisition (`"mirror"`, `"stage"` or `"projection"`).
 
 ```python
 from pathlib import Path

@@ -98,11 +98,13 @@ def test_save_simulation(
     assert opm["storage_backend"] == "tensorstore"
     assert opm["index_sizes"] == {"t": 1, "p": 1, "z": len(scans), "c": 1}
     assert opm["acquisition_order"] == ["t", "p", "z", "c"]
+    expected = json_metadata(simulation_parameters)
+    expected["microscope"]["scan_step_um"] = step
     assert opm["configuration"] == {
         "acq_config": {"opm_mode": mode},
         "target": scene.kind,
         "profile": profile,
-        "simulation": json_metadata(simulation_parameters),
+        "simulation": expected,
     }
     image = root.ome_metadata()
     scale = image.multiscales[0].datasets[0].scale_transform.scale

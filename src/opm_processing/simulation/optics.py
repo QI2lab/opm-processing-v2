@@ -345,8 +345,8 @@ def render_acquisition(
     *,
     wavelength_nm: int,
     profile: Profile,
-) -> Iterator[tuple[tuple[int, int, int], tuple[OpticalPlane, ...]]]:
-    """Render one field at a time with the same detector and O3 transfer."""
+) -> Iterator[tuple[tuple[int, int, int], Iterator[OpticalPlane]]]:
+    """Share one detector transfer across ROIs and stream each ROI's optical planes."""
     transfer = fields.prepare_scan(scene, config, grid, wavelength_nm)
     for roi in scene.positions:
         planes = fields.render_roi(
@@ -357,7 +357,7 @@ def render_acquisition(
             profile=profile,
             roi_zyx=roi,
         )
-        yield roi, tuple(planes)
+        yield roi, planes
 
 
 def render_scan(
@@ -369,17 +369,15 @@ def render_scan(
     scan_step_um: float | None = None,
     grid: ObliqueSRX | None = None,
     roi_zyx: tuple[int, int, int] = (0, 0, 0),
-) -> tuple[OpticalPlane, ...]:
-    """Render one ROI on the shared acquisition grid or at the supplied scan step."""
-    return tuple(
-        fields.o3_scan(
-            scene,
-            config,
-            excitation_nm=wavelength_nm,
-            emission_nm=wavelength_nm,
-            profile=profile,
-            scan_step_um=scan_step_um,
-            grid=grid,
-            roi_zyx=roi_zyx,
-        )
+) -> Iterator[OpticalPlane]:
+    """Yield one ROI's optical planes on the supplied grid or scan step."""
+    return fields.o3_scan(
+        scene,
+        config,
+        excitation_nm=wavelength_nm,
+        emission_nm=wavelength_nm,
+        profile=profile,
+        scan_step_um=scan_step_um,
+        grid=grid,
+        roi_zyx=roi_zyx,
     )

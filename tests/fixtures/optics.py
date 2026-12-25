@@ -108,7 +108,10 @@ def open_simulation(path, target, settings, exposure_ms, mode, config):
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     recorded = opm["configuration"]
-    if recorded.get("simulation") != json_metadata(config):
+    scan_step, profile, nm = settings
+    expected = json_metadata(config)
+    expected["microscope"]["scan_step_um"] = scan_step
+    if recorded.get("simulation") != expected:
         raise ValueError(f"Missing or different simulator configuration in {path}")
     image = position_image(root, 0)
     event = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
@@ -118,7 +121,6 @@ def open_simulation(path, target, settings, exposure_ms, mode, config):
         if stored_mode == "projection"
         else image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale[2]
     )
-    scan_step, profile, nm = settings
     if (
         recorded["target"] != target
         or opm["index_sizes"]["p"] != len(SCENE_POSITIONS[target])
@@ -139,8 +141,8 @@ def simulation_parameters():
 
 
 def scan_input(target, step, profile, nm, ms, mode):
-    """Declare one saved camera output for an optical setup."""
-    yield (target, (step, profile, nm)), (mode, ms)
+    """Group requested exposures by acquisition mode and optical setup."""
+    yield (target, (step, profile, nm), mode), ms
 
 
 _OUTPUTS = pytest.StashKey[dict]()
@@ -178,10 +180,8 @@ def acquisition_paths(tmp_path_factory, simulation_parameters):
             return path
         return directory / name
 
-    def paths(target, settings, outputs, *, gain=False):
-        files = {
-            (mode, ms): store(target, settings, mode, ms, gain) for mode, ms in outputs
-        }
+    def paths(target, settings, mode, exposures, *, gain=False):
+        files = {ms: store(target, settings, mode, ms, gain) for ms in exposures}
         missing = {key: path for key, path in files.items() if not path.exists()}
         return files, missing
 
@@ -196,19 +196,20 @@ def saved_acquisitions(
     planned = pytestconfig.stash[_OUTPUTS]
 
     def acquire(target, settings, exposure_ms, mode):
-        outputs = planned.get((target, settings), frozenset()) | {(mode, exposure_ms)}
-        files, missing = acquisition_paths(target, settings, outputs)
+        exposures = planned.get((target, settings, mode), frozenset()) | {exposure_ms}
+        files, missing = acquisition_paths(target, settings, mode, exposures)
         if missing:
             step, profile, nm = settings
             simulate_acquisitions(
                 missing,
                 lab_scene_factory(target),
                 simulation_parameters,
+                mode=mode,
                 wavelength_nm=nm,
                 profile=profile,
                 scan_step_um=step,
             )
-        return files[mode, exposure_ms]
+        return files[exposure_ms]
 
     return acquire
 
@@ -290,13 +291,15 @@ def lab_scene(lab_scene_factory, scene_roi):
 def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
     """Reuse one full fine-grid ROI across both exposures."""
     step, profile, nm = optical_settings
-    return render_scan(
-        lab_scene,
-        simulation_parameters,
-        wavelength_nm=nm,
-        profile=profile,
-        scan_step_um=step,
-        roi_zyx=scene_roi[1],
+    return tuple(
+        render_scan(
+            lab_scene,
+            simulation_parameters,
+            wavelength_nm=nm,
+            profile=profile,
+            scan_step_um=step,
+            roi_zyx=scene_roi[1],
+        )
     )
 
 

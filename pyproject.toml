@@ -114,10 +114,11 @@ docs = [
 ]
 # Keep the GPU extra selected during ordinary sync/run on CUDA workstations.
 gpu = ["opm-processing-v2[gpu]; sys_platform == 'win32' or sys_platform == 'linux'"]
-test = [
+simulator = [
     "opm-processing-v2[simulation]",
     "opm-v2 @ git+https://github.com/QI2lab/opm-v2@c36b5209899ab9e097c1f24229358d2f3445e165",
 ]
+test = [{ include-group = "simulator" }]
 dev = [
     { include-group = "test" },
     "ipython",

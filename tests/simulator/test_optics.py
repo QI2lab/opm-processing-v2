@@ -190,8 +190,10 @@ def _point_scan(scene, config, optical_settings):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fields, "o3_psf", capture)
-        scan = render_scan(
-            scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step
+        scan = tuple(
+            render_scan(
+                scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step
+            )
         )
     return scan, response
 

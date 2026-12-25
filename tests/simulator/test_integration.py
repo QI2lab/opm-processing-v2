@@ -21,7 +21,7 @@ from tests.fixtures.optics import (
 )
 from yaozarrs import open_group
 
-from opm_processing.simulation import acquisition_writer, projection_step_um
+from opm_processing.simulation import projection_step_um, simulate_acquisitions
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     ScanMode,
@@ -124,37 +124,16 @@ def _check_frames(image, scene, position, settings, output, scans):
         assert stage["laboratory_scan_um"]["z"] == -z_pos
 
 
-def _check_images(root, scene, settings, output, references, sensor_shape):
-    """Reopen each position and compare every recorded camera code."""
-    mode, ms = output
-    for position, roi in enumerate(scene.positions):
-        image = position_image(root, position)
-        scans, images = references[roi]
-        _check_frames(image, scene, position, settings, output, scans)
-        stored = image["0"].to_tensorstore().read().result()
-        assert stored.dtype == xp.uint16
-        if mode == "projection":
-            expected = images[mode, ms][None]
-        else:
-            assert stored.shape == (1, 1, len(scans), *sensor_shape)
-            expected = images[ms][None, None]
-        xp.testing.assert_array_equal(xp.asarray(stored), xp.asarray(expected))
-
-
-def _camera_images(planes, camera, roi, angle, project):
-    """Check the fine scan and keep only digitized references for store readback."""
-    _check_sensor_sampling(planes, camera)
-    images = {}
-    for ms in EXPOSURES_MS:
-        frames = capture_scan(planes, camera, exposure_ms=ms, roi_zyx=roi)
-        _check_capture_order_and_seed(planes, frames, camera, roi, ms)
-        images[ms] = to_host(frames)
-    if project:
-        summed = sum_projection(planes, angle)
-        for ms in PROJECTION_EXPOSURES_MS:
-            frames = capture_scan((summed,), camera, exposure_ms=ms, roi_zyx=roi)
-            images["projection", ms] = to_host(frames)
-    return images
+def _check_images(image, mode, frames, scans, sensor_shape):
+    """Compare every recorded camera code at this position."""
+    stored = image["0"].to_tensorstore().read().result()
+    assert stored.dtype == xp.uint16
+    if mode == "projection":
+        expected = frames[None]
+    else:
+        assert stored.shape == (1, 1, len(scans), *sensor_shape)
+        expected = frames[None, None]
+    xp.testing.assert_array_equal(xp.asarray(stored), expected)
 
 
 @pytest.fixture
@@ -175,10 +154,27 @@ def acquisition_camera(
 
 
 @pytest.mark.parametrize(
-    "target, step, profile, nm, gain",
+    "target, step, profile, nm, mode, gain",
     [
-        *product(GEOMETRIES, SCAN_STEPS_UM, PROFILES, CHANNELS_NM, (False,)),
-        *(("points", 0.4, "uniform", nm, True) for nm in CHANNELS_NM),
+        *product(
+            GEOMETRIES,
+            SCAN_STEPS_UM,
+            PROFILES,
+            CHANNELS_NM,
+            get_args(ScanMode),
+            (False,),
+        ),
+        *product(
+            GEOMETRIES,
+            (projection_step_um(),),
+            PROFILES,
+            CHANNELS_NM,
+            ("projection",),
+            (False,),
+        ),
+        *product(
+            ("points",), (0.4,), ("uniform",), CHANNELS_NM, get_args(ScanMode), (True,)
+        ),
     ],
 )
 def test_saved_acquisition(
@@ -186,47 +182,52 @@ def test_saved_acquisition(
     step,
     profile,
     nm,
+    mode,
     gain,
     lab_scene_factory,
     acquisition_camera,
     acquisition_paths,
 ):
-    """Render once, check the camera on each ROI, then compare all completed stores."""
+    """Compare one mode's saved frames to an independent in-memory camera capture."""
     settings = step, profile, nm
     scene = lab_scene_factory(target)
     config, camera = acquisition_camera
-    outputs = list(product(get_args(ScanMode), EXPOSURES_MS))
-    project = step == projection_step_um() and not gain
-    if project:
-        outputs.extend(("projection", ms) for ms in PROJECTION_EXPOSURES_MS)
-    paths, missing = acquisition_paths(target, settings, outputs, gain=gain)
+    exposures = PROJECTION_EXPOSURES_MS if mode == "projection" else EXPOSURES_MS
+    paths, missing = acquisition_paths(target, settings, mode, exposures, gain=gain)
+    if missing:
+        simulate_acquisitions(
+            missing,
+            scene,
+            config,
+            mode=mode,
+            wavelength_nm=nm,
+            profile=profile,
+            scan_step_um=step,
+        )
 
-    grid = scan_axes(scene, config, step)
-    references = {}
-    with acquisition_writer(
-        missing,
-        scene,
-        config,
-        scans=grid.s,
-        wavelength_nm=nm,
-        profile=profile,
-        scan_step_um=step,
-    ) as write:
-        for roi, planes in render_acquisition(
-            scene, config, grid, wavelength_nm=nm, profile=profile
-        ):
-            write(roi, planes)
-            scans = xp.asarray([plane.scan_um for plane in planes]).round(3).tolist()
-            images = _camera_images(
-                planes, camera, roi, config["microscope"]["angle_deg"], project
-            )
-            references[roi] = scans, images
-            del planes
-
-    for (mode, ms), path in paths.items():
+    stores = {}
+    for ms, path in paths.items():
         root = open_simulation(path, target, settings, ms, mode, config)
         _check_layout(root, scene, config, mode)
-        _check_images(root, scene, settings, (mode, ms), references, camera.shape_yx)
+        stores[ms] = root
+
+    grid = scan_axes(scene, config, step)
+    reference = render_acquisition(
+        scene, config, grid, wavelength_nm=nm, profile=profile
+    )
+    for position, (roi, scan) in enumerate(reference):
+        planes = tuple(scan)
+        _check_sensor_sampling(planes, camera)
+        scans = xp.asarray([plane.scan_um for plane in planes]).round(3).tolist()
+        if mode == "projection":
+            planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
+        for ms, root in stores.items():
+            frames = capture_scan(planes, camera, exposure_ms=ms, roi_zyx=roi)
+            _check_capture_order_and_seed(planes, frames, camera, roi, ms)
+            image = position_image(root, position)
+            _check_frames(image, scene, position, settings, (mode, ms), scans)
+            _check_images(image, mode, frames, scans, camera.shape_yx)
+        del planes
 
 
 def time_series_inputs(mode):

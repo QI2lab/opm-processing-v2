@@ -105,6 +105,8 @@ def detector_coordinates(grid: ObliqueSRX, angle_deg: float) -> CartesianZYX:
 def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueSRX:
     """Plan one centered sweep for all ROIs with a margin in µm at each end."""
     p = config["microscope"]
+    if not p["fine_spacing_um"] < scan_step_um:
+        raise ValueError("The laboratory pitch must be finer than the scan step")
     theta = xp.deg2rad(p["angle_deg"])
     row_um, x_um = sensor_axes(config)
 
@@ -162,7 +164,7 @@ def illumination_profile(
     return power.astype(xp.float32)
 
 
-def apply_lateral_profile(
+def roi_illumination(
     scene: LabScene,
     roi_zyx: tuple[int, int, int],
     psf_radius_zx_um: tuple[float, float],
@@ -170,8 +172,8 @@ def apply_lateral_profile(
     profile: Profile,
     *,
     x_limits_um: tuple[float, float] | None = None,
-) -> tuple[CartesianZYX, xp.ndarray]:
-    """Select the Cartesian ROI with PSF margins and return its density times L(x)."""
+) -> tuple[CartesianZYX, xp.ndarray, xp.ndarray]:
+    """Select the source and L(x) separately so only active Y windows need weighting."""
     z, y, x = scene.axes_zyx_um
     z_idx, y_idx, x_idx = roi_zyx
     z = z - scene.roi_z_um[z_idx]
@@ -189,7 +191,23 @@ def apply_lateral_profile(
     xs = slice(x.searchsorted(lo), x.searchsorted(hi, side="right"))
     volume = scene.density[zs, :, xs]
     axes = CartesianZYX(z[zs], y, x[xs])
-    return axes, volume * illumination_profile(axes.x, width, profile, config)
+    return axes, volume, illumination_profile(axes.x, width, profile, config)
+
+
+def apply_lateral_profile(
+    scene: LabScene,
+    roi_zyx: tuple[int, int, int],
+    psf_radius_zx_um: tuple[float, float],
+    config: Mapping,
+    profile: Profile,
+    *,
+    x_limits_um: tuple[float, float] | None = None,
+) -> tuple[CartesianZYX, xp.ndarray]:
+    """Return the selected Cartesian ROI with its lateral illumination applied."""
+    axes, density, lateral = roi_illumination(
+        scene, roi_zyx, psf_radius_zx_um, config, profile, x_limits_um=x_limits_um
+    )
+    return axes, density * lateral
 
 
 def sheet_geometry(
