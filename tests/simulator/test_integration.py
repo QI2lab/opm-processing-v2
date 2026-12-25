@@ -1,7 +1,7 @@
 """Integrate the fine optical field, calibrated camera and opm-v2 writer."""
 
 from dataclasses import replace
-from itertools import product
+from itertools import chain, product
 from typing import get_args
 
 import pytest
@@ -13,6 +13,7 @@ from tests.fixtures.optics import (
     PROFILES,
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
+    acquisition_name,
     check_simulation_metadata,
     input_cases,
     position_image,
@@ -24,17 +25,20 @@ from yaozarrs import open_group
 from opm_processing.simulation import (
     acquisition_stream,
     projection_step_um,
-    simulate_acquisitions,
 )
 from opm_processing.simulation.backend import signal, to_host, xp
 from opm_processing.simulation.camera import (
     ScanMode,
     bin_sensor_pixels,
-    capture,
+    capture_exposures,
     capture_scan,
 )
 from opm_processing.simulation.optics import render_acquisition, sum_projection
-from opm_processing.simulation.saving import camera_events, save_acquisition
+from opm_processing.simulation.saving import (
+    camera_events,
+    save_acquisition,
+    save_simulation,
+)
 from opm_processing.simulation.scan import scan_axes
 
 pytestmark = pytest.mark.integration
@@ -44,48 +48,51 @@ projection_exposures = pytest.mark.parametrize(
 )
 
 
-def _check_sensor_sampling(optical_volume, camera_calibration):
-    """Conserve photon rate on every plane, including fractional sensor bins."""
-    center = len(optical_volume) // 2
-    for index, plane in enumerate(optical_volume):
+def _check_sensor_sampling(planes, camera):
+    """Conserve every plane's photon rate and preserve the central image on subdivision."""
+    middle = len(planes) // 2
+    for i, plane in enumerate(planes):
         fine = plane.photons_per_ms
-        sensor = bin_sensor_pixels(fine, camera_calibration)
-        xp.testing.assert_allclose(sensor.sum(), fine.sum(dtype=xp.float64), rtol=1e-8)
-        if index == center:
-            center_sensor = sensor
-
-    # Splitting each constant-rate cell into two half-height cells preserves it.
-    split = xp.repeat(optical_volume[center].photons_per_ms, 2, axis=0) / 2
-    xp.testing.assert_allclose(
-        bin_sensor_pixels(split, camera_calibration), center_sensor, rtol=1e-8
-    )
+        binned = bin_sensor_pixels(fine, camera)
+        xp.testing.assert_allclose(binned.sum(), fine.sum(dtype=xp.float64), rtol=1e-8)
+        if i == middle:
+            split = xp.repeat(fine, 2, axis=0) / 2
+            xp.testing.assert_allclose(
+                bin_sensor_pixels(split, camera), binned, rtol=1e-8
+            )
 
 
-def _check_capture_order_and_seed(
-    optical_volume, camera_volume, camera_calibration, roi, exposure_ms
-):
-    """Reproduce each seeded frame in optical plane order."""
-    repeat = capture_scan(
-        optical_volume,
-        camera_calibration,
-        exposure_ms=exposure_ms,
-        roi_zyx=roi,
-        seed=0,
-    )
-    assert not xp.array_equal(repeat, camera_volume)
-    rng = xp.random.default_rng((0, *roi))
-    for plane, frame in zip(optical_volume, repeat, strict=True):
-        expected = capture(plane, camera_calibration, exposure_ms=exposure_ms, rng=rng)
-        xp.testing.assert_array_equal(frame, expected)
+def _capture_roi(planes, camera, exposures, roi, stream):
+    """Check the camera stream against single-exposure scans before saving it."""
+    frames = {ms: [] for ms in exposures}
+    for ms, frame in capture_exposures(
+        planes, camera, exposures, roi_zyx=roi, stream=stream
+    ):
+        frames[ms].append(frame)
+
+    for ms, sequence in frames.items():
+        recorded = xp.stack(sequence)
+        assert recorded.shape == (len(planes), *camera.shape_yx)
+        repeat = capture_scan(
+            planes, camera, exposure_ms=ms, roi_zyx=roi, stream=stream
+        )
+        xp.testing.assert_array_equal(recorded, repeat)
+        changed = capture_scan(planes, camera, exposure_ms=ms, roi_zyx=roi, seed=0)
+        assert not xp.array_equal(recorded, changed)
+        yield ms, to_host(recorded)
 
 
-def _check_layout(root, scene, config, mode):
-    """Verify the recorded position count and mosaic overlaps once per store."""
+def _check_layout(root, scene, config, mode, scans):
+    """Verify the scene, acquisition axes and physical overlap of every mosaic."""
     opm = root.attrs["opm_v2"]
-    assert opm["index_sizes"]["p"] == len(scene.positions)
-    if mode == "projection":
-        assert opm["index_sizes"] == {"t": 1, "p": len(scene.positions), "c": 1}
-    elif len(scene.positions) > 1:
+    sizes = {"t": 1, "p": len(scene.positions)}
+    if mode != "projection":
+        sizes["z"] = len(scans)
+    sizes["c"] = 1
+    assert opm["index_sizes"] == sizes
+    assert opm["acquisition_order"] == list(sizes)
+    assert opm["configuration"]["centers_xyz_um"] == scene.centers_xyz_um.tolist()
+    if len(scene.positions) > 1:
         depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
         overlaps = opm["configuration"]["acq_config"]["Positions"]
         assert overlaps["z_axis_overlap"] == depth
@@ -95,49 +102,53 @@ def _check_layout(root, scene, config, mode):
             assert overlaps["scan_axis_overlap_um"] == scene.roi_size_zyx_um[1] * scan
 
 
-def _check_frames(image, scene, position, settings, output, scans):
-    """Check every frame against its physical stage coordinates and acquisition order."""
-    step, _, nm = settings
-    mode, ms = output
+def _check_frames(image, scene, position, scans, mode, ms, nm):
+    """Match frame order and recorded stage XYZ to the specimen trajectory."""
     z, y, x = scene.positions[position]
+    center = float(scene.roi_y_um[y])
+    stage_y = round(float(scene.roi_x_um[x]), 3)
+    stage_z = round(-float(scene.roi_z_um[z]), 3)
     records = image.attrs["ome_writers"]["frame_metadata"]
-    if mode == "projection":
-        scans = [0.0]
-    else:
-        metadata = image.ome_metadata()
-        assert metadata.omero.channels[0].label == f"{nm}nm"
-        assert metadata.multiscales[0].datasets[0].scale_transform.scale[2] == step
-    scan_center = float(scene.roi_y_um[y])
-    y_pos = float(scene.roi_x_um[x].round(3))
-    z_pos = -float(scene.roi_z_um[z].round(3))
     for i, (scan, record) in enumerate(zip(scans, records, strict=True)):
         index = {"t": 0, "p": position, "c": 0}
         if mode != "projection":
             index["z"] = i
-            assert record["exposure_time"] == ms / 1000
         assert record["event_index"] == index
-        stage = record["event_metadata"]["Stage"]
-        if mode == "projection":
-            assert stage["x_pos"] == -float(scene.roi_y_um[y].round(3))
-        else:
-            assert stage["x_pos"] == round(
-                -scan_center - (scan if mode == "stage" else 0), 3
-            )
-        assert stage["y_pos"] == y_pos
-        assert stage["z_pos"] == z_pos
-        assert stage["laboratory_scan_um"]["z"] == -z_pos
+        assert record["exposure_time"] == ms / 1000
+        event = record["event_metadata"]
+        assert event["DAQ"]["current_channel"] == f"{nm}nm"
+        assert event["Camera"]["exposure_ms"] == ms
+        stage = event["Stage"]
+        stage_x = round(-center - (scan if mode == "stage" else 0), 3)
+        assert stage["physical_stage_command_um"] == {
+            "x": stage_x,
+            "y": stage_y,
+            "z": stage_z,
+        }
+        assert (stage["x_pos"], stage["y_pos"], stage["z_pos"]) == (
+            stage_x,
+            stage_y,
+            stage_z,
+        )
+        assert stage["laboratory_scan_um"]["z"] == -stage_z
 
 
-def _check_images(image, mode, frames, scans, sensor_shape):
-    """Compare every recorded camera code at this position."""
-    stored = image["0"].to_tensorstore().read().result()
-    assert stored.dtype == xp.uint16
+def _check_image(image, frames, mode, step, pixel, nm):
+    """Check OME axes and physical spacing, then compare every stored ADC code."""
+    metadata = image.ome_metadata()
+    assert metadata.omero.channels[0].label == f"{nm}nm"
+    multiscale = metadata.multiscales[0]
     if mode == "projection":
+        axes, scale = "tcyx", (1, 1, pixel, pixel)
         expected = frames[None]
     else:
-        assert stored.shape == (1, 1, len(scans), *sensor_shape)
+        axes, scale = "tczyx", (1, 1, step, pixel, pixel)
         expected = frames[None, None]
-    xp.testing.assert_array_equal(xp.asarray(stored), expected)
+    assert tuple(axis.name for axis in multiscale.axes) == tuple(axes)
+    assert tuple(multiscale.datasets[0].scale_transform.scale) == scale
+    stored = image["0"].to_tensorstore().read().result()
+    assert stored.dtype == xp.uint16
+    xp.testing.assert_array_equal(xp.asarray(stored), xp.asarray(expected))
 
 
 @pytest.fixture
@@ -190,54 +201,56 @@ def test_saved_acquisition(
     gain,
     lab_scene_factory,
     acquisition_camera,
-    acquisition_paths,
+    tmp_path,
 ):
-    """Compare the saved frames with a separate render of the requested acquisition."""
+    """Render each ROI once and reopen the exact frames sent to the OPM writer."""
     settings = step, profile, nm
     scene = lab_scene_factory(target)
     config, camera = acquisition_camera
     stream = acquisition_stream(target, mode, nm, profile, step)
     exposures = PROJECTION_EXPOSURES_MS if mode == "projection" else EXPOSURES_MS
-    paths, missing = acquisition_paths(target, settings, mode, exposures, gain=gain)
-    if missing:
-        simulate_acquisitions(
-            missing,
+    grid = scan_axes(scene, config, step)
+    rendered = render_acquisition(
+        scene, config, grid, wavelength_nm=nm, profile=profile
+    )
+    volumes = {ms: [] for ms in exposures}
+    for expected_roi, (roi, scan) in zip(scene.positions, rendered, strict=True):
+        assert roi == expected_roi
+        planes = tuple(scan)
+        xp.testing.assert_array_equal(
+            xp.asarray([plane.scan_um for plane in planes]), grid.s
+        )
+        _check_sensor_sampling(planes, camera)
+        if mode == "projection":
+            planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
+            _check_sensor_sampling(planes, camera)
+        for ms, frames in _capture_roi(planes, camera, exposures, roi, stream):
+            volumes[ms].append(frames)
+        del planes
+
+    scans = [0.0] if mode == "projection" else grid.s.tolist()
+    for ms, images in volumes.items():
+        path = save_simulation(
+            tmp_path / acquisition_name(target, settings, ms, mode, gain=gain),
+            chain.from_iterable(images),
             scene,
             config,
-            mode=mode,
             wavelength_nm=nm,
             profile=profile,
             scan_step_um=step,
+            exposure_ms=ms,
+            mode=mode,
+            scans=grid.s,
         )
-
-    stores = {}
-    for ms, path in paths.items():
         root = open_group(path)
         check_simulation_metadata(root, target, settings, ms, mode, config)
-        _check_layout(root, scene, config, mode)
-        stores[ms] = root
-
-    grid = scan_axes(scene, config, step)
-    reference = render_acquisition(
-        scene, config, grid, wavelength_nm=nm, profile=profile
-    )
-    positions = range(len(scene.positions))
-    for position, (roi, scan) in zip(positions, reference, strict=True):
-        assert roi == scene.positions[position]
-        planes = tuple(scan)
-        _check_sensor_sampling(planes, camera)
-        scans = xp.asarray([plane.scan_um for plane in planes]).round(3).tolist()
-        if mode == "projection":
-            planes = (sum_projection(planes, config["microscope"]["angle_deg"]),)
-        for ms, root in stores.items():
-            frames = capture_scan(
-                planes, camera, exposure_ms=ms, roi_zyx=roi, stream=stream
-            )
-            _check_capture_order_and_seed(planes, frames, camera, roi, ms)
+        _check_layout(root, scene, config, mode, scans)
+        for position, frames in enumerate(images):
             image = position_image(root, position)
-            _check_frames(image, scene, position, settings, (mode, ms), scans)
-            _check_images(image, mode, frames, scans, camera.shape_yx)
-        del planes
+            _check_frames(image, scene, position, scans, mode, ms, nm)
+            _check_image(
+                image, frames, mode, step, config["microscope"]["pixel_size_um"], nm
+            )
 
 
 def time_series_inputs(mode):
