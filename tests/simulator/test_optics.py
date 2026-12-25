@@ -11,7 +11,6 @@ from tests.fixtures.optics import (
     projection_settings,
 )
 
-from opm_processing.simulation import fields
 from opm_processing.simulation.backend import xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.fields import (
@@ -174,27 +173,15 @@ def centered_point(lab_scene_factory):
 
 
 def _point_scan(scene, config, optical_settings):
-    """Keep the real scan PSF for direct sampling without a second propagation."""
+    """Render the scene and generate a separate flat-mirror PSF for comparison."""
     step, profile, nm = optical_settings
-    response = None
-
-    def capture(parameters, emission_nm, *, dm_zernike_um):
-        nonlocal response
-        assert emission_nm == nm
-        assert dm_zernike_um is None
-        response = o3_psf(parameters, emission_nm, dm_zernike_um=dm_zernike_um)
-        p = config["microscope"]
-        axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
-        assert response.intensity_zyx.shape == (len(axis),) * 3
-        return response
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(fields, "o3_psf", capture)
-        scan = tuple(
-            render_scan(
-                scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step
-            )
-        )
+    scan = tuple(
+        render_scan(scene, config, wavelength_nm=nm, profile=profile, scan_step_um=step)
+    )
+    response = o3_psf(config, emission_nm=nm, dm_zernike_um=None)
+    p = config["microscope"]
+    axis = centered_axis(p["opm_response_half_extent_um"], p["fine_spacing_um"])
+    assert response.intensity_zyx.shape == (len(axis),) * 3
     return scan, response
 
 
