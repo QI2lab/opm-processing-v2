@@ -47,6 +47,10 @@ def test_mosaic_stage_coordinates(
         scans=scans,
     )
     root = open_group(path)
+    assert (
+        root.attrs["opm_v2"]["configuration"]["centers_xyz_um"]
+        == scene.centers_xyz_um.tolist()
+    )
     for position, (z, y, x) in enumerate(scene.positions):
         image = position_image(root, position)
         records = image.attrs["ome_writers"]["frame_metadata"]
@@ -103,6 +107,7 @@ def test_save_simulation(
     assert opm["configuration"] == {
         "acq_config": {"opm_mode": mode},
         "target": scene.kind,
+        "centers_xyz_um": scene.centers_xyz_um.tolist(),
         "profile": profile,
         "simulation": expected,
     }

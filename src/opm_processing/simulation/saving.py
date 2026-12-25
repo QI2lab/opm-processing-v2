@@ -209,6 +209,7 @@ def _simulation_metadata(
     return {
         "acq_config": acquisition,
         "target": scene.kind,
+        "centers_xyz_um": scene.centers_xyz_um.tolist(),
         "profile": profile,
         "simulation": dict(config, microscope=microscope),
     }
