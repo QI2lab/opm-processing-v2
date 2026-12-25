@@ -271,13 +271,13 @@ def cartesian_scan(
     region = ndimage.find_objects(density > 0, max_label=1)[0]
     z, y, x = (a[i] for a, i in zip(axes, region, strict=True))
     density = density[region]
-    dz, dy = psf_axes.z[-1] + pitch, psf_axes.y[-1] + pitch
+    dz, dy, dx = (axis[-1] + pitch for axis in psf_axes)
     origin = CartesianZYX(
         *(a[0] + h[0] for a, h in zip((z, y, x), psf_axes, strict=True))
     )
-    cols = (sensor_x >= x[0] - dy) & (sensor_x <= x[-1] + dy)
+    cols = (sensor_x >= x[0] - dx) & (sensor_x <= x[-1] + dx)
     for depth in z_um:
-        mean = xp.zeros((len(sensor_y), len(sensor_x)), dtype=xp.float32)
+        rates = xp.zeros((len(sensor_y), len(sensor_x)), dtype=xp.float32)
         active = (
             (z[0] - depth <= dz)
             & (z[-1] - depth >= -dz)
@@ -290,11 +290,11 @@ def cartesian_scan(
             )
             field = signal.oaconvolve(density * sheet[..., None], psf, mode="full")
             points = CartesianZYX(depth, sensor_y[active, None], sensor_x[cols])
-            mean[xp.ix_(active, cols)] = sample_cartesian(field, origin, points, pitch)
+            rates[xp.ix_(active, cols)] = sample_cartesian(field, origin, points, pitch)
         # Cartesian convolution volume times the fine sensor sample area.
-        xp.maximum(mean, 0, out=mean)
-        mean *= config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
-        yield CartesianPlane(depth, sensor_y, sensor_x, mean)
+        xp.maximum(rates, 0, out=rates)
+        rates *= config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
+        yield CartesianPlane(depth, sensor_y, sensor_x, rates)
 
 
 def cartesian_projection(planes: Iterable[CartesianPlane]) -> CartesianPlane:
