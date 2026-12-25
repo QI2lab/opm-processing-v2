@@ -1,7 +1,8 @@
-"""Read opm-v2 acquisition plans through the metadata loader used by process."""
+"""Read opm-v2 metadata and raw camera frames from in-memory acquisitions."""
 
 from dataclasses import replace
-from itertools import product, repeat
+from itertools import product
+from math import prod
 from pathlib import Path
 
 # Load the event planner and writer before pyfakefs intercepts their imports.
@@ -19,7 +20,10 @@ from tests.fixtures.optics import (
     SCAN_STEPS_UM,
 )
 
-from opm_processing.dataio.acquisition import ChannelMetadata
+from opm_processing.dataio.acquisition import (
+    ChannelMetadata,
+    open_acquisition_datastore,
+)
 from opm_processing.process import load_acquisition_metadata
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.saving import camera_events, save_acquisition
@@ -30,24 +34,29 @@ POSITIONS_YZ = ((0, 0), (12, -3))
 LASER_POWERS = {488: 10.0, 637: 25.0}
 
 
-@pytest.fixture(scope="session")
-def uniform_frame(camera_calibration):
-    """Create the shared camera frame before pyfakefs hides CUDA's headers."""
-    return to_host(xp.full((8, 16), camera_calibration.offset_adu, dtype=xp.uint16))
+@pytest.fixture
+def acquisition_frames(sizes, camera_calibration):
+    """Give every camera pixel a distinct code in acquisition order."""
+    shape = (prod(sizes.values()), 8, 16)
+    codes = xp.arange(prod(shape), dtype=xp.uint16).reshape(shape)
+    return to_host(codes + int(camera_calibration.offset_adu))
 
 
 @pytest.fixture
-def acquisition_path(fs_module, monkeypatch, request, experiment):
+def acquisition_path(fs, monkeypatch, request, experiment):
     """Keep Python metadata and native TensorStore arrays in memory."""
     open_store = ts.open
+    context = ts.Context()
 
     def open_in_memory(spec):
-        # Native writes bypass pyfakefs. Expose the actual array header to the reader.
+        # Give each position a distinct memory path shared by writer and reader.
         path = Path(spec["kvstore"]["path"])
-        future = open_store({**spec, "kvstore": {"driver": "memory"}})
-        fs_module.create_file(
-            path / "zarr.json", contents=future.result().kvstore["zarr.json"]
-        )
+        store = {"driver": "memory", "path": path.as_posix()}
+        future = open_store({**spec, "kvstore": store}, context=context)
+        if spec.get("create"):
+            fs.create_file(
+                path / "zarr.json", contents=future.result().kvstore["zarr.json"]
+            )
         return future
 
     monkeypatch.setattr(ts, "open", open_in_memory)
@@ -145,8 +154,8 @@ def iterative_plans():
 
 @pytest.fixture
 def saved_acquisition(
+    acquisition_frames,
     acquisition_path,
-    uniform_frame,
     camera_calibration,
     simulation_parameters,
     mode,
@@ -156,9 +165,9 @@ def saved_acquisition(
     experiment,
     event,
 ):
-    """Write a uniform frame for each exposure in acquisition order."""
+    """Write the prescribed frames through the simulator's opm-v2 writer."""
     microscope = simulation_parameters["microscope"]
-    camera = replace(camera_calibration, shape_yx=uniform_frame.shape)
+    camera = replace(camera_calibration, shape_yx=acquisition_frames.shape[-2:])
     events = camera_events(
         [(0, y, z) for y, z in POSITIONS_YZ[: sizes["p"]]],
         [nm for nm, _ in channels],
@@ -191,13 +200,37 @@ def saved_acquisition(
         config["Positions"] = {"z_axis_overlap": depth, "tile_axis_overlap": lateral}
     return save_acquisition(
         acquisition_path,
-        repeat(uniform_frame, len(events)),
+        acquisition_frames,
         events=events,
         index_sizes=sizes,
         acquisition_order=tuple(sizes),
         pixel_size_um=microscope["pixel_size_um"],
         acquisition_metadata={"acq_config": config, **configuration},
     )
+
+
+@pytest.mark.parametrize(
+    "mode,step,sizes",
+    [
+        ("mirror", 0.4, {"t": 2, "p": 2, "z": 3, "c": 2}),
+        ("stage", 0.4, {"t": 2, "p": 2, "z": 3, "c": 2}),
+        ("projection", None, {"t": 2, "p": 2, "c": 2}),
+    ],
+    ids=["mirror", "stage", "projection"],
+)
+@pytest.mark.parametrize(
+    "channels,experiment,event",
+    [(tuple((nm, 0.5) for nm in CHANNELS_NM), None, None)],
+    ids=["two-channels"],
+)
+def test_read_acquisition_pixels(saved_acquisition, acquisition_frames, sizes):
+    """Open the containing directory and read each exposure by logical T, P, C and Z."""
+    data = open_acquisition_datastore(saved_acquisition.parent)
+    pixels = xp.asarray(data.read().result())
+    assert pixels.dtype == xp.uint16
+    indices = product(*map(range, sizes.values()))
+    for (t, p, *z, c), frame in zip(indices, acquisition_frames, strict=True):
+        xp.testing.assert_array_equal(pixels[t, p, c, *z], xp.asarray(frame))
 
 
 @pytest.mark.parametrize(
