@@ -24,14 +24,17 @@ from opm_processing.simulation.optics import (
     _response_axes,
     cartesian_scan,
     detection_psf,
-    illumination_profile,
-    light_sheet,
     point_photon_rates,
     render_scan,
-    sheet_geometry,
     sum_projection,
 )
-from opm_processing.simulation.scan import apply_lateral_profile, sample_cartesian
+from opm_processing.simulation.scan import (
+    apply_lateral_profile,
+    illumination_profile,
+    light_sheet,
+    sample_cartesian,
+    sheet_geometry,
+)
 
 pytestmark = pytest.mark.unit
 

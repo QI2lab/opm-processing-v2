@@ -8,39 +8,45 @@ from contextlib import ExitStack
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
+from opm_processing.simulation import optics
+from opm_processing.simulation.backend import gpu, release_buffers, to_host, xp
+from opm_processing.simulation.camera import Camera, capture_exposures, pixel_weights
+from opm_processing.simulation.lab_scene import make_lab_scene
+from opm_processing.simulation.saving import simulation_writer
+from opm_processing.simulation.scan import (
+    PROJECTION_STEP_UM,
+    scan_axes,
+    validate_scan_step,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     import numpy as np
 
-    from opm_processing.simulation.camera import AcquisitionMode, Camera, SensorPlane
+    from opm_processing.simulation.camera import AcquisitionMode, SensorPlane
     from opm_processing.simulation.lab_scene import LabScene, Target
-    from opm_processing.simulation.optics import Profile
+    from opm_processing.simulation.scan import Profile
 
     WritersByExposure = dict[float, list[Callable[[np.ndarray], None]]]
 
-PROJECTION_STEP_UM = 0.4
+__all__ = [
+    "PROJECTION_STEP_UM",
+    "clear_simulation_caches",
+    "load_config",
+    "simulate_acquisition",
+    "simulate_acquisitions",
+]
 
 
 def clear_simulation_caches() -> None:
     """Release camera weights, FFT plans and unused memory between acquisitions."""
-    from opm_processing.simulation.backend import gpu, release_buffers, xp
-    from opm_processing.simulation.camera import pixel_weights
-
     pixel_weights.cache_clear()
     if gpu:
         xp.fft.config.get_plan_cache().clear()
         gc.collect()
         release_buffers()
-
-
-def _validate_scan_step(mode: AcquisitionMode, scan_step_um: float) -> None:
-    """Keep the simulated projection sweep and its recorded spacing consistent."""
-    if mode == "projection" and scan_step_um != PROJECTION_STEP_UM:
-        raise ValueError(
-            f"Projection mode requires a {PROJECTION_STEP_UM} µm scan step"
-        )
 
 
 def load_config() -> dict:
@@ -98,8 +104,6 @@ def simulate_acquisition(
     pathlib.Path
         Finalized acquisition containing all target positions.
     """
-    from opm_processing.simulation.lab_scene import make_lab_scene
-
     if config is None:
         config = load_config()
     simulate_acquisitions(
@@ -120,9 +124,6 @@ def _write_exposures(
     roi_zyx: tuple[int, int, int],
 ) -> None:
     """Capture each exposure once and send its frames to all matching writers."""
-    from opm_processing.simulation.backend import to_host
-    from opm_processing.simulation.camera import capture_exposures
-
     for ms, frame in capture_exposures(planes, camera, writers.keys(), roi_zyx=roi_zyx):
         raw = to_host(frame)
         for write in writers[ms]:
@@ -143,12 +144,8 @@ def simulate_acquisitions(
     Mirror and stage scans share camera frames at a given exposure. Projection
     integrates the fine optical sweep before its separate camera exposure.
     """
-    from opm_processing.simulation.camera import Camera
-    from opm_processing.simulation.optics import render_scan, scan_axes, sum_projection
-    from opm_processing.simulation.saving import simulation_writer
-
     for mode, _ in outputs:
-        _validate_scan_step(mode, scan_step_um)
+        validate_scan_step(mode, scan_step_um)
     camera = Camera.from_config(config)
     grid = scan_axes(scene, config, scan_step_um)
     angle = config["microscope"]["angle_deg"]
@@ -173,7 +170,7 @@ def simulate_acquisitions(
             writers.setdefault(ms, []).append(stack.enter_context(writer))
 
         for roi in scene.positions:
-            planes = render_scan(
+            planes = optics.render_scan(
                 scene,
                 config,
                 wavelength_nm=wavelength_nm,
@@ -185,6 +182,9 @@ def simulate_acquisitions(
                 _write_exposures(planes, camera, volume_writers, roi)
             if projection_writers:
                 _write_exposures(
-                    (sum_projection(planes, angle),), camera, projection_writers, roi
+                    (optics.sum_projection(planes, angle),),
+                    camera,
+                    projection_writers,
+                    roi,
                 )
             del planes

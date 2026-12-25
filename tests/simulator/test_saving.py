@@ -14,8 +14,8 @@ from yaozarrs import open_group
 
 from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.camera import ScanMode
-from opm_processing.simulation.optics import scan_axes
 from opm_processing.simulation.saving import save_simulation
+from opm_processing.simulation.scan import scan_axes
 
 pytestmark = pytest.mark.unit
 

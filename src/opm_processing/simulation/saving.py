@@ -6,6 +6,9 @@ from contextlib import contextmanager
 from itertools import product
 from typing import TYPE_CHECKING
 
+from opm_processing.simulation.camera import Camera
+from opm_processing.simulation.scan import scan_axes, validate_scan_step
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
@@ -14,9 +17,9 @@ if TYPE_CHECKING:
     import numpy as np
     from useq import MDAEvent
 
-    from opm_processing.simulation.camera import AcquisitionMode, Camera
+    from opm_processing.simulation.camera import AcquisitionMode
     from opm_processing.simulation.lab_scene import LabScene
-    from opm_processing.simulation.optics import Profile
+    from opm_processing.simulation.scan import Profile
 
 
 def _event_config(
@@ -135,11 +138,7 @@ def save_simulation(
     scans: Sequence[float] | None = None,
 ) -> Path:
     """Save precomputed frames using the original scan positions in µm when supplied."""
-    from opm_processing.simulation import _validate_scan_step
-    from opm_processing.simulation.camera import Camera
-    from opm_processing.simulation.scan import scan_axes
-
-    _validate_scan_step(mode, scan_step_um)
+    validate_scan_step(mode, scan_step_um)
     if scans is None:
         scans = () if mode == "projection" else scan_axes(scene, config, scan_step_um).s
     writer = simulation_writer(

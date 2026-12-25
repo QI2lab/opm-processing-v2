@@ -13,7 +13,6 @@ from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 from opm_processing.simulation.lab_scene import centered_axis, point_sources
 from opm_processing.simulation.scan import (
     OpticalPlane,
-    Profile,
     apply_lateral_profile,
     cartesian_psf_grid,
     detector_coordinates,
@@ -24,14 +23,12 @@ from opm_processing.simulation.scan import (
     scan_axes,
     sensor_axes,
 )
-from opm_processing.simulation.scan import (
-    sheet_geometry as sheet_geometry,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
     from opm_processing.simulation.lab_scene import LabScene
+    from opm_processing.simulation.scan import Profile
 
 
 @dataclass(frozen=True)

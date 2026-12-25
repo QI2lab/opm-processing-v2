@@ -12,6 +12,8 @@ from typing import get_args
 
 import numpy as np
 import pytest
+from opm_v2.utils.metadata_serialization import json_metadata
+from yaozarrs import open_group
 
 from opm_processing.simulation import (
     PROJECTION_STEP_UM,
@@ -19,9 +21,18 @@ from opm_processing.simulation import (
     simulate_acquisitions,
 )
 from opm_processing.simulation.backend import xp
-from opm_processing.simulation.camera import ScanMode
-from opm_processing.simulation.lab_scene import Target, scene_layout
-from opm_processing.simulation.optics import Profile
+from opm_processing.simulation.camera import Camera, ScanMode, capture_scan
+from opm_processing.simulation.lab_scene import Target, make_lab_scene, scene_layout
+from opm_processing.simulation.optics import (
+    cartesian_projection,
+    cartesian_scan,
+    render_scan,
+)
+from opm_processing.simulation.scan import (
+    Profile,
+    cartesian_reference_grid,
+    illumination_profile,
+)
 
 GEOMETRIES = get_args(Target)
 CHANNELS_NM = (488, 637)
@@ -94,9 +105,6 @@ def position_image(root, position):
 
 def open_simulation(path, target, settings, exposure_ms, mode, config):
     """Open a saved simulation only if its settings match the requested acquisition."""
-    from opm_v2.utils.metadata_serialization import json_metadata
-    from yaozarrs import open_group
-
     root = open_group(path)
     opm = root.attrs["opm_v2"]
     recorded = opm["configuration"]
@@ -217,8 +225,6 @@ def saved_acquisitions(
 @pytest.fixture(scope="session")
 def lab_scene_factory(simulation_parameters):
     """Keep only the current specimen across positions and optical settings."""
-    from opm_processing.simulation.lab_scene import make_lab_scene
-
     scene = None
 
     def create(name):
@@ -292,8 +298,6 @@ def lab_scene(lab_scene_factory, scene_roi):
 @pytest.fixture(scope="package")
 def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters):
     """Reuse one full fine-grid ROI across both exposures."""
-    from opm_processing.simulation.optics import render_scan
-
     step, profile, nm = optical_settings
     return render_scan(
         lab_scene,
@@ -308,8 +312,6 @@ def optical_volume(lab_scene, scene_roi, optical_settings, simulation_parameters
 @pytest.fixture(scope="module")
 def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
     """Digitize the complete ROI in optical plane order."""
-    from opm_processing.simulation.camera import capture_scan
-
     return capture_scan(
         optical_volume,
         camera_calibration,
@@ -321,16 +323,12 @@ def camera_volume(optical_volume, camera_calibration, scene_roi, exposure_ms):
 @pytest.fixture(scope="session")
 def camera_calibration(simulation_parameters):
     """Use the ORCA-Fusion BT readout calibration and sensor region."""
-    from opm_processing.simulation.camera import Camera
-
     return Camera.from_config(simulation_parameters)
 
 
 @pytest.fixture(scope="package")
 def illumination_fields(simulation_parameters, camera_calibration):
     """Sample each simulator profile at the detector pixel centers."""
-    from opm_processing.simulation.optics import illumination_profile
-
     shape = camera_calibration.shape_yx
     width = shape[1]
     pitch = simulation_parameters["microscope"]["pixel_size_um"]
@@ -347,8 +345,6 @@ def illumination_fields(simulation_parameters, camera_calibration):
 @pytest.fixture(scope="package")
 def cartesian_z_um(simulation_parameters, camera_calibration):
     """Sample the Cartesian reference at the centers of paired Z planes."""
-    from opm_processing.simulation.scan import cartesian_reference_grid
-
     microscope = simulation_parameters["microscope"]
     z_um, _, _ = cartesian_reference_grid(
         (1, *camera_calibration.shape_yx),
@@ -362,8 +358,6 @@ def cartesian_z_um(simulation_parameters, camera_calibration):
 @pytest.fixture(scope="package")
 def cartesian_capture(simulation_parameters, camera_calibration):
     """Use an independent noise stream for the reference microscope."""
-    from opm_processing.simulation.camera import capture_scan
-    from opm_processing.simulation.optics import cartesian_projection, cartesian_scan
 
     def capture(scene, exposure_ms, *, roi_zyx=(0, 0, 0), projection=False, **settings):
         planes = cartesian_scan(

@@ -11,7 +11,8 @@ from opm_processing.simulation.backend import PPoly, sparse, xp
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
-    from opm_processing.simulation.optics import CartesianPlane, OpticalPlane
+    from opm_processing.simulation.optics import CartesianPlane
+    from opm_processing.simulation.scan import OpticalPlane
 
     SensorPlane = CartesianPlane | OpticalPlane
 
