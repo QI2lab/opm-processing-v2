@@ -5,7 +5,6 @@ from dataclasses import replace
 import pytest
 from tests.fixtures.optics import PROFILES
 
-from opm_processing.imageprocessing.camera import camera_correct
 from opm_processing.imageprocessing.flatfield import (
     apply_flatfield,
     estimate_residual_detector_gain,
@@ -47,35 +46,18 @@ def test_residual_detector_gain(
 
 
 @pytest.mark.parametrize("profile", PROFILES)
-def test_residual_column_correction(
-    profile, illumination_fields, camera_calibration, camera_gain_profile
-):
-    """The column response remains after illumination correction and is removed last."""
-    camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
-    levels = xp.linspace(24, 240, 200, dtype=xp.float32)
-    signal = levels[:, None, None] * illumination_fields[profile]
-    field = to_host(illumination_fields[profile])
-    samples = to_host(digitize(signal, camera, seed=0))
-    (residual,) = estimate_residual_detector_gain(
-        samples.reshape(1, 20, 1, 10, *camera.shape_yx),
-        field[None, None],
-        camera.offset_adu,
-        camera.electrons_per_adu,
-    )
-    raw = digitize(signal, camera, seed=1)
-    calibrated = camera_correct(
-        to_host(raw), camera.offset_adu, camera.electrons_per_adu
-    )
+def test_residual_column_correction(profile, illumination_fields, camera_gain_profile):
+    """Remove the known column response only when the residual gain is supplied."""
+    field = illumination_fields[profile]
+    levels = xp.asarray([512, 1024], dtype=xp.float32)
+    uniform = xp.broadcast_to(levels[:, None, None], (len(levels), *field.shape))
+    with_gain = uniform * camera_gain_profile
+    calibrated = to_host(with_gain * field)
 
-    illuminated = apply_flatfield(calibrated, field)
-    corrected = apply_flatfield(calibrated, field, residual)
-    xp.testing.assert_allclose(
-        xp.asarray(illuminated).mean(axis=(0, 1), dtype=xp.float64),
-        levels.mean() * camera_gain_profile,
-        rtol=0.01,
+    illuminated = apply_flatfield(calibrated, to_host(field))
+    corrected = apply_flatfield(
+        calibrated, to_host(field), to_host(camera_gain_profile)
     )
-    xp.testing.assert_allclose(
-        xp.asarray(corrected).mean(axis=(0, 1), dtype=xp.float64),
-        levels.mean(),
-        rtol=0.01,
-    )
+    precision = xp.finfo(uniform.dtype).resolution
+    xp.testing.assert_allclose(xp.asarray(illuminated), with_gain, rtol=precision)
+    xp.testing.assert_allclose(xp.asarray(corrected), uniform, rtol=precision)

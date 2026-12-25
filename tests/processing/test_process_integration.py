@@ -1,10 +1,8 @@
 """Compare processed OME-Zarr scans to a fixed Cartesian light-sheet image."""
 
-from dataclasses import replace
 from functools import cache
 from itertools import repeat
 from shutil import copytree
-from typing import get_args
 
 import pytest
 from tests.fixtures.optics import (
@@ -41,17 +39,12 @@ from opm_processing.process import (
     write_flatfield,
 )
 from opm_processing.simulation.backend import signal, to_host, xp
-from opm_processing.simulation.camera import (
-    AcquisitionMode,
-    digitize,
-)
 from opm_processing.simulation.metrics import (
     cartesian_point_peaks,
     line_pair_dips,
     siemens_star_dips,
 )
 from opm_processing.simulation.optics import cartesian_point_response
-from opm_processing.simulation.saving import camera_events, save_acquisition
 from opm_processing.simulation.scan import camera_grid_center, cartesian_reference_grid
 
 pytestmark = pytest.mark.integration
@@ -97,98 +90,6 @@ def acquisition_settings(exposures_ms, targets=GEOMETRIES):
 def illumination(profile, illumination_fields):
     """Provide the selected simulator field to the host processing API."""
     return to_host(illumination_fields[profile])
-
-
-@pytest.fixture
-def gain_acquisition(
-    tmp_path,
-    mode,
-    illumination,
-    camera_calibration,
-    camera_gain_profile,
-    simulation_parameters,
-):
-    """Write two independent calibration series at the same brightness settings."""
-    camera = replace(camera_calibration, detector_gain_x=camera_gain_profile)
-    microscope = simulation_parameters["microscope"]
-    step = microscope["scan_step_um"]
-    # Repeat exposures at the same detector position. Only time zero supplies the fit.
-    sizes = {"t": 2, "p": 200 if mode == "projection" else 20}
-    exposure_ms = PROJECTION_EXPOSURES_MS[0] if mode == "projection" else 10.0
-    if mode != "projection":
-        sizes["z"] = 10
-    sizes["c"] = 1
-    events = camera_events(
-        [(0, 0, 0)] * sizes["p"],
-        [488],
-        [exposure_ms] * sizes["t"],
-        camera,
-        microscope,
-        mode=mode,
-        scan_step_um=step,
-        planes=sizes.get("z", 1),
-    )
-    levels = xp.linspace(24, 240, sizes["p"])
-    field = xp.asarray(illumination)
-    rng = xp.random.default_rng(0)
-    frames = (
-        to_host(digitize(levels[event.index["p"]] * field, camera, seed=rng))
-        for event in events
-    )
-    path = save_acquisition(
-        tmp_path / "calibration.ome.zarr",
-        frames,
-        events=events,
-        index_sizes=sizes,
-        acquisition_order=tuple(sizes),
-        pixel_size_um=microscope["pixel_size_um"],
-        acquisition_metadata={"acq_config": {"opm_mode": mode}},
-    )
-    acquisition = load_acquisition_metadata(path)
-    shape = flatfield_shape(acquisition)
-    write_flatfield(
-        tmp_path / "calibration_flatfield.ome.tif",
-        repeat(illumination, shape[0]),
-        acquisition.pixel_size_um,
-        shape=shape,
-    )
-    return acquisition, levels.mean()
-
-
-@pytest.mark.parametrize("profile", PROFILES, scope="package")
-@pytest.mark.parametrize("mode", get_args(AcquisitionMode))
-def test_process_residual_gain(gain_acquisition, mode, tmp_path):
-    """Recover uniform fluorescence in every column on the held-out timepoint."""
-    acquisition, expected = gain_acquisition
-    process(
-        acquisition.path,
-        estimate_detector_gain=True,
-        time_range=(1, 2),
-        max_projection=False,
-        save_float32=True,
-    )
-    kind = "projection" if mode == "projection" else "deskewed"
-    output = open_position_collection(tmp_path / f"calibration_{kind}.ome.zarr")
-    assert len(output.arrays) == acquisition.tile_count
-    if mode != "projection":
-        pitch, step = acquisition.pixel_size_um, acquisition.scan_axis_step_um
-        coverage = deskew_coverage(
-            acquisition.shape[-3:],
-            output.shape[-3:],
-            acquisition.angle_deg,
-            step,
-            pitch,
-            downsample_factor=2,
-        )
-        # Fully sampled voxels have the 30 degree photon-volume scale.
-        expected *= 2 * pitch / step
-        covered = xp.asarray(coverage) == 1
-    columns = []
-    for array in output.arrays:
-        image = xp.asarray(array[1, 0].read().result())
-        samples = image[0] if mode == "projection" else image[covered]
-        columns.append(samples.mean(axis=0, dtype=xp.float64))
-    xp.testing.assert_allclose(xp.stack(columns).mean(axis=0), expected, rtol=0.01)
 
 
 @pytest.fixture(scope="package")

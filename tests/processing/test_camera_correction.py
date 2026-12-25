@@ -10,39 +10,48 @@ from opm_processing.imageprocessing.camera import (
     estimate_detector_gain_x,
 )
 from opm_processing.simulation.backend import to_host, xp
-from opm_processing.simulation.camera import capture, digitize
+from opm_processing.simulation.camera import capture_scan, digitize
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def corrected_exposure(camera_calibration, exposure_ms, photons):
-    """Simulate one uniform exposure and correct it with the recorded calibration."""
+    """Convert a simulated camera plane or stack with its recorded calibration."""
     camera = replace(camera_calibration, shape_yx=(200, 200))
-    rates = xp.full(camera.shape_yx, photons / exposure_ms)
-    plane = SimpleNamespace(photons_per_ms=rates)
-    raw = capture(plane, camera, exposure_ms=exposure_ms, rng=xp.random.default_rng(0))
+    planes = (
+        SimpleNamespace(photons_per_ms=xp.full(camera.shape_yx, count / exposure_ms))
+        for count in photons
+    )
+    raw = capture_scan(planes, camera, exposure_ms=exposure_ms, seed=0)
+    if len(photons) == 1:
+        raw = raw[0]
     corrected = xp.asarray(
         camera_correct(to_host(raw), camera.offset_adu, camera.electrons_per_adu)
     )
     return raw, corrected
 
 
-@pytest.mark.parametrize("photons", [24, 240])
+@pytest.mark.parametrize(
+    "photons", [(24,), (240,), (24, 240)], ids=["24", "240", "stack"]
+)
 def test_camera_correction(corrected_exposure, camera_calibration, photons):
-    """Check the mean and variance of the full clipped image, including zeros."""
-    _, corrected = corrected_exposure
+    """Check 40,000 clipped pixels per plane at the prescribed photon levels."""
+    raw, corrected = corrected_exposure
     camera = camera_calibration
     # Shot noise, read noise and ADC rounding in detected photon units.
-    variance = photons + camera.read_noise_e**2 + camera.electrons_per_adu**2 / 12
-    assert corrected.shape == (200, 200)
+    mean = xp.asarray(photons)
+    variance = mean + camera.read_noise_e**2 + camera.electrons_per_adu**2 / 12
+    assert corrected.shape == raw.shape
+    assert corrected.shape[-2:] == (200, 200)
     assert corrected.dtype == xp.float32
     assert xp.all(corrected >= 0)
-    xp.testing.assert_allclose(corrected.mean(), photons, rtol=0.01)
-    xp.testing.assert_allclose(corrected.var(), variance, rtol=0.05)
+    samples = corrected.reshape(len(photons), -1)
+    xp.testing.assert_allclose(samples.mean(axis=1), mean, rtol=0.01)
+    xp.testing.assert_allclose(samples.var(axis=1), variance, rtol=0.05)
 
 
-@pytest.mark.parametrize("photons", [1])
+@pytest.mark.parametrize("photons", [(1,), (1, 1)], ids=["plane", "stack"])
 def test_camera_clipping(corrected_exposure, camera_calibration):
     """A dim exposure must clip every reading at or below the electronic offset."""
     raw, corrected = corrected_exposure
