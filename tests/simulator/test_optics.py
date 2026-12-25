@@ -77,7 +77,7 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     p = simulation_parameters["microscope"]
     radius_zx = (p["opm_response_half_extent_um"],) * 2
     z, y, x = scene.axes_zyx_um
-    illuminated = xp.zeros_like(scene.density)
+    illuminated = xp.zeros(scene.density.shape, dtype=scene.density.dtype)
     (bz, by, bx), volume = apply_lateral_profile(
         scene, (0, 0, 0), radius_zx, simulation_parameters, profile
     )
@@ -87,7 +87,7 @@ def test_illumination_application(lab_scene_factory, simulation_parameters, prof
     field = illumination_profile(
         x, scene.roi_size_zyx_um[2], profile, simulation_parameters
     )
-    xp.testing.assert_array_equal(illuminated, scene.density * field)
+    xp.testing.assert_array_equal(illuminated, xp.asarray(scene.density) * field)
 
 
 @pytest.mark.parametrize("nm", CHANNELS_NM)

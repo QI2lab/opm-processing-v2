@@ -7,11 +7,13 @@ from functools import cached_property
 from itertools import product
 from typing import TYPE_CHECKING, Literal
 
-from opm_processing.simulation.backend import xp
+from opm_processing.simulation.backend import to_host, xp
 from opm_processing.simulation.coordinates import CartesianZYX, ObliqueSRX
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
+
+    import numpy as np
 
 Target = Literal["points", "sphere", "spheres", "siemens-star", "line-pairs"]
 
@@ -25,7 +27,7 @@ class LabScene:
     """
 
     axes_zyx_um: CartesianZYX
-    density: xp.ndarray | SphereGrid
+    density: xp.ndarray | np.ndarray | SphereGrid
     centers_xyz_um: xp.ndarray
     roi_z_um: xp.ndarray
     roi_y_um: xp.ndarray
@@ -39,9 +41,12 @@ class LabScene:
         axes = self.roi_z_um, self.roi_y_um, self.roi_x_um
         return tuple(product(*(range(len(axis)) for axis in axes)))
 
+    @cached_property
     def occupied_zy(self) -> xp.ndarray:
-        """Project the fluorescent support along X for planning the common scan."""
-        return self.density.any(axis=2)
+        """Keep the small ZY projection for scan planning across acquisitions."""
+        if isinstance(self.density, SphereGrid):
+            return self.density.any(axis=2)
+        return xp.asarray(self.density).any(axis=2)
 
 
 def _point_layout(
@@ -144,7 +149,8 @@ def make_lab_scene(kind: Target, config: Mapping) -> LabScene:
         centers = _point_layout(layout, width, height, theta, spacing)
         extent = (depth / 2, xp.abs(centers[:, 1]).max() + spacing, width / 2)
         axes = _scene_axes(extent, spacing)
-        density = point_sources(axes, centers)
+        # The full-width point volume stays in host RAM between renders.
+        density = to_host(point_sources(axes, centers))
     elif kind == "spheres":
         features = config["specimens"]["sphere"]["features"]
         roi_z, roi_y, roi_x, centers = _sphere_layout(layout, roi_size, features)

@@ -25,9 +25,10 @@ def test_distributed_points_preserve_positions_and_mass(
     for axis in scene.axes_zyx_um:
         xp.testing.assert_allclose(xp.diff(axis), spacing)
     z, y, x = scene.axes_zyx_um
-    k, j, i = xp.nonzero(scene.density)
+    density = xp.asarray(scene.density)
+    k, j, i = xp.nonzero(density)
     xyz = xp.column_stack((x[i], y[j], z[k]))
-    mass = scene.density[k, j, i].astype(float) * spacing**3
+    mass = density[k, j, i].astype(float) * spacing**3
     # The stored voxel weights have float32 precision.
     eps = xp.finfo(scene.density.dtype).eps
     centers = scene.centers_xyz_um

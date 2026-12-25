@@ -111,7 +111,7 @@ def scan_axes(scene: LabScene, config: Mapping, scan_step_um: float) -> ObliqueS
     row_um, x_um = sensor_axes(config)
 
     # Project occupied ZY positions relative to each ROI that contains them.
-    k, j = xp.nonzero(scene.occupied_zy())
+    k, j = xp.nonzero(scene.occupied_zy)
     z = scene.axes_zyx_um.z[k, None, None] - scene.roi_z_um[:, None]
     y = scene.axes_zyx_um.y[j, None, None] - scene.roi_y_um
     depth, height, _ = scene.roi_size_zyx_um
@@ -166,7 +166,9 @@ def illumination_profile(
 
 def axis_slice(axis: xp.ndarray, lower: float, upper: float) -> slice:
     """Select samples between two physical coordinates, including both endpoints."""
-    return slice(axis.searchsorted(lower), axis.searchsorted(upper, side="right"))
+    return slice(
+        int(axis.searchsorted(lower)), int(axis.searchsorted(upper, side="right"))
+    )
 
 
 def roi_illumination(
@@ -193,7 +195,7 @@ def roi_illumination(
         x_limits_um = (-x_max, x_max)
     zs = axis_slice(z, -z_max, z_max)
     xs = axis_slice(x, *x_limits_um)
-    volume = scene.density[zs, :, xs]
+    volume = xp.asarray(scene.density[zs, :, xs])
     axes = CartesianZYX(z[zs], y, x[xs])
     return axes, volume, illumination_profile(axes.x, width, profile, config)
 
