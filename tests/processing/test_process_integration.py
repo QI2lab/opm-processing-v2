@@ -1,4 +1,4 @@
-"""Compare processed OME-Zarr scans to a fixed Cartesian light-sheet image."""
+"""Check saved OME-Zarr reconstructions against simulated objects and resolution targets."""
 
 from functools import cache
 from itertools import repeat
@@ -211,11 +211,11 @@ def cartesian_reference(
 
 
 def reconstruction_inputs(target, step, profile, nm, ms, mode):
-    """Request the measured scan, Cartesian grid reference and resolution baseline."""
+    """Use the same-mode baseline for resolution and the mirror grid for Cartesian images."""
     yield from scan_input(target, step, profile, nm, ms, mode)
-    yield from scan_input(target, 0.4, profile, nm, ms, "mirror")
-    if target in ("line-pairs", "siemens-star") and step != 0.4:
-        yield from scan_input(target, 0.4, profile, nm, ms, mode)
+    baseline = mode if target in ("line-pairs", "siemens-star") else "mirror"
+    if (step, mode) != (0.4, baseline):
+        yield from scan_input(target, 0.4, profile, nm, ms, baseline)
 
 
 def reconstruction_settings(*, gpu_deskew=False):
@@ -238,30 +238,22 @@ def reconstruction_grid(acquisition, state, path):
     return shape, spacing
 
 
-@pytest.mark.simulation_input(plan=reconstruction_inputs)
-@scan_modes
-@reconstruction_settings()
-@acquisition_settings(EXPOSURES_MS)
-def test_process(
-    target,
-    profile,
-    wavelength_nm,
-    exposure_ms,
-    deconvolve,
-    mode,
-    step,
+@pytest.fixture
+def deskewed_scan(
     processed_scan,
-    cartesian_reference,
+    target,
+    step,
+    mode,
+    deconvolve,
     lab_scene_factory,
     simulation_parameters,
 ):
-    """Check processed volumes and their target-specific measurements."""
+    """Reopen the processed scan and verify its completion and physical grid."""
     acquisition, path, projection = processed_scan(step, mode, deconvolve)
     state = ProcessingState.read(
         processing_state_path(path.parent, acquisition_stem(acquisition.path))
     )
-    scene = lab_scene_factory(target)
-    positions = len(scene.positions)
+    positions = len(lab_scene_factory(target).positions)
     assert state.completed_tiles(path) == {(0, p) for p in range(positions)}
     output = open_position_collection(path)
     pixel = simulation_parameters["microscope"]["pixel_size_um"]
@@ -269,47 +261,93 @@ def test_process(
 
     assert acquisition.mode == mode
     assert acquisition.scan_axis_step_um == step
-    center_y, references = cartesian_reference
-    assert acquisition.tile_count == len(output.arrays) == len(references) == positions
+    assert acquisition.tile_count == len(output.arrays) == positions
+    assert all(volume.dtype.numpy_dtype == xp.uint16 for volume in output.arrays)
     shape, spacing = reconstruction_grid(acquisition, state, path)
     assert spacing == pytest.approx(0.4 if deconvolve else step)
+    return acquisition, output, projection, shape, spacing
+
+
+@pytest.mark.simulation_input(plan=reconstruction_inputs)
+@scan_modes
+@reconstruction_settings()
+@acquisition_settings(EXPOSURES_MS, targets=("line-pairs", "siemens-star"))
+def test_deconvolution(
+    target,
+    profile,
+    wavelength_nm,
+    exposure_ms,
+    deconvolve,
+    mode,
+    step,
+    deskewed_scan,
+    processed_scan,
+    lab_scene_factory,
+    simulation_parameters,
+):
+    """Compare saved maximum-Z dips with the matching 0.4 µm deskew-only image."""
+    acquisition, output, projection, shape, spacing = deskewed_scan
+    source, _, standard = processed_scan(0.4, mode, False)
+    pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
+    z_um, center_y, _ = cartesian_reference_grid(
+        source.shape[-3:], pitch, source.scan_axis_step_um, angle
+    )
+    _, cy, _ = camera_grid_center(shape, pitch, spacing, angle)
+    height, width = source.shape[-2:]
+    y0 = round((cy + center_y) / pitch - (height - 1) / 2)
+    (volume,) = output.arrays
+    recorded = volume[0, 0, :, y0 : y0 + height, :width].read().result()
+    assert recorded.shape == (len(z_um), height, width)
+
+    scene = lab_scene_factory(target)
+    features = simulation_parameters["specimens"][target]["features"]
+    measured = resolution_curve(projection, scene, acquisition, features)
+    baseline = None
+    if deconvolve:
+        baseline = resolution_curve(standard, scene, source, features)
+    if target == "line-pairs":
+        assert_line_pair_dips(measured, baseline, wavelength_nm, exposure_ms)
+    elif deconvolve:
+        key = wavelength_nm, exposure_ms, profile
+        assert_star_dips(measured, baseline, STAR_FIRST_CROSSING[key][step])
+
+
+@pytest.mark.simulation_input(plan=reconstruction_inputs)
+@scan_modes
+@reconstruction_settings()
+@acquisition_settings(EXPOSURES_MS, targets=("points", "sphere", "spheres"))
+def test_process(
+    target,
+    exposure_ms,
+    deskewed_scan,
+    cartesian_reference,
+    lab_scene_factory,
+    simulation_parameters,
+):
+    """Compare deskewed point and sphere volumes to the Cartesian reference."""
+    acquisition, output, _, shape, spacing = deskewed_scan
+    scene = lab_scene_factory(target)
+    center_y, references = cartesian_reference
+    assert len(references) == len(output.arrays)
     pitch, angle = acquisition.pixel_size_um, acquisition.angle_deg
     cz, cy, cx = camera_grid_center(shape, pitch, spacing, angle)
     _, height, width = references[0].shape
     y0 = round((cy + center_y) / pitch - (height - 1) / 2)
-    if target in ("points", "sphere", "spheres"):
-        coverage = deskew_coverage(
-            shape,
-            references[0].shape,
-            angle,
-            spacing,
-            pitch,
-            downsample_factor=2,
-            origin_zy=(0, y0),
-        )
-        covered = xp.asarray(coverage, dtype=bool)
+    coverage = deskew_coverage(
+        shape,
+        references[0].shape,
+        angle,
+        spacing,
+        pitch,
+        downsample_factor=2,
+        origin_zy=(0, y0),
+    )
+    covered = xp.asarray(coverage, dtype=bool)
     for position, (volume, image) in enumerate(
         zip(output.arrays, references, strict=True)
     ):
-        assert volume.dtype.numpy_dtype == xp.uint16
         recorded = volume[0, 0, :, y0 : y0 + height, :width].read().result()
         assert recorded.shape == image.shape
-        if target == "siemens-star" and not deconvolve:
-            # The RLGC cases measure this projection as their baseline.
-            continue
-        if target in ("siemens-star", "line-pairs"):
-            features = simulation_parameters["specimens"][target]["features"]
-            metrics = resolution_curve(projection, scene, acquisition, features)
-            baseline = None
-            if deconvolve:
-                source, _, standard = processed_scan(0.4, mode, False)
-                baseline = resolution_curve(standard, scene, source, features)
-            if target == "line-pairs":
-                assert_line_pair_dips(metrics, baseline, wavelength_nm, exposure_ms)
-            else:
-                key = wavelength_nm, exposure_ms, profile
-                assert_star_dips(metrics, baseline, STAR_FIRST_CROSSING[key][step])
-            continue
 
         observed = xp.asarray(recorded, dtype=xp.float32)
         reference = xp.asarray(image)
