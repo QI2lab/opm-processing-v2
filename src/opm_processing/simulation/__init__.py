@@ -151,6 +151,6 @@ def simulate_acquisitions(
         ):
             if mode == "projection":
                 angle = config["microscope"]["angle_deg"]
-                planes = (optics.sum_projection(tuple(planes), angle),)
+                planes = (optics.sum_projection(planes, angle),)
             for ms, frame in capture_exposures(planes, camera, writers, roi_zyx=roi):
                 writers[ms](to_host(frame))

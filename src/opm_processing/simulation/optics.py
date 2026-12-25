@@ -288,6 +288,7 @@ def cartesian_scan(
             field = signal.oaconvolve(density * sheet[..., None], psf, mode="full")
             points = CartesianZYX(depth, sensor_y[active, None], sensor_x[cols])
             rates[xp.ix_(active, cols)] = sample_cartesian(field, origin, points, pitch)
+            del field, sheet
         # Cartesian convolution volume times the fine sensor sample area.
         xp.maximum(rates, 0, out=rates)
         rates *= config["optics"]["source_rate_per_ms"] * pitch**3 * pitch**2
