@@ -43,10 +43,6 @@ from opm_processing.simulation.scan import scan_axes
 
 pytestmark = pytest.mark.integration
 
-projection_exposures = pytest.mark.parametrize(
-    "exposure_ms", input_cases(ms=PROJECTION_EXPOSURES_MS), indirect=True
-)
-
 
 def _check_sensor_sampling(planes, camera):
     """Conserve every plane's photon rate and preserve the central image on subdivision."""
@@ -342,40 +338,44 @@ point_projection = pytest.mark.simulation_input(
     step=projection_step_um(),
     nm=488,
 )
+projection_cases = pytest.mark.parametrize(
+    "exposure_ms, profile",
+    input_cases(ms=PROJECTION_EXPOSURES_MS, profile=PROFILES),
+    indirect=["exposure_ms"],
+)
 
 
 @pytest.fixture
-def projected_points(saved_acquisitions, exposure_ms, profile):
-    """Read the stored 488 nm point projection for the requested lateral profile."""
+def projected_points(
+    saved_acquisitions, cartesian_projections, camera_calibration, exposure_ms, profile
+):
+    """Pair each saved point image with the same illumination in Cartesian space."""
     path = saved_acquisitions(
         "points", (projection_step_um(), profile, 488), exposure_ms, "projection"
     )
     stored = open_group(path)["0"].to_tensorstore()[0, 0].read().result()
-    return xp.asarray(stored, dtype=xp.float64)
+    reference = cartesian_projections("points", profile, 488, (0, 0, 0))[exposure_ms]
+    offset = camera_calibration.offset_adu
+    return (
+        xp.asarray(stored, dtype=xp.float64) - offset,
+        reference.astype(xp.float64) - offset,
+    )
 
 
 @point_projection
-@pytest.mark.parametrize("profile", input_cases(profile=("uniform",)))
-@projection_exposures
-def test_projection_correlation(
-    projected_points, cartesian_point_projections, exposure_ms
-):
+@projection_cases
+def test_projection_correlation(projected_points):
     """Compare the full camera image to the independent Cartesian Z sum."""
-    reference = cartesian_point_projections[exposure_ms]
-    pearson = xp.corrcoef(projected_points.ravel(), reference.ravel())
+    observed, reference = projected_points
+    pearson = xp.corrcoef(observed.ravel(), reference.ravel())
     assert xp.round(pearson[0, 1], 2) >= 0.80
 
 
 @point_projection
-@pytest.mark.parametrize("profile", input_cases(profile=PROFILES))
-@projection_exposures
-def test_projected_point_positions(
-    projected_points, cartesian_point_projections, exposure_ms
-):
+@projection_cases
+def test_projected_point_positions(projected_points):
     """Require zero YX displacement between the saved OPM image and Cartesian sum."""
-    reference = cartesian_point_projections[exposure_ms]
-    correlation = signal.correlate(
-        projected_points, reference, mode="full", method="fft"
-    )
+    observed, reference = projected_points
+    correlation = signal.correlate(observed, reference, mode="full", method="fft")
     peak = xp.unravel_index(correlation.argmax(), correlation.shape)
     assert tuple(map(int, peak)) == tuple(size - 1 for size in reference.shape)

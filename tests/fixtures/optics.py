@@ -366,10 +366,3 @@ def cartesian_projections(lab_scene_factory, cartesian_capture, cartesian_z_um):
         }
 
     return render
-
-
-@pytest.fixture(scope="package")
-def cartesian_point_projections(cartesian_projections):
-    """Keep the simulator's fixed 488 nm point reference across scan steps."""
-    images = cartesian_projections("points", "uniform", 488, (0, 0, 0))
-    return {ms: image.astype(xp.float64) for ms, image in images.items()}
