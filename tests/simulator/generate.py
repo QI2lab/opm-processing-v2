@@ -15,9 +15,10 @@ from tests.fixtures.optics import (
     SCAN_STEPS_UM,
     SCENE_POSITIONS,
     acquisition_name,
-    open_simulation,
+    check_simulation_metadata,
     position_image,
 )
+from yaozarrs import open_group
 
 from opm_processing.simulation import (
     clear_simulation_caches,
@@ -64,20 +65,20 @@ def test_generate_acquisition(
     """Save one full simulation and reopen the recorded camera data for each position."""
     settings = (step, profile, nm)
     path = output_directory / acquisition_name(target, settings, ms, mode)
-    if not path.exists():
-        store = simulate_acquisition(
-            tmp_path / path.name,
-            target,
-            wavelength_nm=nm,
-            profile=profile,
-            scan_step_um=step,
-            exposure_ms=ms,
-            mode=mode,
-            config=simulation_parameters,
-        )
-        store.rename(path)
+    store = simulate_acquisition(
+        tmp_path / path.name,
+        target,
+        wavelength_nm=nm,
+        profile=profile,
+        scan_step_um=step,
+        exposure_ms=ms,
+        mode=mode,
+        config=simulation_parameters,
+    )
+    store.rename(path)
 
-    root = open_simulation(path, target, settings, ms, mode, simulation_parameters)
+    root = open_group(path)
+    check_simulation_metadata(root, target, settings, ms, mode, simulation_parameters)
     for position in range(root.attrs["opm_v2"]["index_sizes"]["p"]):
         image = position_image(root, position)
         data = image["0"].to_tensorstore()

@@ -13,8 +13,8 @@ from tests.fixtures.optics import (
     PROFILES,
     PROJECTION_EXPOSURES_MS,
     SCAN_STEPS_UM,
+    check_simulation_metadata,
     input_cases,
-    open_simulation,
     position_image,
     scan_input,
     scan_modes,
@@ -212,7 +212,8 @@ def test_saved_acquisition(
 
     stores = {}
     for ms, path in paths.items():
-        root = open_simulation(path, target, settings, ms, mode, config)
+        root = open_group(path)
+        check_simulation_metadata(root, target, settings, ms, mode, config)
         _check_layout(root, scene, config, mode)
         stores[ms] = root
 

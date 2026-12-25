@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import os
 from collections import defaultdict
 from functools import cache
 from itertools import product
-from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
 
 import numpy as np
 import pytest
 from opm_v2.utils.metadata_serialization import json_metadata
-from yaozarrs import open_group
 
 from opm_processing.simulation import (
     load_config,
@@ -103,35 +100,25 @@ def position_image(root, position):
     return root[series[position]]
 
 
-def open_simulation(path, target, settings, exposure_ms, mode, config):
-    """Open a saved simulation only if its settings match the requested acquisition."""
-    root = open_group(path)
+def check_simulation_metadata(root, target, settings, exposure_ms, mode, config):
+    """Check the settings written by this acquisition."""
     opm = root.attrs["opm_v2"]
     recorded = opm["configuration"]
     scan_step, profile, nm = settings
     expected = json_metadata(config)
     expected["microscope"]["scan_step_um"] = scan_step
-    if recorded.get("simulation") != expected:
-        raise ValueError(f"Missing or different simulator configuration in {path}")
+    assert recorded["simulation"] == expected
+    assert recorded["target"] == target
+    assert recorded["profile"] == profile
+    assert recorded["acq_config"]["opm_mode"] == mode
+    assert opm["index_sizes"]["p"] == len(SCENE_POSITIONS[target])
     image = position_image(root, 0)
+    if mode != "projection":
+        scale = image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale
+        assert scale[2] == scan_step
     event = image.attrs["ome_writers"]["frame_metadata"][0]["event_metadata"]
-    stored_mode = recorded["acq_config"]["opm_mode"]
-    step = (
-        recorded["simulation"]["microscope"]["scan_step_um"]
-        if stored_mode == "projection"
-        else image.ome_metadata().multiscales[0].datasets[0].scale_transform.scale[2]
-    )
-    if (
-        recorded["target"] != target
-        or opm["index_sizes"]["p"] != len(SCENE_POSITIONS[target])
-        or recorded["profile"] != profile
-        or stored_mode != mode
-        or step != scan_step
-        or event["DAQ"]["current_channel"] != f"{nm}nm"
-        or event["Camera"]["exposure_ms"] != exposure_ms
-    ):
-        raise ValueError(f"Acquisition settings differ in {path}")
-    return root
+    assert event["DAQ"]["current_channel"] == f"{nm}nm"
+    assert event["Camera"]["exposure_ms"] == exposure_ms
 
 
 @pytest.fixture(scope="session")
@@ -166,22 +153,15 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="session")
-def acquisition_paths(tmp_path_factory, simulation_parameters):
-    """Share the output directory and validate external stores before reuse."""
-    existing = os.environ.get("OPM_SIMULATION_DIR")
+def acquisition_paths(tmp_path_factory):
+    """Share only acquisitions generated in this pytest session."""
     directory = tmp_path_factory.mktemp("simulation")
 
-    @cache
-    def store(target, settings, mode, ms, gain):
-        name = acquisition_name(target, settings, ms, mode, gain=gain)
-        if existing and not gain:
-            path = Path(existing) / name
-            open_simulation(path, target, settings, ms, mode, simulation_parameters)
-            return path
-        return directory / name
-
     def paths(target, settings, mode, exposures, *, gain=False):
-        files = {ms: store(target, settings, mode, ms, gain) for ms in exposures}
+        files = {
+            ms: directory / acquisition_name(target, settings, ms, mode, gain=gain)
+            for ms in exposures
+        }
         missing = {key: path for key, path in files.items() if not path.exists()}
         return files, missing
 
