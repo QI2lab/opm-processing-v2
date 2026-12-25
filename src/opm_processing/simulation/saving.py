@@ -158,6 +158,57 @@ def save_simulation(
     return path
 
 
+def _stage_positions_xyz_um(
+    scene: LabScene, scans: Sequence[float], mode: AcquisitionMode
+) -> Iterator[tuple[float, float, float]]:
+    """Map specimen coordinates to stage XYZ = (−Y, X, −Z) at the first frame."""
+    start = float(scans[0]) if mode == "stage" else 0.0
+    for z, y, x in scene.positions:
+        yield (
+            -float(scene.roi_y_um[y]) - start,
+            float(scene.roi_x_um[x]),
+            -float(scene.roi_z_um[z]),
+        )
+
+
+def _simulation_metadata(
+    scene: LabScene,
+    config: Mapping,
+    camera: Camera,
+    mode: AcquisitionMode,
+    profile: Profile,
+    scan_step_um: float,
+) -> dict:
+    """Prepare the acquisition layout and simulation settings for opm-v2."""
+    acquisition = {"opm_mode": mode}
+    if len(scene.positions) > 1:
+        depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
+        acquisition["Positions"] = {
+            "z_axis_overlap": depth,
+            "scan_axis_overlap": scan,
+            "tile_axis_overlap": lateral,
+        }
+        if mode == "stage":
+            acquisition["Positions"]["scan_axis_overlap_um"] = (
+                scene.roi_size_zyx_um[1] * scan
+            )
+    if camera.detector_gain_x is not None:
+        # opm-v2 serializes mappings and host arrays, but not CuPy arrays.
+        p = config["microscope"]
+        calibration = dict(p["camera"], detector_gain_x=camera.detector_gain_x.tolist())
+        config = dict(config, microscope=dict(p, camera=calibration))
+    metadata = {
+        "acq_config": acquisition,
+        "target": scene.kind,
+        "profile": profile,
+        "simulation": config,
+    }
+    if mode == "projection":
+        # The simulated sweep has a step, but the recorded image has no Z axis.
+        metadata["scan_step_um"] = scan_step_um
+    return metadata
+
+
 def simulation_writer(
     path: Path,
     scene: LabScene,
@@ -172,24 +223,13 @@ def simulation_writer(
     mode: AcquisitionMode,
 ) -> AbstractContextManager[Callable[[np.ndarray], None]]:
     """Plan opm-v2 events from the camera and scan grid used for rendering."""
-    rois = scene.positions
-    # Stage XYZ corresponds to specimen (-Y, X, -Z).
-    start = float(scans[0]) if mode == "stage" else 0.0
-    positions_xyz_um = (
-        (
-            -float(scene.roi_y_um[y]) - start,
-            float(scene.roi_x_um[x]),
-            -float(scene.roi_z_um[z]),
-        )
-        for z, y, x in rois
-    )
-    sizes = {"t": 1, "p": len(rois)}
+    sizes = {"t": 1, "p": len(scene.positions)}
     if mode != "projection":
         sizes["z"] = len(scans)
     sizes["c"] = 1
     p = config["microscope"]
     events = camera_events(
-        positions_xyz_um,
+        _stage_positions_xyz_um(scene, scans, mode),
         [wavelength_nm],
         [exposure_ms],
         camera,
@@ -198,37 +238,14 @@ def simulation_writer(
         scan_step_um=scan_step_um,
         planes=sizes.get("z", 1),
     )
-    acquisition = {"opm_mode": mode}
-    if len(rois) > 1:
-        depth, scan, lateral = config["lab_scenes"]["overlap_zyx"]
-        acquisition["Positions"] = {
-            "z_axis_overlap": depth,
-            "scan_axis_overlap": scan,
-            "tile_axis_overlap": lateral,
-        }
-        if mode == "stage":
-            acquisition["Positions"]["scan_axis_overlap_um"] = (
-                scene.roi_size_zyx_um[1] * scan
-            )
-    if camera.detector_gain_x is not None:
-        # opm-v2 serializes mappings and host arrays, but not CuPy arrays.
-        calibration = dict(p["camera"], detector_gain_x=camera.detector_gain_x.tolist())
-        config = dict(config, microscope=dict(p, camera=calibration))
-    metadata = {
-        "acq_config": acquisition,
-        "target": scene.kind,
-        "profile": profile,
-        "simulation": config,
-    }
-    if mode == "projection":
-        # The simulated sweep has a step, but the recorded image has no Z axis.
-        metadata["scan_step_um"] = scan_step_um
     return _frame_writer(
         path,
         events=events,
         index_sizes=sizes,
         pixel_size_um=p["pixel_size_um"],
-        acquisition_metadata=metadata,
+        acquisition_metadata=_simulation_metadata(
+            scene, config, camera, mode, profile, scan_step_um
+        ),
     )
 
 
